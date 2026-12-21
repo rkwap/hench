@@ -786,6 +786,13 @@ async fn bulk_handles_no_jobs() {
             .unwrap()
             .is_empty()
     );
+    assert!(
+        MyJob::set()
+            .perform_bulk_at(&client, vec![])
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(known_queues(client.redis()).await.is_empty());
 }
 
