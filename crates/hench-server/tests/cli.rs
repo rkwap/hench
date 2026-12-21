@@ -325,6 +325,28 @@ fn other_commands_are_parsed() {
     assert!(parse(&[]).is_err());
 }
 
+#[test]
+fn negative_numbers_are_values_not_options() {
+    let unique = ["--unique-for", "1m", "--unique-key", "-7"];
+    let args = [&["enqueue", "X", "--args", "-5"][..], &unique].concat();
+    let Command::Enqueue(enqueue) = parse(&args).unwrap().command else {
+        panic!("not enqueue")
+    };
+    assert_eq!(enqueue.args.0, [json!(-5)]);
+    assert_eq!(enqueue.unique_key, Some(json!(-7)));
+    let schedule = ["periodic", "add", "x", "--every", "1h", "--class", "X"];
+    let args = [&schedule[..], &["--args", "-1.5"], &unique].concat();
+    assert!(parse(&args).is_ok());
+    // Not a number of retries: the message says what `--retry` takes.
+    for command in [&["enqueue", "X"][..], &schedule] {
+        let error = parse(&[command, &["--retry", "-1"]].concat()).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("is not true, false or a number"), "{error}");
+        // An option's name is still not a value.
+        assert!(parse(&[command, &["--args", "--retry", "1"]].concat()).is_err());
+    }
+}
+
 /// Runs `hench <args>` in process against `redis` and returns what it printed.
 async fn run(redis: &TestRedis, args: &[&str]) -> anyhow::Result<String> {
     let url = redis.url();

@@ -188,7 +188,7 @@ pub struct AddArgs {
     pub class: String,
 
     /// The arguments, as a JSON array (a single other JSON value is one argument).
-    #[arg(long, default_value = "[]", value_parser = parse_args)]
+    #[arg(long, default_value = "[]", value_parser = parse_args, allow_negative_numbers = true)]
     pub args: JobArgs,
 
     /// The queue (default: "default"; the queue the job type declares is not known here).
@@ -196,7 +196,7 @@ pub struct AddArgs {
     pub queue: Option<String>,
 
     /// Retries: `true`, `false` or a number.
-    #[arg(long, value_parser = parse_retry)]
+    #[arg(long, value_parser = parse_retry, allow_negative_numbers = true)]
     pub retry: Option<Value>,
 
     /// What to do with ticks missed while no poller ran: latest (enqueue the most recent
@@ -226,7 +226,13 @@ pub struct AddArgs {
     pub unique_until: Option<String>,
 
     /// The value identifying duplicates instead of the arguments, as JSON.
-    #[arg(long, value_parser = parse_json, requires = "unique_for", value_name = "JSON")]
+    #[arg(
+        long,
+        value_parser = parse_json,
+        requires = "unique_for",
+        allow_negative_numbers = true,
+        value_name = "JSON"
+    )]
     pub unique_key: Option<Value>,
 
     /// Subject the job's starts to a throttle: NAME, or NAME:KEY for its per-key limits.

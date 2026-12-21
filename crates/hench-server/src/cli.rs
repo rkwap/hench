@@ -190,7 +190,7 @@ pub struct EnqueueArgs {
     pub class: String,
 
     /// The arguments, as a JSON array (a single other JSON value is one argument).
-    #[arg(long, default_value = "[]", value_parser = parse_args)]
+    #[arg(long, default_value = "[]", value_parser = parse_args, allow_negative_numbers = true)]
     pub args: JobArgs,
 
     /// The queue (default: "default"; the queue the job type declares is not known here).
@@ -207,7 +207,7 @@ pub struct EnqueueArgs {
 
     /// Retries: `true` (the workers' `max_retries`, 25 unless configured), `false` (none, and
     /// no dead set) or a number (default: true; the job type's own setting is not known here).
-    #[arg(long, value_parser = parse_retry)]
+    #[arg(long, value_parser = parse_retry, allow_negative_numbers = true)]
     pub retry: Option<Value>,
 
     /// Make the job unique for this long (e.g. 10m): a push while a job with the same class,
@@ -220,7 +220,13 @@ pub struct EnqueueArgs {
     pub unique_until: Option<String>,
 
     /// The value identifying duplicates instead of the arguments, as JSON.
-    #[arg(long, value_parser = parse_json, requires = "unique_for", value_name = "JSON")]
+    #[arg(
+        long,
+        value_parser = parse_json,
+        requires = "unique_for",
+        allow_negative_numbers = true,
+        value_name = "JSON"
+    )]
     pub unique_key: Option<Value>,
 
     /// Make the unique lock ignore the queue.
