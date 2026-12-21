@@ -51,7 +51,7 @@ Without `redis_url`, workers read the URL from the variable named by `REDIS_PROV
 (3 s) and reconnection attempts, and `TlsConfig` a private CA or a client certificate for
 mutual TLS. Passwords never appear in logs, nor in `RedisConfig`'s `Debug` output. Workers log
 the URL they connect to and where it came from (`REDIS_URL`, the default...); an unreachable
-server is tried again (six times, over about 7 s), while a wrong password or database fails at
+server is tried again (six times, over about 5 s), while a wrong password or database fails at
 once.
 
 A server whose certificate cannot be verified, such as Heroku's Redis (self-signed, naming
