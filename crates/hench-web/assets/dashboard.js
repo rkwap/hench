@@ -61,7 +61,7 @@
     var power = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10));
     var fraction = raw / power;
     var nice = fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 2.5 ? 2.5 : fraction <= 5 ? 5 : 10;
-    var step = Math.max(1, nice * power);
+    var step = Math.max(1, Math.ceil(nice * power));
     return { max: Math.ceil(max / step) * step, step: step };
   }
 

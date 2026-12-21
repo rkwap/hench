@@ -30,7 +30,7 @@
 
 .batch-bid {
   display: block;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .batch-description {

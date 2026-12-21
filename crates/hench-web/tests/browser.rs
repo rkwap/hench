@@ -179,6 +179,7 @@ async fn pages_read_well_on_phones_and_have_enough_contrast() {
     }
     let app = App::new().await;
     seed(&app).await;
+    let (_, _permit) = seed_features(&app).await;
     let base = serve(&app, |web| web).await;
     run_script("layout.js", &[&base]).await;
 }
