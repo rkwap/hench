@@ -483,7 +483,8 @@ struct Executor {
     /// Where the jobs come from.
     jobs: Testing,
     /// The jobs, or why the configuration is invalid, built when the first job runs (most
-    /// fake clients, such as the one behind `perform_inline`, never run a job).
+    /// fake clients, such as the one behind `perform_inline`, never run a job). Creating a client
+    /// with [`Testing`] builds one too, only to read the throttles the jobs define.
     registry: OnceLock<std::result::Result<Registry, String>>,
     server_middleware: ServerChain,
     data: Arc<Data>,

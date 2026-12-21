@@ -500,8 +500,8 @@ impl Limits {
 
     /// The scheduled jobs a limit identity rescheduled last (their `limited.by` is
     /// `<kind>:<id>`), earliest first: at most `max` (at most 1000), among the 50,000 earliest
-    /// scheduled jobs. Redis looks for the label as the engine writes it (`"by":"<label>"`), a
-    /// thousand jobs per call, and sends only the jobs holding it; each is then checked.
+    /// scheduled jobs. Redis looks for the label as the engine writes it (`"by":"<label>"`), 500
+    /// jobs per call, and sends only the jobs holding it; each is then checked.
     pub async fn waiting(&self, kind: LimitKind, id: &str, max: usize) -> Result<Vec<SortedEntry>> {
         let label = format!("{}:{}", kind.letter(), stored_id(id));
         let max = max.min(MAX_WAITING);

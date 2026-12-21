@@ -1235,7 +1235,8 @@ up to 8 h, `Error::Config` beyond).
   `Client::inline(registry)` runs exactly `registry`. An explicit registration also shadows a
   name the inventory has twice (otherwise an error, as in workers). The registry is built when
   the first job runs (most fake clients, e.g. the one behind `perform_inline`, never run one); problems
-  (duplicate inventory names) surface then as `Error::Config`.
+  (duplicate inventory names) surface then as `Error::Config`. `.fake()`/`.inline()` also build one
+  at creation, only to read the throttles the jobs define.
 - An interrupted job (`JobError::interrupted`, from an iterable job) is pushed again through the
   testing client, as a worker would push it back: a fake client captures it at the end of its
   queue (`drain` goes on and finishes it), an inline client runs it again at once — in a loop
