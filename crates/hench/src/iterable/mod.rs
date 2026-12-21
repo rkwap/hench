@@ -239,7 +239,7 @@ pub trait IterableJob: Send + Sync + Sized + 'static {
 
     /// How often the cursor is saved and cancellation checked while iterating (default
     /// [`DEFAULT_CHECKPOINT_INTERVAL`]). Each checkpoint is a Redis round trip; with
-    /// [`Duration::ZERO`] it happens before every item.
+    /// [`Duration::ZERO`] it happens before every item but the first of the execution.
     fn checkpoint_interval(&self) -> Duration {
         DEFAULT_CHECKPOINT_INTERVAL
     }
