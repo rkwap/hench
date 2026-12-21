@@ -234,13 +234,16 @@ impl JobRecord {
     }
 
     /// Removes this job from its queue. Returns `false` if it was no longer there (already
-    /// processed or deleted).
+    /// processed or deleted): its batch, if any, is then left alone.
     ///
     /// The `LREM` is sent once (repeated after a dropped connection it would answer 0 for a
     /// job it had removed); if it fails, the job's presence decides between `true` (gone) and
     /// the error (still there, or unknown).
     pub async fn delete(&self) -> Result<bool> {
         let featured = super::featured_job(&self.value);
+        if super::is_member(featured.as_ref()) && matches!(self.position().await, Ok(None)) {
+            return Ok(false);
+        }
         let reports = super::before_removal(
             &self.api,
             featured.as_slice(),
@@ -278,8 +281,16 @@ impl JobRecord {
             Ok(removed) => return Ok(removed > 0),
             Err(error) => error,
         };
-        let position: Result<Option<i64>> = self
-            .api
+        match self.position().await {
+            Ok(None) => Ok(true),
+            Ok(Some(_)) | Err(_) => Err(error),
+        }
+    }
+
+    /// The position of this job in its queue, or `None` if it is not there.
+    async fn position(&self) -> Result<Option<i64>> {
+        let (key, value) = (&keys::queue(&self.queue), &self.value);
+        self.api
             .redis()
             .with_retry(|mut conn| async move {
                 ::redis::cmd("LPOS")
@@ -288,11 +299,7 @@ impl JobRecord {
                     .query_async(&mut conn)
                     .await
             })
-            .await;
-        match position {
-            Ok(None) => Ok(true),
-            Ok(Some(_)) | Err(_) => Err(error),
-        }
+            .await
     }
 }
 

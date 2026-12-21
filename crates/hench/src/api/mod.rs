@@ -460,6 +460,12 @@ pub(crate) fn featured_job(value: &str) -> Option<JobPayload> {
     (job.bid.is_some() || job.unique.is_some()).then_some(job)
 }
 
+/// Whether the job of [`featured_job`] is a batch member. The API checks that a member is still
+/// where it was read before counting it dead: one that left (a worker took it) may yet succeed.
+pub(crate) fn is_member(featured: Option<&JobPayload>) -> bool {
+    featured.is_some_and(|job| job.bid.is_some())
+}
+
 /// The batch accounting of jobs the API removes (`featured_job`s), before their removal.
 pub(crate) async fn before_removal(
     api: &Api,
