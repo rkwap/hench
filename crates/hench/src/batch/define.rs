@@ -701,7 +701,7 @@ async fn build_template(
     }
     job.bid = parent.map(str::to_owned);
     job.batch_callback = Some(BatchCallback::new(bid, event));
-    let Some(mut job) = client.prepare_push(job).await? else {
+    let Some(mut job) = client.prepare_repush(job).await? else {
         tracing::warn!(
             bid,
             event = %event,

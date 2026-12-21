@@ -898,6 +898,36 @@ async fn x13_unique_callbacks_take_no_lock() {
     assert_feature_keys_expire(&redis).await;
 }
 
+/// Default job options making every job unique and throttled: a callback stays without
+/// uniqueness, and one that opted out of the throttle stays without it.
+#[tokio::test]
+async fn callback_templates_take_neither_uniqueness_nor_a_refused_throttle_from_the_defaults() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let client = redis.client().await.with_default_job_options(
+        JobOptions::new()
+            .unique_for(Duration::from_secs(60))
+            .throttle("api"),
+    );
+    let committed = Batch::new(&client)
+        .on(
+            hench::batch::BatchEvent::Success,
+            Pro::set().no_throttle(),
+            args("ok", "callback"),
+        )
+        .jobs(|jobs| async move {
+            Pro::perform_async(&jobs, args("ok", "member")).await?;
+            Ok::<_, hench::Error>(())
+        })
+        .await
+        .unwrap();
+    let stored = hgetall(&pool, &keys::batch(&committed.bid)).await;
+    let template = &stored["cb_success"];
+    assert!(template.contains(Pro::NAME), "{template}");
+    assert!(!template.contains("unique"), "{template}");
+    assert!(!template.contains("throttle"), "{template}");
+}
+
 /// X14: deleting and killing unique batch members through the API counts them dead and
 /// releases their locks; `kill_all` over 250 such members accounts each chunk.
 #[tokio::test]

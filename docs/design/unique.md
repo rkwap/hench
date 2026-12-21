@@ -543,8 +543,9 @@ After the existing steps (options merged, queue resolved, jid and `created_at` s
    queue (or `null` when `across_queues`).
 4. Remove `key` and `across_queues`.
 
-`Client::prepare_push` (scheduler and API moves) runs the same normalization: a job that already has a
-digest keeps it, so nothing is recomputed.
+`Client::prepare_repush` (scheduler and API moves, push backs) runs the same normalization without the
+default options' uniqueness: a job that already has a digest keeps it, so nothing is recomputed, and a
+job stored without uniqueness stays without it.
 
 #### 2.6.6 `raw_push` (`client.rs`)
 

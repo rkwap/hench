@@ -760,7 +760,7 @@ Spine details:
   the process is stopping is requeued instead (no retry, no error report) — the equivalent
   of Sidekiq's "exception caused by Shutdown". A job failing with class `hench::Interrupted`
   (`JobError::interrupted`, returned by iterable jobs that saved their cursor) is pushed back
-  to the *end* of its queue: the job as fetched goes through `Client::prepare_push` (client
+  to the *end* of its queue: the job as fetched goes through `Client::prepare_repush` (client
   middleware runs; jid and `created_at` kept, `enqueued_at` refreshed), then
   `Fetcher::push_back` writes it and acknowledges the fetched copy — for reliable fetch in one
   script (`LPOS` check, `SADD queues` + `LPUSH` or `ZADD schedule` if middleware scheduled it,
@@ -814,7 +814,7 @@ Spine details:
   `enqueued_at` is refreshed, `created_at` kept). A job never leaves Redis before it is written
   elsewhere: a script *leases* the earliest member with score ≤ now (`ZADD XX` of its score to
   now + 60 s, so that no other scheduler takes it meanwhile) and returns it with its original
-  score; then `Client::prepare_push` (normalization and client middleware, under
+  score; then `Client::prepare_repush` (normalization and client middleware, under
   `catch_unwind`: a panic is a rejected push) and one script, the API's `MOVE_OUT` (§7), that
   pushes the job to its queue (or the schedule, if middleware scheduled it) and only then
   `ZREM`s it, provided it is still in the set (so a script repeated after a dropped connection,
@@ -1109,7 +1109,9 @@ Implementation (api lane):
 - Deviations from Sidekiq, for safety:
   - Moves are atomic. `add_to_queue`/`retry`/`retry_all` parse the job (unparseable → error,
     job kept), drop any `at`, run the client's normalization and middleware through
-    `Client::prepare_push` (a crate-internal spine helper: `push` without delivery), then one
+    `Client::prepare_repush` (a crate-internal spine helper: `push` without delivery, for a job
+    already stored: the default job options fill its unset fields, except `unique` and
+    `throttle`, settled when it was first pushed), then one
     Lua script checks the member is still in the set, `LPUSH`es the job (encoded as `raw_push`
     does: `enqueued_at` set; or `ZADD schedule` without `at`/`enqueued_at` if middleware
     scheduled it) with `SADD queues`, and only then `ZREM`s it. Writes that can fail (OOM)
@@ -1139,7 +1141,7 @@ Implementation (api lane):
     moved or was deleted). Idempotent commands keep the retry (a remote signal may be
     delivered twice after a dropped connection, which is harmless). Redis being unavailable is
     recognized by error kind and code, including the errors inside an aborted transaction or
-    a pipeline. `Client::push` and `Client::prepare_push` share one middleware-and-revalidate
+    a pipeline. `Client::push` and `Client::prepare_repush` share one middleware-and-revalidate
     step (`run_middleware`), and `redis_push` and the move scripts share one encoding
     (`client::Stored`: scheduled without `at`/`enqueued_at`, or queued with `enqueued_at`).
   - `entries()` offsets pages by the removals of the entries it yielded only (a private
@@ -1241,7 +1243,7 @@ up to 8 h, `Error::Config` beyond).
 - An interrupted job (`JobError::interrupted`, from an iterable job) is pushed again through the
   testing client, as a worker would push it back: a fake client captures it at the end of its
   queue (`drain` goes on and finishes it), an inline client runs it again at once — in a loop
-  in the execution that was interrupted (after `Client::prepare_push`, so client middleware
+  in the execution that was interrupted (after `Client::prepare_repush`, so client middleware
   runs, and with a fresh `enqueued_at`), not through a nested push, so hundreds of
   interruptions do not grow the stack. (Jobs a running job pushes to an inline client still run
   nested, as in Sidekiq: a chain of a few dozen can overflow a 2 MiB test thread in debug
@@ -1969,7 +1971,8 @@ the scripts that write its outcome, never by middleware around them.
   `across_queues` removed, `on_conflict` stripped by `Stored::encode`); a supplied digest must be
   1–128 characters of `[A-Za-z0-9_-]`. Retries, requeues, the scheduler and API moves reuse it
   (they never take locks: Sidekiq Ent #2499; a job moved later keeps the lock it holds, and one
-  whose move client middleware stops is deleted, releasing it). Raw pushes never call
+  whose move client middleware stops is deleted, releasing it), and a job stored without
+  uniqueness stays without it, whatever the client's `default_job_options`. Raw pushes never call
   `Job::unique_key`.
 - **API.** `Unique { ttl, until, on_conflict, across_queues, key, digest }` (field-wise
   `merge`), `UniqueOption::{Disabled, Enabled}` (JSON `false` or object; the payload field is

@@ -413,3 +413,92 @@ async fn typed_pushes_apply_the_unique_key_when_the_client_defaults_make_jobs_un
             .is_some()
     );
 }
+
+/// Records whether each execution is unique; interrupted the first time with `interrupt`.
+#[derive(Default)]
+struct Observed;
+
+impl Job for Observed {
+    const NAME: &'static str = "moves::Observed";
+    type Args = (String,);
+
+    async fn perform(&self, ctx: &JobContext, (mode,): Self::Args) -> Result<(), JobError> {
+        let runs = ctx.data::<Runs>()?;
+        let seen = format!("{mode}:unique={}", ctx.unique().is_some());
+        runs.record(seen);
+        if mode == "interrupt" && runs.count("again") == 0 {
+            runs.record("again");
+            return Err(JobError::interrupted());
+        }
+        Ok(())
+    }
+}
+
+/// A job stored without uniqueness or a throttle keeps to that: the default job options, which
+/// apply when a job is first pushed, do not give them back when it moves.
+#[tokio::test]
+async fn an_api_move_keeps_a_job_without_the_default_uniqueness_and_throttle() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let client = redis.client().await.with_default_job_options(
+        JobOptions::new()
+            .unique_for(Duration::from_secs(600))
+            .throttle("api"),
+    );
+    let jid = Observed::set()
+        .not_unique()
+        .no_throttle()
+        .delay(Duration::from_secs(600))
+        .perform_async(&client, ("moved".to_owned(),))
+        .await
+        .unwrap()
+        .unwrap();
+    let scheduled = Api::from_client(client.clone()).scheduled();
+    let entry = scheduled.find_job(&jid).await.unwrap().unwrap();
+    assert!(entry.add_to_queue().await.unwrap());
+    let job = queue_jobs(&pool, "default").await.remove(0);
+    assert_eq!((job.unique, job.throttle), (None, None));
+}
+
+/// The same for the scheduler and the push back of an interrupted job (the job would run as a
+/// unique one without a lock, count a lapse, and take the lock at its next failure).
+#[tokio::test]
+async fn workers_keep_a_job_without_the_default_uniqueness() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let runs = Arc::new(Runs::default());
+    let hench = redis
+        .builder()
+        .await
+        .register(Observed)
+        .data_arc(runs.clone())
+        .default_job_options(JobOptions::new().unique_for(Duration::from_secs(600)))
+        .build()
+        .await
+        .unwrap();
+    let launcher = hench.start().await.unwrap();
+    Observed::set()
+        .not_unique()
+        .delay(Duration::from_millis(50))
+        .perform_async(hench.client(), ("due".to_owned(),))
+        .await
+        .unwrap()
+        .unwrap();
+    Observed::set()
+        .not_unique()
+        .perform_async(hench.client(), ("interrupt".to_owned(),))
+        .await
+        .unwrap()
+        .unwrap();
+    runs.wait_for(4).await;
+    launcher.stop().await.unwrap();
+    assert_eq!(runs.count("due:unique=false"), 1, "{:?}", runs.entries());
+    assert_eq!(
+        runs.count("interrupt:unique=false"),
+        2,
+        "{:?}",
+        runs.entries()
+    );
+    let lapses: Vec<String> = cmd(&pool, &redis_cmd!("KEYS", "u|*")).await;
+    assert!(lapses.is_empty(), "{lapses:?}");
+}

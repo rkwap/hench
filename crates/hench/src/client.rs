@@ -625,10 +625,28 @@ impl Client {
 
     /// What [`Client::push`] does before delivering a job: normalizes it and runs client
     /// middleware, returning the job as [`Client::raw_push`] would receive it, or `None` if
-    /// middleware stopped the push. Lets [`crate::api`] move a job out of a sorted set and into
-    /// its queue in one atomic step.
+    /// middleware stopped the push. For the first push of a job another step delivers (a
+    /// periodic tick).
+    #[cfg(feature = "periodic")]
     pub(crate) async fn prepare_push(&self, payload: JobPayload) -> Result<Option<JobPayload>> {
         let payload = self.normalize(payload, None)?;
+        self.run_middleware(payload).await
+    }
+
+    /// What [`Client::push`] does before delivering a job, for one normalized before: a stored job
+    /// pushed again as it moves (the scheduler, the API, an interrupted job's push back; each
+    /// then moves it in one atomic step), or a batch's callback. The default job options fill its
+    /// unset fields, except uniqueness and the throttle: these were settled then. A job without
+    /// them opted out or gave them up, and a move takes no lock.
+    pub(crate) async fn prepare_repush(
+        &self,
+        mut payload: JobPayload,
+    ) -> Result<Option<JobPayload>> {
+        let (unique, throttle) = (payload.unique.take(), payload.throttle.take());
+        let mut payload = self.normalize_common(payload, None)?;
+        payload.unique = unique;
+        payload.throttle = throttle;
+        self.normalize_features(&mut payload)?;
         self.run_middleware(payload).await
     }
 

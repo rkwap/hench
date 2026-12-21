@@ -580,7 +580,7 @@ impl Processor {
         let original = work.parse().unwrap_or_else(|_| job.clone());
         let original = unique::engine::continuation(fetched, original);
         // A panicking client middleware is a rejected push, not a crashed processor.
-        let prepared = AssertUnwindSafe(engine.client.prepare_push(original))
+        let prepared = AssertUnwindSafe(engine.client.prepare_repush(original))
             .catch_unwind()
             .await
             .unwrap_or_else(|panic| Err(Error::Job(JobError::panic(panic))))

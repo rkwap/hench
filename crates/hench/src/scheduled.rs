@@ -343,7 +343,7 @@ async fn push(engine: &Engine, set: &'static str, member: &[u8], score: f64) -> 
     // The job as stored, for the removals of the features (a batch member, a unique job).
     let featured = (job.bid.is_some() || job.unique.is_some()).then(|| job.clone());
     // A panicking client middleware is a rejected push, not a crashed scheduler.
-    let prepared = AssertUnwindSafe(engine.client.prepare_push(job))
+    let prepared = AssertUnwindSafe(engine.client.prepare_repush(job))
         .catch_unwind()
         .await
         .unwrap_or_else(|panic| Err(Error::Job(JobError::panic(panic))))
