@@ -94,10 +94,12 @@ impl ServerConfig {
                  --password, or put an authenticating proxy in front"
             );
         }
-        let every_host = args.allowed_hosts.iter().any(|host| host == "*")
-            || (credentials.is_some() && args.allowed_hosts.is_empty());
-        let allowed_hosts =
-            (!every_host).then(|| AllowedHosts::new(args.allowed_hosts.iter().cloned()));
+        // Blank entries (an empty HENCH_WEB_ALLOWED_HOSTS, a trailing comma) name no host.
+        let mut names = args.allowed_hosts.clone();
+        names.retain(|host| !host.is_empty());
+        let every_host =
+            names.iter().any(|host| host == "*") || (credentials.is_some() && names.is_empty());
+        let allowed_hosts = (!every_host).then(|| AllowedHosts::new(names));
         Ok(Self {
             bind: args.bind,
             credentials,

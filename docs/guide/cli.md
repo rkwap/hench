@@ -38,6 +38,12 @@ hench limits                # the limiters and throttles: show, reset, clear-lin
 hench locks                 # the locks of unique jobs: show, release, release-all
 ```
 
+`hench web` also reads its options from the environment: `HENCH_WEB_BIND`,
+`HENCH_WEB_USERNAME`, `HENCH_WEB_PASSWORD`, `HENCH_WEB_PREFIX`, `HENCH_WEB_ALLOWED_HOSTS`,
+`HENCH_WEB_MAX_CONNECTIONS`, and the switches `HENCH_WEB_READ_ONLY` and `HENCH_WEB_API`, which
+take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` or an empty value (any other word
+is an error).
+
 With `--api`, `GET <prefix>/api/v1/stats`, `/queues` and `/processes` return JSON and
 `POST <prefix>/api/v1/jobs` enqueues `{"class": "...", "args": [...], "queue": "...", "in":
 60}`. Each process of `/processes` (and of `hench processes --json`) lists the names of the

@@ -241,6 +241,19 @@ fn web_arguments_are_parsed_and_validated() {
             .allowed_hosts
             .is_none()
     );
+    // Blank entries name no host.
+    let blank = &[
+        "web",
+        "--username",
+        "a",
+        "--password",
+        "b",
+        "--allowed-host",
+    ];
+    let hosts = |value| config_of(&[&blank[..], &[value]].concat()).allowed_hosts;
+    assert!(hosts("").is_none());
+    let trailing = hosts("x.example, ,").expect("one name is listed");
+    assert!(trailing.allows("x.example") && !trailing.allows("y.example"));
     // Malformed values.
     for args in [
         &["web", "--bind", "nowhere"][..],
@@ -976,6 +989,52 @@ async fn the_binary_refuses_the_health_check_path_as_prefix() {
         assert!(stderr.contains("health check"), "{prefix}: {stderr}");
         assert!(!stderr.contains("panicked"), "{prefix}: {stderr}");
     }
+}
+
+#[tokio::test]
+async fn switches_and_hosts_in_the_environment_take_the_usual_values() {
+    // Clap's own flags accept only `true` and `false` in the environment: `HENCH_WEB_API=1`,
+    // or a variable left empty in a compose file, kept the server from starting.
+    let web = |variables: &[(&str, &str)], args: &[&str]| {
+        tokio::process::Command::new(binary())
+            .arg("web")
+            .args(args)
+            .env("HENCH_REDIS_URL", "redis://127.0.0.1:1")
+            .envs(variables.iter().copied())
+            .output()
+    };
+    // Each run is refused after its arguments were read (exit code 1, not a usage error).
+    for on in ["1", "yes", "on", "true"] {
+        let output = web(&[("HENCH_WEB_API", on)], &["--bind", "0.0.0.0:0"]).await;
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(1), "{on}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("refusing to serve the JSON API"),
+            "{stderr}"
+        );
+    }
+    for off in ["0", "no", "off", "false", ""] {
+        let variables = [
+            ("HENCH_WEB_API", off),
+            ("HENCH_WEB_READ_ONLY", off),
+            ("HENCH_WEB_ALLOWED_HOSTS", ""),
+        ];
+        // The API would be refused first.
+        let args = ["--bind", "192.0.2.1:7420"];
+        let output = web(&variables, &args).await.unwrap();
+        assert_eq!(output.status.code(), Some(1), "{off}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cannot listen on"), "{stderr}");
+    }
+    // An unknown word is an error, never a guess.
+    let output = web(&[("HENCH_WEB_READ_ONLY", "maybe")], &[]).await.unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--read-only") && stderr.contains("yes/no"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]
