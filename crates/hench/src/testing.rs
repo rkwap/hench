@@ -734,6 +734,11 @@ impl FakeStore {
     fn lock(&self) -> MutexGuard<'_, FakeJobs> {
         self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Forgets the captured job `jid` of `class`; the others keep their places.
+    pub(crate) fn remove(&self, class: &str, jid: &str) {
+        self.lock().remove(class, jid);
+    }
 }
 
 impl Default for FakeStore {
@@ -760,6 +765,16 @@ impl FakeJobs {
             .or_default()
             .push_back((sequence, job));
         sequence
+    }
+
+    /// Forgets the job `jid` of `class`.
+    fn remove(&mut self, class: &str, jid: &str) {
+        if let Some(jobs) = self.by_class.get_mut(class) {
+            jobs.retain(|(_, job)| job.jid != jid);
+            if jobs.is_empty() {
+                self.by_class.remove(class);
+            }
+        }
     }
 
     fn of_class(&self, class: &str) -> Vec<JobPayload> {

@@ -5,6 +5,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hench::limit::OverLimit;
 use hench::prelude::*;
 use hench::testing::Testing;
 use hench::{PushOutcome, Registry};
@@ -73,9 +74,23 @@ impl Job for Sync {
                     Ok(())
                 }
             }
+            "over" => Err(JobError::over_limit(OverLimit::new("api"))),
+            "debounce" => {
+                debounced(ctx.client(), 3).await?;
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
+}
+
+/// Pushes job `key` for later, replacing the one waiting for the same key.
+async fn debounced(client: &Client, key: i64) -> hench::Result<PushOutcome> {
+    Sync::set()
+        .delay(Duration::from_secs(30))
+        .on_conflict(OnConflict::Replace)
+        .push_outcome(client, (key, "later".to_owned()))
+        .await
 }
 
 fn testing(seen: &Arc<Seen>) -> Testing {
@@ -241,6 +256,47 @@ async fn debounce_pushes_replace_a_captured_scheduled_job() {
             .unwrap(),
         PushOutcome::Duplicate { .. }
     ));
+}
+
+/// The jobs captured beside a replaced one keep their place and are left as they are.
+#[tokio::test]
+async fn debounce_pushes_leave_the_other_captured_jobs_alone() {
+    let client = testing(&Arc::default()).fake();
+    debounced(&client, 1).await.unwrap();
+    Sync::perform_async(&client, (2, "queued".into()))
+        .await
+        .unwrap();
+    client
+        .push(JobPayload::new("Other", vec![json!(3)]))
+        .await
+        .unwrap();
+    let before = client.all_jobs();
+    let replaced = debounced(&client, 1).await.unwrap();
+    assert!(matches!(replaced, PushOutcome::Replaced { .. }));
+    let after = client.all_jobs();
+    assert_eq!(after[..2], before[1..]);
+    assert_eq!(after.len(), 3);
+    assert_eq!(after[2].args[0], json!(1), "captured last");
+}
+
+/// A job parked over a limit does not run again in the drain that parked it, even when another
+/// job of the drain replaces a captured one of its class.
+#[tokio::test]
+async fn debounce_pushes_during_a_drain_do_not_run_parked_jobs_again() {
+    let seen = Arc::new(Seen::default());
+    let client = testing(&seen).fake();
+    for (key, mode) in [(1, "over"), (2, "debounce")] {
+        Sync::perform_async(&client, (key, mode.into()))
+            .await
+            .unwrap();
+    }
+    debounced(&client, 3).await.unwrap();
+    client.drain::<Sync>().await.unwrap();
+    let runs = seen.runs.lock().unwrap().clone();
+    assert_eq!(runs, ["1:over", "2:debounce", "3:later"]);
+    let parked = client.jobs::<Sync>();
+    assert_eq!(parked.len(), 1);
+    assert!(parked[0].limited.is_some());
 }
 
 #[tokio::test]
