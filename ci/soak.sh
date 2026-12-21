@@ -11,18 +11,19 @@
 #             stale-procs; with --short: crash proxy redis-none stale-sched pro pro-crash
 #             pro-redis-none)
 #
-# Needs redis-server in PATH. Environment: SOAK (the harness binary, default
-# target/release/examples/soak, built here when missing), HENCH_BIN (a `hench` binary from
-# hench-server: the dashboard's JSON API is then sampled and checked), SOAK_PORT (the first of
-# the three local ports used, default 26379).
+# Needs redis-server in PATH. Environment: SOAK (a harness binary to run instead of
+# building this checkout's), HENCH_BIN (a `hench` binary from hench-server: the dashboard's JSON
+# API is then sampled and checked), SOAK_PORT (the first of the three local ports used, default
+# 26379).
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-cd "$root"
-target=${CARGO_TARGET_DIR:-$root/target}
-soak=${SOAK:-$target/release/examples/soak}
-if [ ! -x "$soak" ]; then
+cd "$root" || exit 1
+soak=${SOAK:-}
+if [ -z "$soak" ]; then
+  # Always built: a binary left from before a change would test the old code.
   cargo build --release -p hench --example soak || exit 1
+  soak=${CARGO_TARGET_DIR:-$root/target}/release/examples/soak
 fi
 command -v redis-server >/dev/null || { echo "soak: redis-server is not installed" >&2; exit 1; }
 
