@@ -8,6 +8,7 @@ use std::time::Duration;
 use clap::Parser;
 use hench::api::Api;
 use hench::limit::ThrottleOption;
+use hench::redis_rs;
 use hench::test_util::TestRedis;
 use hench::unique::{OnConflict, UniqueUntil};
 use hench_server::cli::{Cli, Command, Section};
@@ -200,6 +201,77 @@ async fn enqueue_reports_duplicates_without_failing() {
     assert!(error.to_string().contains(&holder), "{error}");
     let api = Api::new(redis.pool().await);
     assert_eq!(api.queue("default").size().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn ids_from_redis_cannot_send_escape_sequences_to_the_terminal() {
+    // A job id is whatever the pushing code chose; digests and batch ids are read back from
+    // their indexes.
+    const EVIL: &str = "evil\u{1b}[2J\u{1b}]0;pwned\u{7}";
+    const SPELLED: &str = "evil\\u{1b}[2J\\u{1b}]0;pwned\\u{7}";
+    let redis = TestRedis::start().await;
+    let url = redis.url();
+    let api = Api::new(redis.pool().await);
+    let mut holder = hench::JobPayload::new("sync", vec![]);
+    holder.jid = EVIL.to_owned();
+    holder.unique = Some(hench::Unique::new(Duration::from_secs(600)).into());
+    api.client().push(holder).await.unwrap();
+    let digest = hench::unique::digest("sync", Some("default"), &json!([])).unwrap();
+    let mut conn = api.redis().conn().await.unwrap();
+    let expiry = hench::now_secs_f64() + 600.0;
+    for index in [hench::keys::UNIQUE_LOCKS, hench::keys::BATCHES] {
+        let _: i64 = redis_rs::cmd("ZADD")
+            .arg(index)
+            .arg(expiry)
+            .arg(EVIL)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+    }
+    let _: i64 = redis_rs::cmd("COPY")
+        .arg(hench::keys::unique_lock(&digest))
+        .arg(hench::keys::unique_lock(EVIL))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let _: i64 = redis_rs::cmd("HSET")
+        .arg(hench::keys::batch(EVIL))
+        .arg(&["v", "1", "created_at", "1700000000"])
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+
+    let enqueue = [
+        "enqueue",
+        "sync",
+        "--queue",
+        "default",
+        "--unique-for",
+        "1m",
+    ];
+    for args in [&enqueue[..], &["locks"], &["batches", "--state", "all"]] {
+        let mut argv = vec!["--redis-url", url.as_str()];
+        argv.extend_from_slice(args);
+        let mut out = Vec::new();
+        hench_server::run(parse(&argv).unwrap(), &mut out)
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(SPELLED), "{args:?}: {text:?}");
+        assert!(!text.contains('\u{1b}'), "{args:?}: {text:?}");
+    }
+    // The binary's error messages too.
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_hench"))
+        .args(enqueue)
+        .args(["--on-conflict", "error"])
+        .env("HENCH_REDIS_URL", &url)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(SPELLED), "{stderr:?}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
 }
 
 #[tokio::test]

@@ -1674,8 +1674,9 @@ and the message), so a `retry: false` batch member's failure summary names its e
   one of `success`, `start`, `expired` (`422` otherwise); a stored job's `unique` stays
   lenient (a policy a newer version wrote reads as `success`), which at the API turned typos
   into other lock semantics (`"until": "expire"` held until success). The commands print the
-  values they read from Redis (jids, parents, classes, names) with control characters
-  spelled out, and times relative to now in both directions (`5 minutes ago`, `in 29 days`).
+  values they read from Redis (job, batch and lock ids, parents, classes, names), and every
+  error message, with control characters spelled out, and times relative to now in both
+  directions (`5 minutes ago`, `in 29 days`).
   `hench periodic next` answers without connecting to Redis.
 
 ## 9a. Module ownership (spine and lanes)

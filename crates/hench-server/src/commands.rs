@@ -273,7 +273,7 @@ pub async fn enqueue<W: Write>(api: &Api, args: EnqueueArgs, out: &mut W) -> any
             if args.json {
                 writeln!(out, "{}", json!({"jid": null, "duplicate_of": holder}))?;
             } else {
-                writeln!(out, "duplicate of {holder}")?;
+                writeln!(out, "duplicate of {}", monitor::printable(&holder))?;
             }
             return Ok(());
         }

@@ -12,7 +12,9 @@ async fn main() -> ExitCode {
     match hench_server::run(cli, &mut stdout).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("hench: {error:#}");
+            // Errors name jobs, locks and schedules read from Redis.
+            let message = format!("{error:#}");
+            eprintln!("hench: {}", hench_server::monitor::printable(&message));
             ExitCode::FAILURE
         }
     }

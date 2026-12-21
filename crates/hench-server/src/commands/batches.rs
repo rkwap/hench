@@ -294,7 +294,7 @@ async fn list<W: Write>(api: &Api, args: &ListArgs, out: &mut W) -> anyhow::Resu
             .iter()
             .map(|summary| {
                 vec![
-                    summary.bid.clone(),
+                    printable(&summary.bid).into_owned(),
                     state_name(summary.state()).to_owned(),
                     summary.total.to_string(),
                     summary.pending.to_string(),
@@ -367,7 +367,7 @@ async fn show<W: Write>(api: &Api, bid: &str, json: bool, out: &mut W) -> anyhow
     let now = SystemTime::now();
     let when = |at: SystemTime| format!("{} ({})", rfc3339(at), relative(at, now));
     let mut rows: Vec<(&str, String)> = vec![
-        ("Batch", status.bid.clone()),
+        ("Batch", printable(&status.bid).into_owned()),
         ("State", state_name(status.state()).to_owned()),
     ];
     if let Some(description) = &status.description {
