@@ -1,6 +1,6 @@
 //! The dashboard in a real browser: the behaviour of its scripts and styles (live refresh,
-//! the dashboard's refresh slider and status line, the metrics pages' refresh, layout at
-//! phone width, contrast; the feature tabs and a job carrying every feature in both themes).
+//! the dashboard's refresh slider and status line, the metrics pages' refresh, the
+//! selection after the Back button, layout at phone width, contrast; the feature tabs and a job carrying every feature in both themes).
 //!
 //! Each test serves a dashboard over TCP and runs a Playwright script from `tests/browser/`
 //! with Node. They need `node` with the `playwright` package and its Chromium; without them
@@ -110,6 +110,22 @@ async fn seed(app: &App) {
     .await;
 }
 
+/// Metrics of eight classes in the current minute, `FakeClass7` the slowest.
+async fn seed_metrics(app: &App) {
+    let tracker = Tracker::new();
+    for index in 0..8_u64 {
+        let class = format!("FakeClass{index}");
+        for run in 0..=index {
+            tracker.track(
+                &class,
+                Duration::from_millis(10 + 30 * run),
+                Outcome::Success,
+            );
+        }
+    }
+    tracker.flush(&app.pool).await.expect("metrics flush");
+}
+
 #[tokio::test]
 async fn live_refresh_keeps_the_keyboard_focus() {
     if !browser_available() {
@@ -139,20 +155,21 @@ async fn the_metrics_refresh_keeps_open_tables_and_focus() {
         return;
     }
     let app = App::new().await;
-    let tracker = Tracker::new();
-    for index in 0..8_u64 {
-        let class = format!("FakeClass{index}");
-        for run in 0..=index {
-            tracker.track(
-                &class,
-                Duration::from_millis(10 + 30 * run),
-                Outcome::Success,
-            );
-        }
-    }
-    tracker.flush(&app.pool).await.expect("metrics flush");
+    seed_metrics(&app).await;
     let base = serve(&app, |web| web).await;
     run_script("metrics_refresh.js", &[&base]).await;
+}
+
+#[tokio::test]
+async fn nothing_is_ticked_after_going_back() {
+    if !browser_available() {
+        return;
+    }
+    let app = App::new().await;
+    seed(&app).await;
+    seed_metrics(&app).await;
+    let base = serve(&app, |web| web).await;
+    run_script("back.js", &[&base]).await;
 }
 
 #[tokio::test]

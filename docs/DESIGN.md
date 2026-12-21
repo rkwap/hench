@@ -1397,7 +1397,8 @@ and the message), so a `retry: false` batch member's failure summary names its e
   any other. Queue: newest or oldest first with positions (the place in line: 1 is the next to
   run, also in filtered lists), pager, Delete per job. Retries/scheduled/morgue: soonest first
   (dead jobs: latest first), checkboxes (select all, shift-click ranges, buttons disabled until
-  something is selected), bulk actions, and all-jobs actions whose confirmations name the whole
+  something is selected; `autocomplete="off"`, as browsers restore ticks by position after
+  Back, on other rows when the list changed), bulk actions, and all-jobs actions whose confirmations name the whole
   set and its size (`Delete all 340 dead jobs?`) — not offered in filtered lists, where they
   would not act on the matches only (select the matches instead). A page past the end of a list
   that is not empty (its last rows were just removed) shows the last page instead of an empty
