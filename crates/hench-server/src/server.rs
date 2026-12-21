@@ -94,9 +94,15 @@ impl ServerConfig {
                  --password, or put an authenticating proxy in front"
             );
         }
-        // Blank entries (an empty HENCH_WEB_ALLOWED_HOSTS, a trailing comma) name no host.
+        // Blank entries (a trailing comma) name no host. Nothing but blanks is a mistake
+        // (`--allowed-host "$HOST"` with the variable unset), which must not mean "every host".
         let mut names = args.allowed_hosts.clone();
         names.retain(|host| !host.is_empty());
+        if names.is_empty() && !args.allowed_hosts.is_empty() {
+            bail!(
+                "--allowed-host (HENCH_WEB_ALLOWED_HOSTS) names no host: name one or leave it out"
+            );
+        }
         let every_host =
             names.iter().any(|host| host == "*") || (credentials.is_some() && names.is_empty());
         let allowed_hosts = (!every_host).then(|| AllowedHosts::new(names));

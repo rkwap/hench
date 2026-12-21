@@ -256,8 +256,8 @@ pub fn parse_switch(text: &str) -> Result<bool, String> {
     }
 }
 
-/// Parses an entry of `--allowed-host`. Blank entries (an empty `HENCH_WEB_ALLOWED_HOSTS`, a
-/// trailing comma) name no host: [`ServerConfig::from_args`] leaves them out.
+/// Parses an entry of `--allowed-host`. Blank entries (a trailing comma) name no host:
+/// [`ServerConfig::from_args`] leaves them out, and refuses a list of nothing else.
 ///
 /// [`ServerConfig::from_args`]: crate::server::ServerConfig::from_args
 fn parse_host_entry(text: &str) -> Result<String, String> {

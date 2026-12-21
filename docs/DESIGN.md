@@ -1550,7 +1550,7 @@ and the message), so a `retry: false` batch member's failure summary names its e
   /path] [--api] [--allowed-host HOST].. [--title T] [--poll-interval 5s] [--max-connections
   512]` (env `HENCH_WEB_BIND`, `HENCH_WEB_USERNAME`, `HENCH_WEB_PASSWORD`,
   `HENCH_WEB_READ_ONLY`, `HENCH_WEB_PREFIX`, `HENCH_WEB_API`, `HENCH_WEB_ALLOWED_HOSTS`
-  comma-separated, blank entries left out, `HENCH_WEB_MAX_CONNECTIONS`; the switches take
+  comma-separated, blank entries left out but not all of them, `HENCH_WEB_MAX_CONNECTIONS`; the switches take
   `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`/nothing, any other word is an error): the
   dashboard at the prefix (mounted with `nest_service`, so `<prefix>/` is the home page too; `/`
   redirects to it; `/healthz` and paths with a `.` or `..` segment, which browsers resolve, are
