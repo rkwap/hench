@@ -286,12 +286,36 @@ async fn serve_connection(
     }
 }
 
+/// How a request is refused before its handler runs (a status and a sentence): in plain text
+/// ([`plain_text`]) or, for the JSON API, as its JSON errors (`json_api::refusal`).
+pub type Refusal = fn(StatusCode, &str) -> Response;
+
+/// A [`Refusal`] in plain text.
+pub fn plain_text(status: StatusCode, message: &str) -> Response {
+    (status, format!("{message}\n")).into_response()
+}
+
 /// Middleware: reads the request body within [`Limits::body_timeout`] and
 /// [`MAX_BODY_BYTES`] before the handler runs (`408 Request Timeout` or `413 Payload Too
-/// Large` otherwise), so that a client trickling a body cannot hold a request open. Applied
-/// inside the host and credential checks, so unauthenticated requests are refused before
-/// their body is read.
-pub async fn read_body(timeout: Duration, request: Request, next: Next) -> Response {
+/// Large` otherwise, written by `refusal`), so that a client trickling a body cannot hold a
+/// request open. Applied inside the host and credential checks, so unauthenticated requests
+/// are refused before their body is read.
+pub async fn read_body(
+    timeout: Duration,
+    refusal: Refusal,
+    request: Request,
+    next: Next,
+) -> Response {
+    // The body was not read whole: the connection closes after the refusal, so that the rest
+    // of the body is never read as the next request.
+    let refuse = |status, message| {
+        let mut response = refusal(status, message);
+        response.headers_mut().insert(
+            http::header::CONNECTION,
+            http::HeaderValue::from_static("close"),
+        );
+        response
+    };
     let (parts, body) = request.into_parts();
     // A declared length beyond the limit is refused without reading anything.
     let too_large = || {
@@ -328,17 +352,6 @@ pub async fn read_body(timeout: Duration, request: Request, next: Next) -> Respo
     };
     next.run(Request::from_parts(parts, Body::from(bytes)))
         .await
-}
-
-/// A plain-text refusal of a request whose body was not read whole: the connection closes
-/// after it, so that the rest of the body is never read as the next request.
-fn refuse(status: StatusCode, message: &str) -> Response {
-    let mut response = (status, format!("{message}\n")).into_response();
-    response.headers_mut().insert(
-        http::header::CONNECTION,
-        http::HeaderValue::from_static("close"),
-    );
-    response
 }
 
 /// A stream whose writes fail (`TimedOut`) once they have made no progress for `timeout`: a

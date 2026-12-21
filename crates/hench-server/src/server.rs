@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::auth::{self, Credentials};
 use crate::cli::{self, HEALTH_PATH, WebArgs};
-use crate::connections::{self, Limits};
+use crate::connections::{self, Limits, Refusal};
 use crate::hosts::AllowedHosts;
 use crate::json_api;
 
@@ -137,29 +137,23 @@ pub fn app(config: &ServerConfig, api: Api) -> Router {
     );
     // `nest_service` (unlike `nest`) also routes `<prefix>/` to the dashboard's home page: a
     // proxy's `location /hench/` answers `/hench` with a redirect there.
-    let mut protected = if prefix.is_empty() {
+    let dashboard = if prefix.is_empty() {
         dashboard
     } else {
         Router::new().nest_service(prefix, dashboard)
     };
+    let mut protected = guard(config, dashboard, connections::plain_text);
     if config.api {
         // A service, like the dashboard: every path under it reaches the API's router, whose
         // own fallbacks answer unknown paths and methods in JSON.
         protected = protected.nest_service(
             &format!("{prefix}/api/v1"),
-            json_api::router(api.clone(), config.read_only),
+            guard(
+                config,
+                json_api::router(api.clone(), config.read_only),
+                json_api::refusal,
+            ),
         );
-    }
-    // Inside the checks below: a refused request's body is never read.
-    let body_timeout = config.limits.body_timeout;
-    protected = protected.layer(middleware::from_fn(move |request: Request, next: Next| {
-        connections::read_body(body_timeout, request, next)
-    }));
-    if let Some(credentials) = &config.credentials {
-        protected = protected.layer(middleware::from_fn_with_state(
-            credentials.clone(),
-            auth::require,
-        ));
     }
     // Outermost: a request for a foreign host name is refused before anything else (the
     // credentials' challenge included), for the API as for the dashboard.
@@ -185,6 +179,23 @@ pub fn app(config: &ServerConfig, api: Api) -> Router {
         );
     }
     app.layer(middleware::from_fn(log_requests))
+}
+
+/// `router` behind the credentials, when configured, and the reading of request bodies; what they
+/// refuse is answered by `refusal`.
+fn guard(config: &ServerConfig, router: Router, refusal: Refusal) -> Router {
+    let body_timeout = config.limits.body_timeout;
+    let router = router.layer(middleware::from_fn(move |request: Request, next: Next| {
+        connections::read_body(body_timeout, refusal, request, next)
+    }));
+    // Outside the reading: the body of a request without the credentials is never read.
+    match &config.credentials {
+        Some(credentials) => router.layer(middleware::from_fn_with_state(
+            (credentials.clone(), refusal),
+            auth::require,
+        )),
+        None => router,
+    }
 }
 
 /// `GET /healthz`: `PING`, answered within [`HEALTH_TIMEOUT`].

@@ -7,12 +7,14 @@ use std::sync::Arc;
 
 use axum::extract::{Request, State};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use http::{HeaderValue, StatusCode};
 use subtle::ConstantTimeEq;
+
+use crate::connections::Refusal;
 
 /// The user name and password a request must present.
 ///
@@ -87,16 +89,16 @@ fn decode_basic(header: &HeaderValue) -> Option<(String, String)> {
 }
 
 /// Middleware: lets requests with the right credentials through, answers the others with
-/// `401 Unauthorized` and a `WWW-Authenticate: Basic` challenge.
+/// `401 Unauthorized`, written by the [`Refusal`], and a `WWW-Authenticate: Basic` challenge.
 pub async fn require(
-    State(credentials): State<Credentials>,
+    State((credentials, refusal)): State<(Credentials, Refusal)>,
     request: Request,
     next: Next,
 ) -> Response {
     if credentials.allows(request.headers().get(AUTHORIZATION)) {
         return next.run(request).await;
     }
-    let mut response = (StatusCode::UNAUTHORIZED, "Authentication required\n").into_response();
+    let mut response = refusal(StatusCode::UNAUTHORIZED, "Authentication required");
     response.headers_mut().insert(
         WWW_AUTHENTICATE,
         HeaderValue::from_static("Basic realm=\"hench\", charset=\"UTF-8\""),
