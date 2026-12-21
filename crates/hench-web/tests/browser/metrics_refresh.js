@@ -1,6 +1,7 @@
 // The metrics page's minute refresh waits while the viewer reads a table view or explores a
 // chart with the keyboard (it used to close the table and drop the focus), and the overview's
-// table view follows the classes ticked in the table (web-functional-8).
+// table view follows the classes ticked in the table (web-functional-8). A class keeps its
+// color over a refresh that ranks the classes differently.
 // Usage: node metrics_refresh.js <dashboard URL, with metrics of 8 classes in the last hour>
 const { chromium } = require('playwright');
 const { check, done, eventually } = require('./support');
@@ -26,6 +27,8 @@ const { check, done, eventually } = require('./support');
           widths: Array.from(table.querySelectorAll('tbody tr')).map((row) => row.cells.length),
           rows: table.querySelectorAll('tbody tr').length,
           legend: Array.from(document.querySelectorAll('#metrics-chart [data-legend] .legend-item')).map((item) => item.textContent.trim()),
+          colors: Object.fromEntries(Array.from(document.querySelectorAll('#metrics-chart [data-legend] .legend-item')).map((item) => [item.textContent.trim(), getComputedStyle(item.querySelector('.legend-key')).backgroundColor])),
+          swatches: Object.fromEntries(Array.from(document.querySelectorAll('[data-series-toggle]:checked')).map((box) => [box.closest('th').textContent.trim(), getComputedStyle(box.parentNode.querySelector('[data-series-swatch]')).backgroundColor])),
         };
       });
     const followsTicks = (current, what) => {
@@ -74,6 +77,35 @@ const { check, done, eventually } = require('./support');
     current = await state();
     check(JSON.stringify(current.legend) === JSON.stringify(ticked), `the refresh keeps the ticked classes (${current.legend})`);
     followsTicks(current, 'after the refresh');
+
+    // The next refresh ranks the classes the other way round (its rows and series are reversed
+    // on the way to the page): each keeps its color, in the chart and in the table.
+    const before_colors = current.colors;
+    await page.route('**/metrics', async (route) => {
+      const response = await route.fetch();
+      const body = await page.evaluate((html) => {
+        const page = new DOMParser().parseFromString(html, 'text/html');
+        const figure = page.getElementById('metrics-chart');
+        const data = JSON.parse(figure.getAttribute('data-chart'));
+        data.series.reverse();
+        figure.setAttribute('data-chart', JSON.stringify(data));
+        const rows = page.querySelector('.metrics-table tbody');
+        Array.from(rows.rows).reverse().forEach((row, index) => {
+          row.querySelector('[data-series-toggle]').setAttribute('value', index);
+          rows.appendChild(row);
+        });
+        return page.documentElement.outerHTML;
+      }, await response.text());
+      await route.fulfill({ response, body });
+    });
+    await page.evaluate(() => { document.querySelector('#metrics-root .panel').dataset.mark = 'old'; });
+    await page.clock.runFor(61_000);
+    check(await eventually(page, () => document.querySelector('#metrics-root .panel').dataset.mark !== 'old'), 'the reordered page was swapped in');
+    current = await state();
+    const sorted = (colors) => JSON.stringify(Object.entries(colors).sort());
+    check(current.legend[0] !== ticked[0], `the classes are ranked differently (${current.legend} / ${ticked})`);
+    check(sorted(current.colors) === sorted(before_colors), `every class keeps its color (${sorted(before_colors)} / ${sorted(current.colors)})`);
+    check(sorted(current.swatches) === sorted(current.colors), `the table shows the chart's colors (${sorted(current.swatches)})`);
   } finally {
     await browser.close();
   }
