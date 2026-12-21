@@ -1455,12 +1455,14 @@ impl DeadSet {
     /// Adds the raw job `job` to the morgue now and trims it (Sidekiq's `DeadSet#kill`). With
     /// `notify`, the death handlers of the API's configuration run with a [`JobError`] of
     /// class `hench::Killed` (a job that cannot be parsed is still added, but handlers are
-    /// skipped with a warning).
+    /// skipped with a warning). A batch member counts as dead in its batch; a unique job
+    /// releases the lock it holds.
     pub async fn kill(&self, job: &str, notify: bool) -> Result<()> {
         let featured = super::featured_job(job);
         let reports =
             super::before_removal(&self.api, featured.as_slice(), BatchRemoval::Killed).await;
         self.add(job).await?;
+        unique::api::release_many(self.api.redis(), featured.as_slice()).await;
         if notify {
             self.notify(job, None);
         }
@@ -1474,6 +1476,7 @@ impl DeadSet {
         let reports =
             super::before_removal(&self.api, featured.as_slice(), BatchRemoval::Killed).await;
         self.add(job).await?;
+        unique::api::release_many(self.api.redis(), featured.as_slice()).await;
         self.notify(job, Some(error));
         super::after_removal(&self.api, reports).await;
         Ok(())
