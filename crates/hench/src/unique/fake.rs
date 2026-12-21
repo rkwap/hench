@@ -29,6 +29,9 @@ use crate::payload::{JobPayload, now_secs_f64};
 use crate::pro::{Classified, Fetched};
 use crate::unique::{LockRef, OnConflict, UniqueOption};
 
+/// The longest an in-memory lock lives (a century): the clock cannot count any duration.
+const MAX_TTL: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
 /// The in-memory locks of a testing client, its clones and its collecting clients.
 #[derive(Debug, Default)]
 pub(crate) struct UniqueTable {
@@ -116,7 +119,7 @@ impl TableState {
             lock.digest.clone(),
             FakeLock {
                 jid: lock.jid.clone(),
-                expires_at: now + ttl,
+                expires_at: now + ttl.min(MAX_TTL),
                 scheduled_at,
             },
         );
@@ -128,7 +131,7 @@ impl TableState {
         self.forget_expired(&lock.digest, now);
         match self.locks.get_mut(&lock.digest) {
             Some(held) if held.jid == lock.jid => {
-                held.expires_at = held.expires_at.max(now + ttl);
+                held.expires_at = held.expires_at.max(now + ttl.min(MAX_TTL));
                 held.scheduled_at = scheduled_at;
             }
             Some(_) => {}
@@ -263,9 +266,8 @@ pub(crate) fn after(client: &Client, fetched: &Fetched, classified: &Classified)
         Classified::OverLimit(reschedule) | Classified::Throttled(reschedule) => {
             // Kept captured, parked until its slot: the lock stays, like PUSH_BACK_UNIQUE.
             let now = Instant::now();
-            table
-                .state()
-                .hold(lock, lock.ttl + reschedule.delay, None, now);
+            let ttl = lock.ttl.saturating_add(reschedule.delay);
+            table.state().hold(lock, ttl, None, now);
         }
     }
 }
@@ -329,6 +331,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limit::Reschedule;
     use crate::unique::{Unique, UniqueUntil};
     use serde_json::json;
 
@@ -382,6 +385,23 @@ mod tests {
         );
         client.clear_unique_locks();
         assert_eq!(table.holder("d1"), None);
+    }
+
+    /// A delay beyond what the clock can count (an `over_limit_max_delay` of `Duration::MAX`)
+    /// keeps the lock; it used to panic.
+    #[tokio::test]
+    async fn jobs_parked_for_any_delay_keep_their_lock() {
+        let client = Client::fake();
+        let parked = job("aaaaaaaaaaaaaaaaaaaaaaaa", UniqueUntil::Success);
+        admit(&client, std::slice::from_ref(&parked));
+        let reschedule = Reschedule::throttled(&parked, "api", Duration::MAX, None);
+        after(
+            &client,
+            &Fetched::from_payload(&parked),
+            &Classified::Throttled(reschedule),
+        );
+        let holder = client.tables().unique.holder("d1");
+        assert_eq!(holder.as_deref(), Some(parked.jid.as_str()));
     }
 
     #[tokio::test(start_paused = true)]
