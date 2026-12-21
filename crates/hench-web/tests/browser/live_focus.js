@@ -1,6 +1,7 @@
 // "Live" list refresh must not take the keyboard focus away (web-functional-9): while focus
 // is on anything inside the page's content (a link, a button, a field), the refresh waits;
-// once focus is elsewhere, it swaps the content again.
+// once focus is elsewhere, it swaps the content again. Nor does it take away text being
+// selected (it waits), or scroll a wide table back to its first columns.
 // Usage: node live_focus.js <dashboard URL with a 2 s poll interval>
 const { chromium } = require('playwright');
 const { check, done, eventually } = require('./support');
@@ -48,6 +49,26 @@ const { check, done, eventually } = require('./support');
     const refreshed = await eventually(page, () => document.querySelector('#content .totals').dataset.mark !== 'old');
     check(refreshed, 'the content is refreshed once the focus left it');
     check(await page.evaluate(() => document.activeElement.id) === 'live-toggle', 'focus stays on the Live switch');
+
+    // Text selected in a row: the refresh waits.
+    await mark();
+    await page.evaluate(() => getSelection().selectAllChildren(document.querySelector('tbody .job-class')));
+    const selected = await page.evaluate(() => getSelection().toString());
+    await settle();
+    await settle();
+    check(selected !== '' && await page.evaluate(() => getSelection().toString()) === selected, `the selected text stays selected (${selected})`);
+    check(!(await swapped()), 'the content is not swapped while text is selected');
+    await page.evaluate(() => getSelection().removeAllRanges());
+
+    // A table wider than the window, scrolled to its last columns.
+    await page.setViewportSize({ width: 390, height: 900 });
+    const scrolled = () => page.evaluate(() => document.querySelector('.table-wrap').scrollLeft);
+    await page.evaluate(() => { document.querySelector('.table-wrap').scrollLeft = 150; });
+    check(await scrolled() === 150, `the table scrolls sideways (${await scrolled()})`);
+    await mark();
+    await page.clock.runFor(2_100);
+    check(await eventually(page, () => document.querySelector('#content .totals').dataset.mark !== 'old'), 'the content is refreshed once nothing is selected');
+    check(await scrolled() === 150, `the table stays scrolled over a refresh (${await scrolled()})`);
   } finally {
     await browser.close();
   }
