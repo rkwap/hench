@@ -45,6 +45,9 @@ struct Held {
     points: Vec<(Rule, u32)>,
     /// The counters' expiry (`None`: no bookkeeping).
     stats_ttl: Option<Duration>,
+    /// Whether a release was sent: a second one, after the first was dropped before its reply,
+    /// may find the leases gone.
+    released: AtomicBool,
     /// Stops the renewal task.
     renewal: Option<CancellationToken>,
     /// Held by a renewal in flight: a release waits for it, so that a renewal cannot take back a
@@ -132,6 +135,7 @@ impl Permit {
                 leases,
                 points,
                 stats_ttl,
+                released: AtomicBool::new(false),
                 renewal,
                 turn,
             }),
@@ -216,13 +220,17 @@ impl Held {
         for lease in self.leases.lock().iter_mut() {
             lease.stats_ttl_ms = None;
         }
+        let repeated = self.released.swap(true, Ordering::Relaxed);
         let released = self.store.release(&leases).await;
         for lease in &leases {
             wakeups::notify(&lease.state);
         }
         let released = released?;
         for (lease, outcome) in leases.iter().zip(released) {
-            if outcome != ReleaseOutcome::Released && warn_now(&format!("late:{}", lease.state)) {
+            if outcome != ReleaseOutcome::Released
+                && !repeated
+                && warn_now(&format!("late:{}", lease.state))
+            {
                 tracing::warn!(
                     limit = %lease.state,
                     "a concurrency permit was given back after its lease ended: another holder \

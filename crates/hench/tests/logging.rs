@@ -8,6 +8,7 @@ mod support;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use hench::prelude::*;
 use hench::test_util::TestRedis;
@@ -240,14 +241,14 @@ impl Job for GivesItsLockUp {
     type Args = (String,);
 
     fn options() -> JobOptions {
-        JobOptions::new().unique_for(std::time::Duration::from_secs(60))
+        JobOptions::new().unique_for(Duration::from_secs(60))
     }
 
     async fn perform(&self, ctx: &JobContext, (label,): Self::Args) -> Result<(), JobError> {
         let runs = ctx.data::<Runs>()?;
         let released = ctx.release_unique_lock().await?;
         runs.record(format!("{label}:released={released}"));
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
         runs.record(format!("{label}:done"));
         Ok(())
     }
@@ -314,7 +315,7 @@ impl Job for LosesItsReply {
     type Args = ();
 
     fn options() -> JobOptions {
-        JobOptions::new().unique_for(std::time::Duration::from_secs(60))
+        JobOptions::new().unique_for(Duration::from_secs(60))
     }
 
     async fn perform(&self, ctx: &JobContext, (): ()) -> Result<(), JobError> {
@@ -361,6 +362,32 @@ async fn a_repeated_acknowledgement_is_not_reported_as_a_lapse() {
         .filter(|line| line.contains(LosesItsReply::NAME) && line.contains("no longer held"))
         .collect();
     assert!(lapses.is_empty(), "{lapses:#?}");
+}
+
+/// A release of a permit whose future is dropped once it was sent is done again, and finds the
+/// slot given back already: no lease ended too early.
+#[tokio::test]
+async fn a_dropped_release_is_not_reported_as_an_overage() {
+    logs();
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let limiter = Limiter::concurrent("dropped-quietly", 1);
+    // Once before, so that Redis knows the scripts: the next release is a single request.
+    let warm = limiter.acquire(&pool).await.unwrap();
+    warm.release().await.unwrap();
+    let permit = limiter.acquire(&pool).await.unwrap();
+    cmd::<()>(&pool, &redis_cmd!("CLIENT", "PAUSE", 300, "ALL")).await;
+    let dropped = tokio::time::timeout(Duration::from_millis(50), permit.release()).await;
+    assert!(dropped.is_err(), "answered during the pause");
+    let stats = hench::keys::limit_stats('c', "dropped-quietly");
+    wait_for("the release", WAIT, || async {
+        let released: Option<u32> = cmd(&pool, &redis_cmd!("HGET", &stats, "h")).await;
+        released == Some(2)
+    })
+    .await;
+    // The second one was sent right after the first, on the same connection.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!logs().contains("limit:c:dropped-quietly"), "{}", logs());
 }
 
 /// A remote `TTIN` (`api::Process::dump`, Sidekiq's `dump_threads`) makes the process log what
