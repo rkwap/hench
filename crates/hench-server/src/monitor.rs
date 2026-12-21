@@ -261,15 +261,52 @@ pub struct JobMetricsInfo {
 
 /// Reads everything `hench stats` reports.
 pub async fn gather(api: &Api) -> hench::Result<Report> {
-    let now = SystemTime::now();
-    let stats = api.stats().await?;
+    Ok(Report {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        time: rfc3339(SystemTime::now()).unwrap_or_default(),
+        overview: overview(api).await?,
+        processes: processes(api).await?,
+        queues: queues(api).await?,
+        metrics: metrics(api).await?,
+    })
+}
+
+/// Reads the totals.
+pub async fn overview(api: &Api) -> hench::Result<Overview> {
+    Ok(Overview::from(&api.stats().await?))
+}
+
+/// Reads the live processes.
+pub async fn processes(api: &Api) -> hench::Result<Vec<ProcessInfo>> {
     let processes = api.processes().list().await?;
+    let now = SystemTime::now();
+    Ok(processes
+        .iter()
+        .map(|process| ProcessInfo::new(process, now))
+        .collect())
+}
+
+/// Reads the queues, by name.
+pub async fn queues(api: &Api) -> hench::Result<Vec<QueueInfo>> {
     let mut queues = Stats::queue_summaries(api).await?;
     queues.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(queues
+        .into_iter()
+        .map(|queue| QueueInfo {
+            name: queue.name,
+            size: queue.size,
+            latency: queue.latency,
+            paused: queue.paused,
+        })
+        .collect())
+}
+
+/// Reads the busiest job classes of the last hour.
+pub async fn metrics(api: &Api) -> hench::Result<Vec<JobMetricsInfo>> {
     let metrics = Query::new(api.redis())
         .top_jobs(Period::Minutes(60), None)
         .await?;
-    let metrics = metrics
+    Ok(metrics
         .sorted(SortBy::TotalTime)
         .into_iter()
         .take(METRICS_ROWS)
@@ -280,26 +317,7 @@ pub async fn gather(api: &Api) -> hench::Result<Report> {
             seconds: job.totals.seconds(),
             average_ms: job.totals.average_ms(),
         })
-        .collect();
-    Ok(Report {
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        time: rfc3339(now).unwrap_or_default(),
-        overview: Overview::from(&stats),
-        processes: processes
-            .iter()
-            .map(|process| ProcessInfo::new(process, now))
-            .collect(),
-        queues: queues
-            .into_iter()
-            .map(|queue| QueueInfo {
-                name: queue.name,
-                size: queue.size,
-                latency: queue.latency,
-                paused: queue.paused,
-            })
-            .collect(),
-        metrics,
-    })
+        .collect())
 }
 
 /// `text` with its control characters spelled out (`\n`, `\u{1b}`): names come from Redis,
