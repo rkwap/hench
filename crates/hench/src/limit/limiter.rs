@@ -745,11 +745,14 @@ pub(crate) async fn obtain(
         let slot_at = tokio::time::Instant::now() + wait;
         let rule = &request.rules[limiting];
         let pause = if rule.is_concurrency() {
-            // Whatever the slot, an estimate: a holder may finish early (here or in another
-            // process) or much later.
+            // Until the slot, an estimate from past holds, so that slots which free for a moment
+            // in another process are not missed; once a holder keeps its slot much longer, less
+            // and less often: an eighth of the time waited so far.
             let pause = poll
                 .mul_f64(0.5 + fastrand::f64() * 0.5)
-                .min(remaining.max(MIN_SLEEP));
+                .min(wait.max(started.elapsed() / 8))
+                .min(remaining)
+                .max(MIN_SLEEP);
             poll = (poll * 2).min(POLL_MAX);
             pause
         } else if request.line {

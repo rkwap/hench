@@ -41,8 +41,8 @@ Fixes from a review of the whole repository. The data in Redis stays compatible 
   reached at all, a push therefore waits for the reconnection attempts (`reconnect_retries`), as
   it already did after a dropped connection, instead of one response timeout. Idle connections
   send TCP keep-alives.
-- Waiters for a concurrency slot back off from 25 to 400 ms, as documented, instead of asking
-  Redis up to 100 times a second; the refusals counted drop accordingly.
+- Waiters for a concurrency slot ask Redis less and less often the longer they wait (up to 400 ms
+  apart) instead of up to 100 times a second; the refusals counted drop accordingly.
 - After `release_unique_lock` answered `Ok(false)`, the job's retries no longer take the lock.
 - Under a busy throttle or limit, workers no longer count every process of the cluster each time
   a parked job comes due.
