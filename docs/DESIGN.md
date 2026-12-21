@@ -1186,7 +1186,8 @@ Implementation (api lane):
 
 Removals: every single-job delete and kill (`JobSet::delete_by_value` and what calls it,
 `SortedEntry::kill`, `DeadSet::kill`/`kill_with_error`, `JobRecord::delete`) first counts a
-batch member as dead (`batch::api::before_removal`, reasons `deleted`/`killed`), then removes
+batch member as dead (`batch::api::before_removal`, reasons `deleted`/`killed`; a member that is
+no longer in its queue or set is left alone, and the call answers `false`), then removes
 the job with the unique module's script when the job holds a lock (`unique::api::delete_from_set`,
 `delete_from_queue`, `kill_from_set`, each `None` when it has nothing to do), then dispatches the
 batch events (`batch::api::after_removal`). Jobs that are neither members nor unique are not even

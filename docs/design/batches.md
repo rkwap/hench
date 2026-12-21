@@ -1315,10 +1315,13 @@ cluster-wide.
   dashboard queue-entry deletes, `SortedEntry::kill`, `kill_all`, `DeadSet::kill`):
   - for a job with a valid `bid`, `BATCH_FAILED dead` (`deleted`/`killed`) runs **before** the
     removal; `kill_all` pipelines the accounting of each chunk of 100 before moving it;
+  - a member that is no longer where it was read (a worker took it) is not accounted: a presence
+    check comes first, and the call answers `false`;
   - then the event is dispatched.
   - Accounting first means a crash between the two steps cannot strand the batch. The price is a
     rare race: a delete that loses to a concurrent move of the same entry (the scheduler enqueued
-    it meanwhile) reports a death for a job that then runs, and its success repairs the counts.
+    it after the presence check) reports a death for a job that then runs, and its success repairs
+    the counts.
   - `Queue::clear` and `JobSet::clear` do not read every job, so they do not account; the docs
     and the dashboard confirmations say so.
 - **Reliable fetch**: recovery, reconciliation and requeues are not outcomes. Duplicates are

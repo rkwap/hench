@@ -601,10 +601,13 @@ impl JobSet {
 
     /// Removes the entry whose JSON is exactly `value`. Returns `false` if it was not there.
     ///
-    /// A batch member counts as dead (deleted) in its batch first; a unique job's lock is
-    /// released by the script that removes it.
+    /// A batch member that is there counts as dead (deleted) in its batch first; a unique job's
+    /// lock is released by the script that removes it.
     pub async fn delete_by_value(&self, value: &str) -> Result<bool> {
         let featured = super::featured_job(value);
+        if super::is_member(featured.as_ref()) && self.contains(value).await == Some(false) {
+            return Ok(false);
+        }
         let jobs = featured.as_slice();
         let reports = super::before_removal(&self.api, jobs, BatchRemoval::Deleted).await;
         let unique = match &featured {
@@ -1337,6 +1340,11 @@ impl SortedEntry {
     pub async fn kill(&self) -> Result<bool> {
         let morgue = DeadSet::new(&self.set.api);
         let featured = super::featured_job(self.value());
+        if super::is_member(featured.as_ref())
+            && self.set.contains(self.value()).await == Some(false)
+        {
+            return Ok(false);
+        }
         let jobs = featured.as_slice();
         let reports = super::before_removal(&self.set.api, jobs, BatchRemoval::Killed).await;
         let moved = morgue
