@@ -203,7 +203,9 @@ pub struct Committed<T = ()> {
     /// Child batches created by this commit.
     pub children: Vec<String>,
     /// The commit id had been applied before this call (an explicit commit id used again):
-    /// nothing was written now.
+    /// nothing was written now. Exact unless this call lost a reply and had to send the commit
+    /// again: it then takes an applied commit id for its own, so a re-run may report `false` with
+    /// `jids` that were never written (those of the first run were; nothing is pushed twice).
     pub already_applied: bool,
     /// What the definition's closure returned.
     pub value: T,

@@ -71,7 +71,8 @@ const DEFAULT_QUEUE: &str = "default";
 /// ```
 ///
 /// A member that dies makes its stage batch die, and the workflow with it (`on_death`); once
-/// the member is revived and succeeds, or an operator skips it, the workflow continues.
+/// the member is revived and succeeds, or an operator skips it, the workflow continues (a dead
+/// `hench::WorkflowNext`, below, has to be revived: skipped, it starts no stage).
 /// Cancelling the workflow's batch skips the jobs not run yet and starts no further stage.
 ///
 /// Between two stages, the internal job `hench::WorkflowNext` (known to every worker, nothing to
