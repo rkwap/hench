@@ -343,7 +343,10 @@ impl TableState {
                     let held_ms = stats.counters.get("hms").copied().unwrap_or(0);
                     match stats.hold {
                         Some(recent) if recent > 0.0 => spacing = recent / capacity,
-                        _ if holds > 0 => spacing = held_ms as f64 / holds as f64 / capacity,
+                        // Redis has no `hms` while every hold lasted 0 ms.
+                        _ if holds > 0 && held_ms > 0 => {
+                            spacing = held_ms as f64 / holds as f64 / capacity;
+                        }
                         _ => {}
                     }
                 }

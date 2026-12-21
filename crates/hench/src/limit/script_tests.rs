@@ -1249,3 +1249,19 @@ async fn the_in_memory_table_answers_like_redis() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn holds_too_short_to_measure_keep_the_default_spacing() {
+    use Step::{Acquire, Lined, Release};
+    parity(
+        &[rule("c=1", "p0")],
+        &[
+            Acquire("a", 1, 0, true),
+            Release("a", 0, 0),
+            Acquire("b", 1, 0, true),
+            Lined("c", 0, None, None),
+            Lined("d", 0, None, None),
+        ],
+    )
+    .await;
+}
