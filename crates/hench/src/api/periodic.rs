@@ -866,7 +866,6 @@ mod set {
             let entry = history_entry(&identity, None, result, written, 0, None, now_ms);
             let duplicate_entry =
                 history_entry(&identity, None, "duplicate", None, 0, None, now_ms);
-            let unique = lock.is_some();
             let history = self.history_kept(name).await?;
             let enqueue = EnqueueNow {
                 name,
@@ -880,7 +879,7 @@ mod set {
             };
             let enqueued = match store::enqueue_now(redis, &enqueue, &events_key()).await {
                 Ok(enqueued) => enqueued,
-                Err(error) if is_unavailable(&error) && !unique && !jid.is_empty() => {
+                Err(error) if is_unavailable(&error) && !jid.is_empty() => {
                     // Sent once: did it run before the reply was lost?
                     let fields = store::read(redis, name).await?;
                     if fields.get("manual_jid") == Some(&jid) {

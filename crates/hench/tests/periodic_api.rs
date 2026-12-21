@@ -15,7 +15,7 @@ use hench::periodic::{
 };
 use hench::prelude::*;
 use hench::test_util::TestRedis;
-use hench::{Error, keys};
+use hench::{Error, RedisConfig, keys};
 use serde_json::json;
 use support::*;
 
@@ -329,6 +329,34 @@ async fn enqueue_now_respects_unique_locks_and_middleware() {
         set.history("halted", 1).await.unwrap()[0].result,
         Some(FireResult::Halted)
     );
+}
+
+/// "Enqueue now" is sent once: when its reply is lost, the schedule says whether the job was
+/// pushed, unique or not (a second try of a unique one would say "duplicate").
+#[tokio::test]
+async fn enqueue_now_finds_its_job_when_the_reply_is_lost() {
+    /// `PERIODIC_ENQUEUE_NOW`'s reply for a job written: `{1, ''}`.
+    const DONE_REPLY: &[u8] = b"*2\r\n:1\r\n$0\r\n\r\n";
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let set = Api::new(pool.clone()).periodic();
+    set.upsert(&every("plain", 60)).await.unwrap();
+    set.upsert(&every("unique", 60).unique_for(Duration::from_secs(600)))
+        .await
+        .unwrap();
+    let proxy = ReplyDropper::start(redis.socket_path(), DONE_REPLY).await;
+    let through = RedisPool::from_config(RedisConfig::new(proxy.url()))
+        .await
+        .unwrap();
+    let remote = Api::new(through).periodic();
+    for (count, name) in [(1, "plain"), (2, "unique")] {
+        proxy.arm();
+        let jid = remote.enqueue(name).await.unwrap();
+        assert_eq!(proxy.dropped(), count, "{name}");
+        assert!(jid.is_some(), "{name}");
+        assert_eq!(set.get(name).await.unwrap().unwrap().manual_jid, jid);
+        assert_eq!(queue_size(&pool, "out").await, count);
+    }
 }
 
 /// Stops every push.
