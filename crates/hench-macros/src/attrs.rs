@@ -149,8 +149,18 @@ fn set<T>(
     Ok(())
 }
 
-fn expr(meta: &ParseNestedMeta<'_>) -> syn::Result<Expr> {
-    meta.value()?.parse()
+/// The value of an option.
+pub(crate) fn expr(meta: &ParseNestedMeta<'_>) -> syn::Result<Expr> {
+    Ok(ungroup(meta.value()?.parse()?))
+}
+
+/// `expr` without the invisible group that a fragment of a `macro_rules!` macro
+/// (`queue = $queue`) comes in.
+fn ungroup(mut expr: Expr) -> Expr {
+    while let Expr::Group(group) = expr {
+        expr = *group.expr;
+    }
+    expr
 }
 
 fn non_empty_string(meta: &ParseNestedMeta<'_>, option: &str) -> syn::Result<LitStr> {
@@ -223,7 +233,7 @@ fn tags(meta: &ParseNestedMeta<'_>) -> syn::Result<Vec<LitStr>> {
     array
         .elems
         .into_iter()
-        .map(|element| match element {
+        .map(|element| match ungroup(element) {
             Expr::Lit(ExprLit {
                 lit: Lit::Str(tag), ..
             }) => Ok(tag),
