@@ -385,8 +385,10 @@ async fn send(
     loop {
         let attempt = redis
             .run_once(|mut conn| async move { scripts::commit_once(&mut conn, keys, argv).await });
-        // Opening a new connection after a timeout can take longer than what is left.
-        let Ok(attempt) = tokio::time::timeout(left(), attempt).await else {
+        // Opening a new connection after a timeout can take longer than what is left. The first
+        // attempt ends by itself, and says whether anything could reach Redis.
+        let bound = if maybe_applied { left() } else { Duration::MAX };
+        let Ok(attempt) = tokio::time::timeout(bound, attempt).await else {
             return Err(unconfirmed());
         };
         let error = match attempt {

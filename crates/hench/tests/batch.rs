@@ -452,6 +452,20 @@ async fn a_commit_timeout_may_be_endless() {
     assert_eq!(proxy.dropped(), 1, "the first reply was lost");
 }
 
+/// Nothing listens: the commit was never sent, and the error says so, even when the connection
+/// attempts took longer than the commit timeout.
+#[tokio::test]
+async fn a_commit_that_never_reached_redis_is_not_unconfirmed() {
+    let config = RedisConfig::new("redis://127.0.0.1:1/")
+        .reconnect_retries(4)
+        .reconnect_delays(Duration::from_millis(100), Duration::from_millis(100));
+    let mut defaults = BatchDefaults::default();
+    defaults.commit_timeout = Duration::from_millis(50);
+    let client = Client::new(RedisPool::lazy(config).unwrap()).with_batch_defaults(defaults);
+    let error = Batch::new(&client).commit().await.unwrap_err();
+    assert!(matches!(error, hench::Error::Redis(_)), "{error:?}");
+}
+
 /// A server that is not ready when the commit is sent again (it restarted: `LOADING`) says
 /// nothing about the first send, which it had applied: the commit is resent until it is
 /// confirmed, instead of failing as if nothing was written.
