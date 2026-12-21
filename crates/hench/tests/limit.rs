@@ -360,9 +360,10 @@ async fn waiters_for_a_slot_poll_less_and_less_often() {
     };
     let before = refusals().await;
     over(limiter.acquire(&pool).await);
-    // 25 ms doubling to 400 ms, each at least halved by the jitter: 13 polls at most.
+    // At most an eighth of the time waited between two polls: about 45, where a pause that never
+    // grew past the short holds made 119.
     let polls = refusals().await - before;
-    assert!((2..=20).contains(&polls), "{polls} polls in 1.5 s");
+    assert!((2..=70).contains(&polls), "{polls} polls in 1.5 s");
 }
 
 #[tokio::test]
