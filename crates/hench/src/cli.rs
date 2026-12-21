@@ -603,6 +603,19 @@ impl FileSettings {
         // The selected environment's section overrides the top level (a shallow merge).
         let has_section = match sections.remove(environment) {
             Some(section) => {
+                // `[capsules.default]` is another way to write these two keys, and would win
+                // over the section's.
+                if let Some(default) = table
+                    .get_mut("capsules")
+                    .and_then(|capsules| capsules.get_mut(CapsuleConfig::DEFAULT_NAME))
+                    .and_then(toml::Value::as_table_mut)
+                {
+                    for key in ["concurrency", "queues"] {
+                        if section.contains_key(key) {
+                            default.remove(key);
+                        }
+                    }
+                }
                 table.extend(section);
                 true
             }

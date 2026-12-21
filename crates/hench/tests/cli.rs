@@ -254,6 +254,35 @@ async fn command_line_options_override_the_default_capsule_of_the_file() {
     assert_eq!(capsule.queues, ["by_hand"]);
 }
 
+/// The environment's `concurrency` and `queues` win over a top-level `[capsules.default]`, as
+/// over the top-level keys it stands for; what the environment does not set still comes from it.
+#[test]
+fn environment_sections_override_the_default_capsule_of_the_top_level() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = |name: &str, section: &str| {
+        let text = format!(
+            "[capsules.default]\nconcurrency = 2\nqueues = [\"dev\"]\n\n\
+             [capsules.serial]\nconcurrency = 1\nqueues = [\"serial\"]\n\n\
+             [production]\n{section}"
+        );
+        let path = write(directory.path(), name, &text);
+        args(&["-C", &path, "-e", "production"]).settings().unwrap()
+    };
+    let both = settings("both.toml", "concurrency = 25\nqueues = [\"prod\"]\n");
+    assert_eq!(both.concurrency, Some(25));
+    assert_eq!(both.queues, Some(vec!["prod".to_owned()]));
+    assert!(both.capsules.contains_key("serial"));
+    let one = settings("one.toml", "concurrency = 25\n");
+    assert_eq!(one.concurrency, Some(25));
+    assert_eq!(one.queues, Some(vec!["dev".to_owned()]));
+    // Within one section, `[capsules.default]` wins as at the top level.
+    let nested = settings(
+        "nested.toml",
+        "concurrency = 25\n[production.capsules.default]\nconcurrency = 30\n",
+    );
+    assert_eq!(nested.concurrency, Some(30));
+}
+
 #[tokio::test]
 async fn the_file_overrides_the_builder() {
     let directory = tempfile::tempdir().unwrap();
