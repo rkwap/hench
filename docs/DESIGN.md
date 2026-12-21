@@ -1922,7 +1922,8 @@ headings below and its STATUS lines under its section.
   environment's section, is an error suggesting `[capsules.serial]` instead of a capsule
   silently missing).
 - `[capsules.default]` configures the default capsule, like the top-level `concurrency` and
-  `queues`: it is read into those two settings (winning over the top-level keys), so `-c`/`-q`
+  `queues`: it is read into those two settings (winning over the keys of its own level; the
+  environment section's keys win over a top-level `[capsules.default]`), so `-c`/`-q`
   override it like any setting of the file. `Settings::apply` applies `capsules` before the
   top-level settings, so they also win over a `default` entry added by hand. (Sidekiq applies
   `capsules.default` after the command line, which hench's precedence rule forbids.)
