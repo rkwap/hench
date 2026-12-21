@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::Result;
@@ -277,7 +278,7 @@ impl fmt::Debug for Permit {
 
 /// Renews `leases` every third of `lease` until `stop` is cancelled (the permit is released or
 /// dropped). A lease that cannot be renewed and finds no free slot is lost; so are the leases of
-/// a permit that could not reach Redis for a whole lease.
+/// a permit that could not reach Redis for a whole lease, as soon as it ends.
 fn spawn_renewal(
     store: Store,
     leases: Leases,
@@ -290,11 +291,14 @@ fn spawn_renewal(
     let task_stop = stop.clone();
     handle.spawn(async move {
         let every = (lease / 3).max(Duration::from_millis(100));
-        let mut live = leases.lock().clone();
-        let mut renewed_at = tokio::time::Instant::now();
+        // When the last renewal that succeeded was sent, and whether one failed since.
+        let mut renewed_at = Instant::now();
+        let mut failed = false;
         loop {
+            let ends = renewed_at + lease;
+            let next = ends.min(Instant::now() + every);
             if task_stop
-                .run_until_cancelled(tokio::time::sleep(every))
+                .run_until_cancelled(tokio::time::sleep_until(next))
                 .await
                 .is_none()
             {
@@ -304,9 +308,22 @@ fn spawn_renewal(
             if task_stop.is_cancelled() {
                 return;
             }
-            match store.renew(&live).await {
-                Ok(results) => {
-                    renewed_at = tokio::time::Instant::now();
+            let now = Instant::now();
+            if failed && now >= ends {
+                tracing::warn!(
+                    "a concurrency permit could not be renewed for a whole lease: its slot is lost"
+                );
+                lost.set();
+                return;
+            }
+            // No longer than the lease lasts. (Already over, after a stall of this process: its
+            // slot may still be free.)
+            let until = if now < ends { ends } else { now + every };
+            let live = leases.lock().clone();
+            match tokio::time::timeout_at(until, store.renew(&live)).await {
+                Ok(Ok(results)) => {
+                    renewed_at = now;
+                    failed = false;
                     let mut kept = Vec::with_capacity(live.len());
                     for (held, result) in live.into_iter().zip(results) {
                         match result {
@@ -332,23 +349,17 @@ fn spawn_renewal(
                             }
                         }
                     }
-                    live = kept;
-                    if live.is_empty() {
+                    let done = kept.is_empty();
+                    *leases.lock() = kept;
+                    if done {
                         return;
                     }
                 }
-                Err(error) => {
+                Ok(Err(error)) => {
                     tracing::debug!(%error, "could not renew a concurrency permit; retrying");
-                    if renewed_at.elapsed() >= lease {
-                        tracing::warn!(
-                            %error,
-                            "a concurrency permit could not be renewed for a whole lease: its \
-                             slot is lost"
-                        );
-                        lost.set();
-                        return;
-                    }
+                    failed = true;
                 }
+                Err(_) => failed = true,
             }
         }
     });
