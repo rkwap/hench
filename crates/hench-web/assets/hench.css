@@ -399,6 +399,18 @@ time {
   animation: pulse 1.6s ease-in-out infinite;
 }
 
+/* The last refresh failed. */
+#live-toggle.is-stale {
+  border-color: var(--warn);
+  color: var(--warn-ink);
+  background: var(--warn-bg);
+}
+
+#live-toggle.is-stale .live-dot {
+  background: var(--warn);
+  animation: none;
+}
+
 @keyframes pulse {
   0%,
   100% {

@@ -37,9 +37,10 @@
     </nav>
     <div class="header-tools">
       {% if layout.live %}
-      <button type="button" class="tool-button" id="live-toggle" aria-pressed="false" title="{{ s.live_help }}" hidden>
+      <button type="button" class="tool-button" id="live-toggle" aria-pressed="false" title="{{ s.live_help }}" data-failed-text="{{ s.live_failed }}" hidden>
         <span class="live-dot" aria-hidden="true"></span>{{ s.live }}
       </button>
+      <span class="sr-only" id="live-toggle-status" role="status"></span>
       {% endif %}
       {% if let Some(url) = layout.app_url %}
       <a class="tool-button" href="{{ url }}">{{ s.back_to_app }}</a>
