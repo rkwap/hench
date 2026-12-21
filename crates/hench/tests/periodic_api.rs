@@ -374,6 +374,37 @@ async fn repairs_restore_the_indexes() {
     let ghost: Option<f64> = cmd(&pool, &redis_cmd!("ZSCORE", keys::PERIODIC_NAMES, "ghost")).await;
     assert_eq!(ghost, None);
     assert_eq!(set.repair().await.unwrap(), 0);
+    // Forgetting a whole batch of names does not hide the schedules after them.
+    let mut ghosts = hench::redis_rs::pipe();
+    for i in 0..100 {
+        ghosts.zadd(keys::PERIODIC_NAMES, format!("a-ghost-{i:03}"), 0);
+    }
+    let mut conn = pool.conn().await.unwrap();
+    let () = ghosts.query_async(&mut conn).await.unwrap();
+    let _: () = cmd(&pool, &redis_cmd!("ZREM", keys::PERIODIC, "fine")).await;
+    assert_eq!(set.repair().await.unwrap(), 101);
+    let score: Option<f64> = cmd(&pool, &redis_cmd!("ZSCORE", keys::PERIODIC, "fine")).await;
+    assert!(score.is_some());
+}
+
+#[tokio::test]
+async fn removing_the_schedules_streamed_skips_none() {
+    let redis = TestRedis::start().await;
+    let set = Api::new(redis.pool().await).periodic();
+    for i in 0..150 {
+        set.upsert(&every(&format!("tenant-{i:03}"), 60))
+            .await
+            .unwrap();
+    }
+    let mut removed = Vec::new();
+    let mut entries = std::pin::pin!(set.entries());
+    while let Some(entry) = entries.try_next().await.unwrap() {
+        assert!(set.remove(&entry.name).await.unwrap());
+        removed.push(entry.name);
+    }
+    assert_eq!(removed.len(), 150);
+    assert!(removed.is_sorted());
+    assert_eq!(set.size().await.unwrap(), 0);
 }
 
 #[tokio::test]
