@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hench::prelude::*;
 use hench::test_util::TestRedis;
-use hench::testing::Testing;
-use hench::{BulkPush, Error, Registry, now_millis, now_secs_f64};
+use hench::testing::{TestLimits, Testing};
+use hench::{BulkPush, Error, Registry, Throttle, now_millis, now_secs_f64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -1023,6 +1023,47 @@ async fn jobs_see_the_testing_client_in_their_context() {
     let client = Testing::new().register(Inspect).fake();
     Inspect::perform_async(&client, ()).await.unwrap();
     client.drain::<Inspect>().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_refused_by_its_throttle_frees_no_slot_of_the_running_ones() {
+    /// Counts how many of it run at once.
+    struct Export(Arc<AtomicUsize>, Arc<AtomicUsize>);
+    impl Job for Export {
+        const NAME: &'static str = "Export";
+        type Args = (u32,);
+        fn options() -> JobOptions {
+            JobOptions::new().throttle("one")
+        }
+        async fn perform(&self, _: &JobContext, _: (u32,)) -> Result<(), JobError> {
+            let running = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            self.1.fetch_max(running, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.0.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let most = Arc::new(AtomicUsize::new(0));
+    let client = Testing::new()
+        .register(Export(Arc::default(), most.clone()))
+        .limits(TestLimits::InMemory)
+        .throttle(Throttle::new("one").concurrency(1))
+        .fake();
+    for n in 1..=3 {
+        Export::perform_async(&client, (n,)).await.unwrap();
+    }
+    let running = client.clone();
+    let first = tokio::spawn(async move { running.perform_one::<Export>().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The second is refused and parked; the slot is still the first one's for the third.
+    client.perform_one::<Export>().await.unwrap();
+    client.perform_one::<Export>().await.unwrap();
+    first.await.unwrap().unwrap();
+    assert_eq!(most.load(Ordering::SeqCst), 1);
+    // The slot is free once the first is done: the parked jobs run.
+    client.drain::<Export>().await.unwrap();
+    assert_eq!(most.load(Ordering::SeqCst), 1);
+    assert!(client.jobs::<Export>().is_empty());
 }
 
 /// The testing helpers can be awaited from multi-threaded runtimes (compile-time check).
