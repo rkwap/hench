@@ -680,6 +680,68 @@ impl Drop for ReplyDropper {
     }
 }
 
+/// A TCP server that speaks just enough of the Redis protocol to answer each command with what
+/// a closure says, for replies a real server does not give on demand.
+pub struct FakeServer {
+    port: u16,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl FakeServer {
+    /// Starts a server that answers a command with `reply(connection, command)`: the number of
+    /// its connection (from 0) and its name in capitals. `None`: no answer.
+    pub async fn start<F>(reply: F) -> Self
+    where
+        F: Fn(usize, &str) -> Option<String> + Clone + Send + 'static,
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move {
+            for connection in 0.. {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(reader).lines();
+                    // Each command: `*<arguments>`, then a length and a value per argument.
+                    while let Ok(Some(head)) = lines.next_line().await {
+                        let count: usize = head[1..].parse().unwrap();
+                        let mut command = String::new();
+                        for index in 0..count * 2 {
+                            let Ok(Some(line)) = lines.next_line().await else {
+                                return;
+                            };
+                            if index == 1 {
+                                command = line.to_uppercase();
+                            }
+                        }
+                        if let Some(reply) = reply(connection, &command)
+                            && writer.write_all(reply.as_bytes()).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self { port, accept }
+    }
+
+    /// The port it listens on, on 127.0.0.1.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
 /// A TCP proxy in front of test Redis servers (Unix sockets) whose target can be switched, like
 /// a DNS name or a virtual IP moved to a new primary after a failover: new connections go to
 /// the new target, existing ones stay connected to the server they reached.

@@ -916,14 +916,7 @@ pub(crate) fn is_unavailable(error: &Error) -> bool {
     let Error::Redis(error) = error else {
         return false;
     };
-    error
-        .code()
-        .is_some_and(|code| UNAVAILABLE_CODES.contains(&code))
-        || error.clone().into_server_errors().is_some_and(|errors| {
-            errors
-                .iter()
-                .any(|(_, error)| UNAVAILABLE_CODES.contains(&error.code()))
-        })
+    crate::redis::has_code(error, &UNAVAILABLE_CODES)
 }
 
 #[cfg(test)]
@@ -950,6 +943,8 @@ mod tests {
             let error = ::redis::make_extension_error(code.into(), Some("detail".into()));
             assert!(is_unavailable(&Error::Redis(error)), "{code}");
         }
+        let in_script = crate::redis::tests::refused_script("-OOM command not allowed.");
+        assert!(is_unavailable(&Error::Redis(in_script)));
         let refused = RedisError::from(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         assert!(is_unavailable(&Error::Redis(refused)));
         let wrong_type = ::redis::make_extension_error("WRONGTYPE".into(), None);

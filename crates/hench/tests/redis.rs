@@ -11,7 +11,7 @@ use common::*;
 use hench::redis_rs::{self, make_extension_error};
 use hench::test_util::TestRedis;
 use hench::{Error, RedisConfig, RedisPool};
-use support::Proxy;
+use support::{FakeServer, Proxy};
 
 #[tokio::test]
 async fn connects_and_pings() {
@@ -239,6 +239,48 @@ async fn with_retry_does_not_retry_other_errors() {
         .await;
     assert!(matches!(result, Err(Error::Redis(_))));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Redis 6.2 reports the refusal of a demoted primary to a script (nearly every write of hench)
+/// as an `ERR` whose text has the code: the connection is replaced all the same, also when the
+/// script is one command of a pipeline.
+#[tokio::test]
+async fn with_retry_reconnects_after_redis_6_2_refuses_a_script() {
+    // Every other connection reaches the demoted primary.
+    let server = FakeServer::start(|connection, command| {
+        Some(match command {
+            "EVALSHA" if connection % 2 == 0 => {
+                "-ERR Error running script (call to f_6b1bf486c81ceb7edf3c093f4c48582e38c0e791): \
+                 @user_script:3: @user_script: 3: -READONLY You can't write against a read only \
+                 replica.\r\n"
+                    .to_owned()
+            }
+            _ => "+OK\r\n".to_owned(),
+        })
+    })
+    .await;
+    let url = format!("redis://127.0.0.1:{}", server.port());
+    let pool = RedisPool::lazy(RedisConfig::new(url)).unwrap();
+    let evalsha = redis_rs::cmd("EVALSHA").arg("6b1bf").arg(0).clone();
+    let reply: String = pool
+        .with_retry(|mut conn| {
+            let evalsha = evalsha.clone();
+            async move { evalsha.query_async(&mut conn).await }
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply, "OK");
+    pool.reconnect();
+    let mut pipe = redis_rs::pipe();
+    pipe.cmd("PING").add_command(evalsha);
+    let replies: Vec<String> = pool
+        .with_retry(|mut conn| {
+            let pipe = pipe.clone();
+            async move { pipe.query_async(&mut conn).await }
+        })
+        .await
+        .unwrap();
+    assert_eq!(replies, ["OK", "OK"]);
 }
 
 /// Two operations fail together on one connection; the one that notices last must not drop the
