@@ -424,6 +424,32 @@ async fn removing_a_member_that_already_left_does_not_count_it_dead() {
     assert_eq!(zcard(&pool, keys::DEAD).await, 0);
 }
 
+/// `wait` without a limit (`Duration::MAX`) waits for the batch; the deadline used to overflow
+/// the clock and panic.
+#[tokio::test]
+async fn wait_accepts_any_timeout() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let client = redis.client().await;
+    let (api, bid) = (batches(&client), parked(&client, "endless", 1).await);
+    let deletes_the_member = async {
+        let record = Api::new(pool.clone())
+            .queue("parked")
+            .page(1, 1, SortOrder::Ascending)
+            .await
+            .unwrap()
+            .items
+            .remove(0);
+        assert!(record.delete().await.unwrap());
+    };
+    let (waited, ()) = tokio::join!(
+        tokio::time::timeout(WAIT, api.wait(&bid, Duration::MAX)),
+        deletes_the_member
+    );
+    let status = waited.expect("the batch completes").unwrap();
+    assert!(status.is_complete());
+}
+
 /// Child batches one commit of the trees below defines: a child counts as 10 jobs toward
 /// `batch_max_commit_jobs` (10 000 by default), so wide trees are built over several commits,
 /// the first creating the root and the next ones reopening it, as an application adds
