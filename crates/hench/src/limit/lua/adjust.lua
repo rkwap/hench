@@ -10,15 +10,11 @@
 local now = hl_now(ARGV[1])
 local delta, capacity, refill = tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
 local ttl = tonumber(ARGV[5])
-local interval = refill / capacity
-local tat = tonumber(redis.call('GET', KEYS[1]) or now) or now
-if tat < now then tat = now end
-local new_tat = tat + delta * interval
-if new_tat <= now then
+local level = math.max(0, hl_level(KEYS[1], now) + hl_drain(capacity, refill, delta))
+if level == 0 then
   redis.call('DEL', KEYS[1])
-  new_tat = now
 else
-  redis.call('SET', KEYS[1], string.format('%.3f', new_tat), 'PX', math.ceil(new_tat - now) + 1000)
+  redis.call('SET', KEYS[1], string.format('%.3f', now + level / 1000), 'PX', math.ceil(level / 1000) + 1000)
 end
 if ttl and delta ~= 0 then hl_count(KEYS[2], 'adj', 1, ttl) end
-return string.format('%.3f', (new_tat - now) / interval)
+return string.format('%.3f', level * capacity / (refill * 1000))

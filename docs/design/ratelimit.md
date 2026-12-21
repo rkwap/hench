@@ -276,7 +276,7 @@ Guarantees (single Redis primary, no data loss):
 | Concurrency N, lease L | ZSET token → lease end | the token already holds a live lease (idempotent), or `ZCOUNT (now, +inf) + 1 ≤ N` | `ZADD token now+L`; extend key TTL to ≥ L; purge leases ended before now (counted as reclaimed) | one spacing (avg hold / N) | ≥ the longest lease, extended by grants and renewals; `DEL` when empty |
 | Window N per P (sliding) | LIST of grant times, newest first, at most N entries | entry at index `N − c` is missing or `≤ now − P` | `LPUSH now` c times; `LTRIM 0 N−1`; `PEXPIRE P + 1 s` | `entry[N−c] + P − now` (exact) | P + 1 s after the last grant |
 | Bucket N per I (UTC-aligned) | HASH `b` (index `floor(now/I)`), `n` (units) | `used + c ≤ N` (`used` = 0 if `b` is another bucket) | `HSET b, n`; `PEXPIRE` to the bucket's end + 1 s | end of the bucket − now | end of the bucket + 1 s |
-| Leaky N drained in D (GCRA) | STRING `tat` (ms, 3 decimals) | `max(tat, now) + c·D/N − now ≤ D` | `SET tat' PX (tat' − now + 1 s)` | `tat' − D − now` (exact) | until the bucket is empty + 1 s |
+| Leaky N drained in D (GCRA) | STRING `tat` (ms, 3 decimals) | `max(tat, now) + c·D/N − now ≤ D` (in whole µs, `c·D/N` rounded up; the bound allows for that rounding over a full burst, always by less than one unit) | `SET tat' PX (tat' − now + 1 s)` | `tat' − D − now` (exact) | until the bucket is empty + 1 s |
 | Points C refilled in R | same as leaky (N = C, D = R) | same, with `c` = estimate | same | same | same; `ADJUST` refunds or charges `actual − estimate` |
 
 - `c > N` can never be granted: the call fails with `Error::Config` (not `OverLimit`, which would loop).

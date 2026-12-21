@@ -6,12 +6,14 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::keys;
+use crate::limit::lua::LIB;
 use crate::limit::memory::LimitTable;
 use crate::limit::rule::Rule;
 use crate::limit::scripts::{
     self, AcquireArgs, Acquired, LeaseRef, Place, ReleaseOutcome, RenewOutcome, UsageArgs,
 };
 use crate::limit::{Interval, Limit};
+use crate::lua::{LuaScript, PRELUDE};
 use crate::redis::RedisPool;
 use crate::test_util::TestRedis;
 
@@ -235,6 +237,74 @@ async fn leaky_buckets_burst_then_drip() {
     // The state expires once the bucket is empty, plus a second.
     let ttl = pttl(&pool, &sidekiq[0].state).await;
     assert!(ttl > 60_000 && ttl <= 61_000, "{ttl}");
+}
+
+/// Takes single units of leaky buckets at one instant until each refuses: the units granted
+/// per limit (`KEYS[1]` a scratch state, `ARGV` the time, the period, then the limits).
+static BURSTS: LuaScript = LuaScript::new(
+    "BURSTS",
+    &[
+        PRELUDE,
+        LIB,
+        r"
+local state, now, period, out = KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2]), {}
+for i = 3, #ARGV do
+  local limit, units = tonumber(ARGV[i]), 0
+  redis.call('DEL', state)
+  while units <= 2 * limit do
+    local ok, _, level = hl_check('g', state, limit, period, 1, '', now)
+    if not ok then break end
+    hl_grant('g', state, limit, period, 1, '', now, level)
+    units = units + 1
+  end
+  out[#out + 1] = units
+end
+return out",
+    ],
+);
+
+#[tokio::test]
+async fn a_leaky_burst_is_the_whole_bucket_and_no_more() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let bursts = async |period: i64, limits: &[u32]| -> Vec<u32> {
+        let mut call = BURSTS.script().prepare_invoke();
+        call.key("scratch").arg(T0).arg(period).arg(limits);
+        let mut conn = pool.conn().await.unwrap();
+        call.invoke_async(&mut conn).await.unwrap()
+    };
+    // Periods that most limits do not divide.
+    let limits: Vec<u32> = (1..=200).collect();
+    for period in [100, 1_000, 60_000, 3_600_000] {
+        assert_eq!(bursts(period, &limits).await, limits, "in {period} ms");
+    }
+    assert_eq!(bursts(3_600_000, &[1_700, 7_000]).await, [1_700, 7_000]);
+    // Units less than a few microseconds apart: a slightly short burst, never a unit too many.
+    let limits = [15_000, 16_000, 30_000, 70_000];
+    for (limit, units) in limits.iter().zip(bursts(1_000, &limits).await) {
+        assert!(
+            units <= *limit && units >= limit / 10 * 9,
+            "{units} of {limit}"
+        );
+    }
+    // The refusal after the burst says when the next unit frees, and it does.
+    let rules = [rule("l=7/1s", "sevenths")];
+    let table = LimitTable::default();
+    for _ in 0..7 {
+        let call = args(&rules, "", 1, T0);
+        assert!(granted(&acquire(&pool, &call).await));
+        assert!(granted(&table.acquire(&call)));
+    }
+    let usage = scripts::usage(&pool, &[UsageArgs::of(&rules[0])], Some(T0))
+        .await
+        .unwrap();
+    assert_eq!(usage[0].free_in, Some(Duration::from_millis(143)));
+    for (at, free) in [(0, false), (142, false), (143, true), (143, false)] {
+        let call = args(&rules, "", 1, T0 + at);
+        let reply = acquire(&pool, &call).await;
+        assert_eq!(granted(&reply), free, "at {at} ms: {reply:?}");
+        assert_eq!(table.acquire(&call), reply);
+    }
 }
 
 #[tokio::test]
@@ -1101,6 +1171,21 @@ async fn the_in_memory_table_answers_like_redis() {
             Adjust(400, 40),
             Acquire("", 10, 50, true),
             Acquire("", 10, 25_000, false),
+        ],
+    )
+    .await;
+    // Units whose spacing is no whole number of microseconds.
+    parity(
+        &[rule("l=6/1s", "pf"), rule("p=700/9s", "pfp")],
+        &[
+            Acquire("", 5, 0, true),
+            Acquire("", 1, 0, true),
+            Acquire("", 1, 0, true),
+            Acquire("", 1, 167, true),
+            Adjust(-5, 200),
+            Adjust(3, 210),
+            Acquire("", 4, 500, false),
+            Acquire("", 2, 650, false),
         ],
     )
     .await;
