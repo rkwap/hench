@@ -12,7 +12,7 @@ use crate::error::{WebError, WebResult};
 use crate::flash::{Notice, NoticeKind};
 use crate::form::PostForm;
 use crate::format;
-use crate::params::{Query, query_string};
+use crate::params::{self, Query};
 use crate::search::{self, Pattern};
 use crate::strings::{self, EN, errors};
 use crate::templates::{QueuePage, QueuesPage};
@@ -141,13 +141,9 @@ async fn render_queue(ctx: &Ctx, name: &str) -> WebResult<Response> {
     };
 
     let order_link = |direction: &str| {
-        let count = (count != ctx.web.page_size).then(|| count.to_string());
         format!(
             "{queue_url}{}",
-            query_string(&[
-                ("direction", direction),
-                ("count", count.as_deref().unwrap_or_default())
-            ])
+            params::carry(&ctx.query, &[("direction", direction), ("page", "")])
         )
     };
     let heading = strings::queue_heading(name);
@@ -163,6 +159,11 @@ async fn render_queue(ctx: &Ctx, name: &str) -> WebResult<Response> {
         oldest_href: order_link("asc"),
         filter_action: queue_url.clone(),
         filter_value: filter.unwrap_or_default(),
+        filter_fields: params::filter_fields(&ctx.query),
+        clear_href: format!(
+            "{queue_url}{}",
+            params::carry(&ctx.query, &[("substr", ""), ("page", "")])
+        ),
         filter_summary,
         empty_text,
         queue_url,
