@@ -350,7 +350,7 @@ The owner deferred it to 0.2 when releasing 0.1.0; the README's roadmap and `CHA
   from their `.crate` files and runs the doc tests of the README and the guide from the
   packaged `hench-server` (`crates/hench-server/README.md` and `guide` link to the
   repository's README and `docs/guide`)
-- [x] Review rounds (log below): spine 4, engine 5, api lane 7, integration 6, features lane 1, web lane 3, surface fixes 2, engine fixes 2, whole-tree review rounds 4 (the third on the pro features, fixed by four lanes; the fourth, the release review, by two)
+- [x] Review rounds (log below): spine 4, engine 5, api lane 7, integration 6, features lane 1, web lane 3, surface fixes 2, engine fixes 2, whole-tree review rounds 5 (the third on the pro features, fixed by four lanes; the fourth, the release review, by two; the fifth after 0.1.1, by ten)
 
 ## Remaining gaps (versus DESIGN.md and Sidekiq's test suite)
 - Every section of DESIGN.md is implemented; what follows is missing versus Sidekiq or limited
@@ -493,6 +493,36 @@ The owner deferred it to 0.2 when releasing 0.1.0; the README's roadmap and `CHA
 
 ## Review log
 _(newest first: date, scope, findings fixed)_
+
+- 2026-12-21, whole-repository review (round 5) at `68cac60`: ten areas (runtime, client and
+  configuration, data API and testing, periodic, batches, limits, unique jobs, dashboard, the
+  `hench` command, docs/CI/packaging), each finding reproduced or traced before it was fixed, each
+  fix with a test that fails without it unless its commit says otherwise. `CHANGELOG.md`
+  (`[Unreleased]`) lists what users notice. The main ones:
+  - Redis: a shared connection that went silent was kept for good, since redis-rs does not
+    reconnect after a timeout: `RedisPool::run_once` (under `with_retry` too) replaces it, once per
+    generation. Errors raised inside scripts have the code `ERR` on Redis 6.2: `redis::has_code`
+    reads the real one (from the 6.2 source and constructed replies: not run on a 6.2 server).
+  - Supply chain: `cargo deny` failed on `main`. serde_json 1.0.157 (RUSTSEC-2026-0650: a stored
+    job could overflow the stack of what read it), url, and two yanked versions replaced; chrono's
+    unmaintained notice (RUSTSEC-2026-0543) accepted in `deny.toml`, as chrono is in the public API.
+    New CI jobs `deny` and `macro-diagnostics`; statements about CI jobs that never existed now
+    name the release gate.
+  - Periodic: croner's own rules for single times gave a phantom tick after a spring gap; the
+    wrapper now applies the fixed-time rules to every expression. A differential fuzzer against a
+    minute-by-minute Vixie model (every IANA zone, the changes from 2026 to 2037; not committed)
+    found no mismatch in 2.6 million checks, 2,761 before.
+  - Batches: members counted dead by a stale delete, members never counted when middleware stopped
+    their push back, `unpack` beyond 8,000 children, workflows that stalled at a later stage.
+  - Limits: slots leaked by dropped futures, leases not renewed under `maxmemory`, short or excessive
+    `leaky` bursts, `usage` of large windows read whole.
+  - Unique: moves applied the default uniqueness and throttle again to jobs that had opted out.
+  - Dashboard: ticks restored on another row by the Back button; every action refused beside a
+    non-ASCII cookie.
+  - Known and left: with `shared_connections` above 1, the release of a dropped `acquire` can
+    overtake its grant (the lease then ends by itself); if every operation is cancelled before the
+    response timeout, the pool never learns that its connection is silent; croner drops `L` from a
+    list that also has `LW`; Firefox and Safari are not tested.
 
 - 2026-11-15, worker memory, after a production report of 200–300 MB "idle" workers (41 MB
   fresh, 373 MB after a day, 317 MB of it in glibc arenas).

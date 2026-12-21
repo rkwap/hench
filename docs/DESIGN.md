@@ -599,13 +599,13 @@ Spine details:
   also asks again after a timeout or a dropped or refused connection; every dedicated connection
   (`blocking_conn`: fetchers, the liveness thread) asks afresh, since one is opened after an
   error. A lookup that finds a new address drops the shared connections. Lookups run one at a
-  time and callers waiting for one take its result, a failure included. No sentinel knowing the service fails at
-  once (`MasterNameNotFoundBySentinel`); a sentinel naming a server that is not a primary (a
-  failover under way) or no sentinel answering is transient. `RedisConfig::connection_info`
-  refuses Sentinel URLs (they name no single server), and `rediss+sentinel://` (or a
-  `TlsConfig` with a Sentinel URL) is refused: TLS through Sentinel is not supported yet. As
-  with any Sentinel client, jobs pushed to the old primary between the promotion and its
-  demotion are lost when it resynchronizes from the new one.
+  time and callers waiting for one take its result, a failure included. No sentinel knowing the
+  service fails at once (`MasterNameNotFoundBySentinel`); a sentinel naming a server that is not
+  a primary (a failover under way) or no sentinel answering is transient.
+  `RedisConfig::connection_info` refuses Sentinel URLs (they name no single server), and
+  `rediss+sentinel://` (or a `TlsConfig` with a Sentinel URL) is refused: TLS through Sentinel
+  is not supported yet. As with any Sentinel client, jobs pushed to the old primary between the
+  promotion and its demotion are lost when it resynchronizes from the new one.
 - `Hench::start` / `run` / `run_until` are implemented in `launcher.rs` (engine lane) as an
   `impl Hench` block; `Hench`'s fields are `pub(crate)`.
 
@@ -911,19 +911,19 @@ Spine details:
 - **Counter flushes** (`flush.rs`, crate-internal, shared by the stats and the metrics
   tracker): counts added to Redis by a heartbeat must be counted once although a reply that
   timed out does not mean the write was dropped (Redis runs the requests it received; a
-  stalled server — a long script, a fork, a paused VM — runs them when it continues). Each `Flusher` (one per `Stats`, one per metrics
-  `Tracker`) numbers its batches (1, 2, ...) and keeps the batch being written until Redis
-  confirms it; the next flush sends it again, unchanged (same keys, so metrics stay in the
-  minute of their first attempt), before taking new counts, which accumulate meanwhile. A
-  script applies a batch only if its number is above the one stored in the flusher's guard
-  (`flush:<id>`, random id; `SET … EX` 1 day in the same script) and returns -1 otherwise, so
-  every attempt after the first one applied is a no-op, including an old attempt run late
-  (batches are sent one at a time, in order). The guard is written first: under `OOM` or on a
-  read-only replica the script fails before counting anything. The writes run with `pcall`, so
-  a key of the wrong type loses only its own write (logged, not retried). A batch unconfirmed
-  for 12 hours is given up (logged): its guard (a day) outlives every attempt by hours. Sidekiq
-  drops counts whose flush failed; hench's earlier "merge back and resend" counted a timed-out
-  flush once per heartbeat of the stall.
+  stalled server — a long script, a fork, a paused VM — runs them when it continues). Each
+  `Flusher` (one per `Stats`, one per metrics `Tracker`) numbers its batches (1, 2, ...) and
+  keeps the batch being written until Redis confirms it; the next flush sends it again,
+  unchanged (same keys, so metrics stay in the minute of their first attempt), before taking new
+  counts, which accumulate meanwhile. A script applies a batch only if its number is above the
+  one stored in the flusher's guard (`flush:<id>`, random id; `SET … EX` 1 day in the same
+  script) and returns -1 otherwise, so every attempt after the first one applied is a no-op,
+  including an old attempt run late (batches are sent one at a time, in order). The guard is
+  written first: under `OOM` or on a read-only replica the script fails before counting
+  anything. The writes run with `pcall`, so a key of the wrong type loses only its own write
+  (logged, not retried). A batch unconfirmed for 12 hours is given up (logged): its guard (a
+  day) outlives every attempt by hours. Sidekiq drops counts whose flush failed; hench's earlier
+  "merge back and resend" counted a timed-out flush once per heartbeat of the stall.
 - **Launcher API**: `Launcher` (Clone, `#[must_use]`; dropping it does not stop the
   process): `identity()`, `quiet()`, `stop()` (returns once stopped; idempotent), `wait()`
   (until stopped for any reason, e.g. a remote `TERM`), `is_quiet()`, `is_stopping()`,
@@ -1570,35 +1570,35 @@ and the message), so a `retry: false` batch member's failure summary names its e
   /path] [--api] [--allowed-host HOST].. [--title T] [--poll-interval 5s] [--max-connections
   512]` (env `HENCH_WEB_BIND`, `HENCH_WEB_USERNAME`, `HENCH_WEB_PASSWORD`,
   `HENCH_WEB_READ_ONLY`, `HENCH_WEB_PREFIX`, `HENCH_WEB_API`, `HENCH_WEB_ALLOWED_HOSTS`
-  comma-separated, blank entries left out but not all of them, `HENCH_WEB_MAX_CONNECTIONS`; the switches take
-  `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`/nothing, any other word is an error): the
-  dashboard at the prefix (mounted with `nest_service`, so `<prefix>/` is the home page too; `/`
-  redirects to it; `/healthz` and paths with a `.` or `..` segment, which browsers resolve, are
-  refused as a prefix), the JSON API at `<prefix>/api/v1` with `--api`, `GET /healthz` (also
-  `<prefix>/healthz`; unauthenticated, whatever the host name; `PING` within 1 s: 200 `ok`,
-  else 503). Basic authentication covers the dashboard and the API (401 with a
+  comma-separated, blank entries left out but not all of them, `HENCH_WEB_MAX_CONNECTIONS`; the
+  switches take `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`/nothing, any other word is an
+  error): the dashboard at the prefix (mounted with `nest_service`, so `<prefix>/` is the home
+  page too; `/` redirects to it; `/healthz` and paths with a `.` or `..` segment, which browsers
+  resolve, are refused as a prefix), the JSON API at `<prefix>/api/v1` with `--api`, `GET
+  /healthz` (also `<prefix>/healthz`; unauthenticated, whatever the host name; `PING` within 1
+  s: 200 `ok`, else 503). Basic authentication covers the dashboard and the API (401 with a
   `WWW-Authenticate` challenge): credentials are reduced to 128-bit keyed (SipHash, random keys
   per process) digests and compared in constant time, never stored in the clear. The server
   refuses to start with `--api` on a non-loopback address without credentials, and warns when
   the dashboard alone is exposed that way; a username needs a password and holds no `:` (Basic
-  authentication could not carry it). **Host names** (DNS
-  rebinding: a page on a host name its author re-points at `127.0.0.1` passes every same-origin
-  check, since its `Origin` is the `Host` it sends): without credentials the dashboard and the
-  API answer only requests whose `Host` (else the URI's authority; none: HTTP/1.0, served) is
-  `localhost`, `*.localhost` or an IP address — names nobody can re-point — or an
-  `--allowed-host` value (an exact name, `.example.com` for a domain and its subdomains, `*` for
-  any; case-insensitive, any port); others get a plain-text 403 naming the option. With
-  credentials every name is served unless `--allowed-host` lists some (a rebound page has no
-  credentials for its own origin). The check is the dashboard's (`hench_web::AllowedHosts` and
-  `require_host`, applied outside the credentials, so a refused name gets no challenge). Redis
-  is contacted lazily: the server listens at once (its first `PING` runs in the background), and
-  its connection makes one reconnection attempt per command (like the one-shot commands), so
-  pages and health checks fail within moments while Redis is down instead of waiting through the
-  workers' six attempts. The server never trims the dead set (`server::manager`: no morgue
-  limits): it does not know the workers' `dead_max_jobs` and `dead_timeout`, and a kill from the
-  dashboard would delete the dead jobs beyond the library's defaults; the workers trim with
-  their own limits at their next dead job. Every request is logged (method, path, status,
-  milliseconds; assets and health checks at debug).
+  authentication could not carry it). **Host names** (DNS rebinding: a page on a host name its
+  author re-points at `127.0.0.1` passes every same-origin check, since its `Origin` is the
+  `Host` it sends): without credentials the dashboard and the API answer only requests whose
+  `Host` (else the URI's authority; none: HTTP/1.0, served) is `localhost`, `*.localhost` or an
+  IP address — names nobody can re-point — or an `--allowed-host` value (an exact name,
+  `.example.com` for a domain and its subdomains, `*` for any; case-insensitive, any port);
+  others get a plain-text 403 naming the option. With credentials every name is served unless
+  `--allowed-host` lists some (a rebound page has no credentials for its own origin). The check
+  is the dashboard's (`hench_web::AllowedHosts` and `require_host`, applied outside the
+  credentials, so a refused name gets no challenge). Redis is contacted lazily: the server
+  listens at once (its first `PING` runs in the background), and its connection makes one
+  reconnection attempt per command (like the one-shot commands), so pages and health checks fail
+  within moments while Redis is down instead of waiting through the workers' six attempts. The
+  server never trims the dead set (`server::manager`: no morgue limits): it does not know the
+  workers' `dead_max_jobs` and `dead_timeout`, and a kill from the dashboard would delete the
+  dead jobs beyond the library's defaults; the workers trim with their own limits at their next
+  dead job. Every request is logged (method, path, status, milliseconds; assets and health
+  checks at debug).
 - **Connections** (`hench_server::connections`; `axum::serve` gives hyper no timer, so no
   request-head timeout, and limits neither connections nor the shutdown: a thousand clients
   sending half a request head each exhausted the file descriptors, and one of them kept a
@@ -1652,12 +1652,11 @@ and the message), so a `retry: false` batch member's failure summary names its e
   hour.`). `--json` prints the same data (`periodic`, `batches`, `limits` and `locks`, for the
   features that have data: what their own sections print; `metrics`: `[{class, executions,
   failed, seconds, average_ms}]`; `processes`: the objects of the JSON API's `GET /processes`,
-  whose `queues` are names: the text's per-capsule groups exist only in the text). Names from Redis (queues,
-  classes, identities, tags, labels, versions) are
-  printed with their control characters spelled out (`\n`, `\u{1b}`), so that no job can send
-  escape sequences or extra lines to the operator's terminal; process times the calendar
-  cannot show are `unknown` (`null` in JSON). A section reads only what it prints (`version`
-  needs no Redis).
+  whose `queues` are names: the text's per-capsule groups exist only in the text). Names from
+  Redis (queues, classes, identities, tags, labels, versions) are printed with their control
+  characters spelled out (`\n`, `\u{1b}`), so that no job can send escape sequences or extra
+  lines to the operator's terminal; process times the calendar cannot show are `unknown` (`null`
+  in JSON). A section reads only what it prints (`version` needs no Redis).
 - `hench quiet|stop <identity|all>`: sends `TSTP`/`TERM` through `api::Process`; `all` skips
   embedded processes (and says how many it left alone), an unknown identity is an error.
 - `hench enqueue <class> [--args JSON] [--queue Q] [--in 5m | --at RFC3339] [--retry
