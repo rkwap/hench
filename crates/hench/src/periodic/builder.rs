@@ -121,8 +121,8 @@ impl Periodic {
     /// fields that do not start with `*`: single values, lists and ranges, such as `30 2 * * *`,
     /// `30 1,13 * * *` or `15 1-3 * * *`) whose time is skipped runs right after the gap and runs
     /// once when the time repeats; fields starting with `*` (`*/15 * * * *`, `0 * * * *`) follow
-    /// real time. An expression whose day and month fields match no date (`0 0 30 2 *`) is
-    /// refused.
+    /// real time. An expression whose day and month fields match no date (`0 0 30 2 *`), an empty
+    /// list item (`5,`) and a name outside its field (`0 9 MON * *`) are refused.
     pub fn cron(name: impl Into<String>, expression: impl Into<String>) -> Self {
         Self::with_kind(name, Kind::Cron(expression.into()))
     }
@@ -505,7 +505,7 @@ impl Periodic {
             _ => {}
         }
         let timetable = self.timetable();
-        let timing = timetable.timing().map_err(|error| error.0)?;
+        let timing = timetable.new_timing().map_err(|error| error.0)?;
         let policy = Policy {
             catch_up: self.catch_up,
             deadline: self.deadline,
@@ -580,7 +580,7 @@ impl Timetable {
 
     /// Checks the timetable: the expression (it must tick), the zone, the interval and offset.
     pub fn validate(&self) -> Result<()> {
-        self.timing()
+        self.new_timing()
             .map(|_| ())
             .map_err(|error| Error::InvalidSchedule(error.0))
     }
@@ -729,6 +729,11 @@ mod tests {
             (job(Periodic::cron(" x", "* * * * *")), "invalid name"),
             (job(Periodic::cron("x", "0 0 30 2 *")), "never ticks"),
             (job(Periodic::cron("x", "@reboot")), "@reboot"),
+            (
+                job(Periodic::cron("x", "0 9 MON * *")),
+                "day of month field",
+            ),
+            (job(Periodic::cron("x", "5, * * * *")), "empty item"),
             (
                 job(Periodic::cron("x", "* * * * *").tz("Nowhere/City")),
                 "unknown time zone",

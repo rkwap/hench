@@ -2134,7 +2134,10 @@ Redis and fire the same way, from a leaderless poller in every worker.
   steps, names, `L`, `W`, `#`, `+`; POSIX day rule (day of month OR day of week when both are
   restricted); `@reboot`, `@every` and a year field are refused, and an expression must tick (an
   impossible date such as `0 0 30 2 *` is refused by checking the day and month fields against
-  29 years of dates, in milliseconds, before any search). Default zone UTC. DST follows Vixie
+  29 years of dates, in milliseconds, before any search; so is a field without a value). A
+  definition being written (code, file, upsert, `validate`) also refuses what `croner` lets
+  through: an empty list item (`5,`) and a name outside its field (`0 9 MON * *`); stored ones
+  an earlier version accepted keep ticking. Default zone UTC. DST follows Vixie
   cron: an expression is fixed-time when none of its seconds, minutes and hours fields starts
   with `*` (cronie's `MIN_STAR`/`HR_STAR`: single values, lists, ranges); a fixed-time tick in a
   skipped interval (of up to two hours) runs right after the gap, in a repeated interval once;

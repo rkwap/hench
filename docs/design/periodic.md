@@ -348,7 +348,12 @@ Guarantees (stated in the README and DESIGN):
   `0/10` (write `*/10`), `@reboot`, `@every …` (use `Periodic::every`), expressions with no tick
   within croner's search window from now (impossible dates such as `0 0 30 2 *`; round 3: the
   day and month fields are first checked against 29 years of dates, which refuses such a date in
-  milliseconds where croner's search, repeated by the retries below, took up to two seconds).
+  milliseconds where croner's search, repeated by the retries below, took up to two seconds; a
+  field without a value, such as a lone comma, is refused as fast). croner also accepts empty list
+  items (`5,`) and replaces names by their numbers in every field (`0 9 MON * *` would run on the
+  1st): both are refused when a schedule is defined or validated, not when a stored definition is
+  read, so that an upgrade parks no schedule. `7L` is the last Sunday, like `0L` (croner alone
+  never matches it).
   The expression is stored as written (trimmed, inner whitespace collapsed).
 - **Every.** `interval` in whole seconds, ≥ 1 s; `offset` in whole seconds, `< interval`
   (default 0). Ticks are `k × interval + offset` epoch seconds: aligned to the Unix epoch, so every
