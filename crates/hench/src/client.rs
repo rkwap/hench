@@ -599,6 +599,7 @@ impl Client {
     /// (`docs/design/pro-features.md` §3.1): uniqueness (validation and digest), the throttle,
     /// and the batch of a collecting client.
     fn normalize_features(&self, payload: &mut JobPayload) -> Result<()> {
+        payload.check_args_depth().map_err(Error::InvalidJob)?;
         crate::unique::normalize(payload, self.inner.unique_jobs)?;
         crate::limit::normalize(payload)?;
         if let ClientMode::Collect(collector) = &self.inner.mode {
@@ -1007,6 +1008,7 @@ fn strip_reserved_extra(payload: &mut JobPayload) {
 
 /// Validates a job again after client middleware, which may have changed it.
 fn revalidate(mut payload: JobPayload) -> Result<JobPayload> {
+    payload.check_args_depth().map_err(Error::InvalidJob)?;
     if payload.class.is_empty() {
         return Err(invalid("client middleware left the job without a class"));
     }
@@ -1568,6 +1570,9 @@ mod tests {
         payload.queue = "q".into();
         let fixed = revalidate(payload.clone()).unwrap();
         assert_eq!(fixed.jid.len(), 24);
+        let mut deep = payload.clone();
+        deep.args = vec![(0..200).fold(Value::Null, |value, _| Value::from(vec![value]))];
+        assert!(matches!(revalidate(deep), Err(Error::InvalidJob(ref m)) if m.contains("levels")));
         payload.queue.clear();
         assert!(revalidate(payload).is_err());
     }

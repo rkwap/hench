@@ -169,6 +169,34 @@ async fn accepts_deep_json_friendly_arguments() {
     );
 }
 
+/// Arguments no worker could read back (JSON parsers bound the nesting) are refused by every
+/// push instead of going to the morgue later.
+#[tokio::test]
+async fn rejects_arguments_nested_too_deeply() {
+    let redis = TestRedis::start().await;
+    let client = redis.client().await;
+    let nested = |levels| (0..levels).fold(json!(1), |value, _| json!([value]));
+    client
+        .push(JobPayload::new("Blah", vec![nested(125)]))
+        .await
+        .unwrap();
+    assert_eq!(
+        queue_jobs(client.redis(), "default").await[0].args,
+        [nested(125)]
+    );
+    let refused = |result: Result<(), Error>| {
+        assert!(
+            matches!(result, Err(Error::InvalidJob(ref m)) if m.contains("125 levels")),
+            "{result:?}"
+        );
+    };
+    let single = client.push(JobPayload::new("Blah", vec![nested(126)]));
+    refused(single.await.map(|_| ()));
+    let bulk = BulkPush::new("Blah", vec![vec![json!(1)], vec![nested(126)]]);
+    refused(client.push_bulk(bulk).await.map(|_| ()));
+    assert_eq!(queue_size(client.redis(), "default").await, 1);
+}
+
 #[tokio::test]
 async fn generates_a_jid_unless_one_is_given() {
     let redis = TestRedis::start().await;
