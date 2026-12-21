@@ -311,6 +311,14 @@ impl Workflow {
                 MAX_STAGES_BYTES / (1024 * 1024)
             )));
         }
+        // `serde_json` reads fewer levels than it writes, and the stages are a few levels above
+        // a job's own: `WorkflowNext` could not read them.
+        if let Err(error) = serde_json::from_str::<Stored>(&wf) {
+            return Err(Error::InvalidJob(format!(
+                "the later stages of a workflow could not be read back (arguments nested too \
+                 deeply): {error}"
+            )));
+        }
         let bid = batch.bid().to_owned();
         let mut batch = batch.extra_field("wf", wf);
         if count > 1 {
@@ -568,5 +576,36 @@ mod tests {
         let stored: Stored = serde_json::from_str(before).unwrap();
         assert_eq!((stored.ttl, stored.linger), (None, None));
         assert_eq!(serde_json::to_string(&stored).unwrap(), before);
+    }
+    /// A job of any argument.
+    struct Any;
+
+    impl Job for Any {
+        const NAME: &'static str = "workflow::Any";
+        type Args = (serde_json::Value,);
+
+        async fn perform(&self, _ctx: &JobContext, _args: Self::Args) -> Result<(), JobError> {
+            Ok(())
+        }
+    }
+
+    /// The deepest argument a job may have is too deep for the stages kept in the batch.
+    #[tokio::test]
+    async fn stages_that_could_not_be_read_back_are_refused_at_the_start() {
+        let start = |levels: usize| {
+            let nested =
+                (0..levels).fold(serde_json::json!(1), |value, _| serde_json::json!([value]));
+            let client = Client::fake();
+            Workflow::new(&client)
+                .stage(|stage| stage.job::<Any>((serde_json::json!(1),)))
+                .stage(|stage| stage.job::<Any>((nested,)))
+                .start()
+        };
+        start(100).await.unwrap();
+        let refused = start(JobPayload::MAX_ARG_DEPTH).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("nested too deeply"),
+            "{refused}"
+        );
     }
 }
