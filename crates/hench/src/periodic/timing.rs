@@ -288,6 +288,64 @@ fn parse_cron(expression: &str) -> Result<Cron, TimingError> {
     Ok(cron)
 }
 
+/// The mistakes `croner` lets through in the fields of `expression` (as stored, accepted by
+/// [`Timing::cron`]): an empty list item (`5,`), and a name outside its field, which it reads as
+/// its number wherever it stands (`0 9 MON * *` as the 1st of each month). Only definitions being
+/// written are checked: a stored one that an earlier version accepted keeps ticking.
+pub(crate) fn check_fields(expression: &str) -> Result<(), TimingError> {
+    const FIELDS: [&str; 6] = [
+        "seconds",
+        "minutes",
+        "hours",
+        "day of month",
+        "month",
+        "weekday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    const WEEKDAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+    if expression.starts_with('@') {
+        return Ok(());
+    }
+    let is_number = |word: &str| word.bytes().all(|byte| byte.is_ascii_digit());
+    let fields: Vec<&str> = expression.split(' ').collect();
+    // A 5-field expression has no seconds.
+    for (name, field) in FIELDS.iter().rev().zip(fields.into_iter().rev()) {
+        let invalid = |reason: &str| {
+            Err(TimingError(format!(
+                "invalid cron expression `{expression}`: the {name} field `{field}` {reason}"
+            )))
+        };
+        if field.split(',').any(str::is_empty) {
+            return invalid("has an empty item (a stray comma)");
+        }
+        for word in field.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let upper = word.to_ascii_uppercase();
+            let known = is_number(word)
+                || match *name {
+                    "day of month" => {
+                        let letters = upper.trim_start_matches(|c: char| c.is_ascii_digit());
+                        matches!(letters, "L" | "W" | "LW")
+                    }
+                    "month" => MONTHS.contains(&upper.as_str()),
+                    "weekday" => {
+                        let day = upper.strip_suffix('L').unwrap_or(&upper);
+                        is_number(day) || WEEKDAYS.contains(&day)
+                    }
+                    _ => false,
+                };
+            if !known {
+                return invalid(&format!(
+                    "cannot hold `{word}` (month names go in the month field, weekday names in \
+                     the weekday field)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `t` as an instant, or an error when it is out of the supported range.
 fn timestamp(t: i64) -> Result<Timestamp, TimingError> {
     Timestamp::from_second(t)
@@ -884,8 +942,11 @@ mod tests {
             "@midnight",
             "@hourly",
             "  0   2  *  *  *  ",
+            "0 9 * * SUNL,mon#2,FRI-SUN,3L,2#L",
+            "0 9 L,LW,1W,2-9/3 * +1-5",
         ] {
-            cron(expression, "UTC");
+            let timing = cron(expression, "UTC");
+            check_fields(timing.expression().unwrap()).unwrap();
         }
         assert_eq!(
             cron("  0   2  *  *  *  ", "UTC").expression(),
@@ -931,6 +992,27 @@ mod tests {
             ("0 0 31 4 *", "never ticks"),
         ] {
             let error = refused(expression);
+            assert!(error.contains(reason), "{expression}: {error}");
+        }
+        // Accepted when stored (earlier versions did), refused in a new definition.
+        for (expression, reason) in [
+            ("5, * * * *", "the minutes field `5,` has an empty item"),
+            (
+                "0 9 1,,15 * *",
+                "the day of month field `1,,15` has an empty",
+            ),
+            (
+                "0 9 MON * *",
+                "the day of month field `MON` cannot hold `MON`",
+            ),
+            ("0 9 * mon *", "the month field `mon` cannot hold `mon`"),
+            ("0 9 * * JAN", "the weekday field `JAN` cannot hold `JAN`"),
+            ("0 FEB 9 * * *", "the minutes field `FEB` cannot hold `FEB`"),
+            ("0 9 * JAN2 *", "the month field `JAN2` cannot hold `JAN2`"),
+            ("0 9 1 * ,", "the weekday field `,` has an empty item"),
+        ] {
+            assert!(Timing::cron(expression, "UTC").is_ok(), "{expression}");
+            let error = check_fields(expression).unwrap_err().0;
             assert!(error.contains(reason), "{expression}: {error}");
         }
         assert!(
