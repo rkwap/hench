@@ -227,9 +227,10 @@
   }
 
   // Refreshing would throw away what the viewer is doing: ticked rows, an open detail, text
-  // being selected (to copy a jid), or the keyboard focus on anything in the content (a field, a link, a button), which the swap
-  // would destroy, sending the focus back to the top of the page. (The content itself takes
-  // the focus on a click outside its controls: that does not count.)
+  // being selected (to copy a jid), or the keyboard focus on anything in the content (a field,
+  // a link, a button), which the swap would destroy, sending the focus back to the top of the
+  // page. (The content itself takes the focus on a click outside its controls: that does not
+  // count.)
   function viewerIsBusy(main) {
     if (main.querySelector("[data-check-item]:checked, details[open]")) {
       return true;
