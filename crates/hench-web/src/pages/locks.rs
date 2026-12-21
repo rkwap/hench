@@ -529,7 +529,8 @@ async fn lock_page(ctx: &Ctx, digest: &str) -> WebResult<Response> {
             .expires_at
             .and_then(|at| at.duration_since(ctx.now).ok())
             .map(text::span),
-        holder_runs: lock.scheduled_at.map(time),
+        // The lock keeps the time once it has passed (its holder waits in its queue, or ran).
+        holder_runs: lock.scheduled_at.filter(|at| *at > ctx.now).map(time),
     };
     let holder = HolderView::new(ctx, &lock, place);
     let page = LockPage {
@@ -1111,6 +1112,17 @@ mod tests {
             "{href}"
         );
         assert!(res.texts(".kv th").contains(&LOCKS.holder_runs.to_owned()));
+        // The lock keeps that time once it has passed: no longer when its holder runs.
+        let () = app
+            .redis(
+                redis_rs::cmd("HSET")
+                    .arg(keys::unique_lock(&REPORT.digest()))
+                    .arg("at")
+                    .arg(now_secs() - 5.0),
+            )
+            .await;
+        let res = app.get(&path).await;
+        assert!(!res.texts(".kv th").contains(&LOCKS.holder_runs.to_owned()));
         for (from, to, text, list) in [
             (keys::SCHEDULE, keys::RETRY, text::RETRYING, "/retries/"),
             (keys::RETRY, keys::DEAD, text::DEAD, "/morgue/"),

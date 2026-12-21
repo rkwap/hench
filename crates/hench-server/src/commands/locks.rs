@@ -525,7 +525,8 @@ pub(crate) fn render_lock(lock: &UniqueLock, whereabouts: &str, now: SystemTime)
         lock.expires_at
             .map_or_else(|| "never".to_owned(), |at| when(at, now)),
     ));
-    if let Some(at) = lock.scheduled_at {
+    // The lock keeps the time once it has passed (its holder waits in its queue, or ran).
+    if let Some(at) = lock.scheduled_at.filter(|at| *at > now) {
         rows.push(("Holder runs", when(at, now)));
     }
     rows.push(("Where", whereabouts.to_owned()));
@@ -909,6 +910,30 @@ mod tests {
                 .contains("no unique job holds the lock unknown"),
             "{error}"
         );
+    }
+
+    /// When a scheduled holder runs; the lock keeps that time once it has passed.
+    #[tokio::test]
+    async fn show_says_when_a_scheduled_holder_runs_until_it_does() {
+        let redis = TestRedis::start().await;
+        let api = Api::new(redis.pool().await);
+        let mut job = JobPayload::new("Later", vec![json!(1)]);
+        job.unique = Some(Unique::new(Duration::from_secs(60)).into());
+        job.at = Some(hench::now_secs_f64() + 7_205.0);
+        api.client().push(job).await.unwrap().unwrap();
+        let digest = digest("Later", "default");
+        let text = locks(&api, &["show", &digest]).await.unwrap();
+        assert!(text.contains("Holder runs: "), "{text}");
+        let mut conn = api.redis().conn().await.unwrap();
+        let () = hench::redis_rs::cmd("HSET")
+            .arg(hench::keys::unique_lock(&digest))
+            .arg("at")
+            .arg(hench::now_secs_f64() - 5.0)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let text = locks(&api, &["show", &digest]).await.unwrap();
+        assert!(!text.contains("Holder runs"), "{text}");
     }
 
     #[tokio::test]

@@ -872,7 +872,7 @@ pub struct UniqueLock {
     pub unique_for: Duration,
     pub locked_at: Option<SystemTime>,
     pub expires_at: Option<SystemTime>,   // from PTTL at read time
-    pub scheduled_at: Option<SystemTime>, // `at`, while the holder waits in the schedule
+    pub scheduled_at: Option<SystemTime>, // `at`, when the holder was last scheduled to run
 }
 
 impl UniqueLocks {
