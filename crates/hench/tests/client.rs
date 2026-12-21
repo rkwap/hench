@@ -583,6 +583,38 @@ async fn set_overrides_some_options_and_keeps_the_others() {
     );
 }
 
+/// An explicitly empty list of tags wins over the job type's tags, as any explicit option does.
+#[tokio::test]
+async fn set_can_clear_the_tags() {
+    #[derive(Default)]
+    struct Tagged;
+    impl Job for Tagged {
+        const NAME: &'static str = "Tagged";
+        type Args = ();
+        fn options() -> JobOptions {
+            JobOptions::new().tags(["type"])
+        }
+        async fn perform(&self, _: &JobContext, (): ()) -> Result<(), JobError> {
+            Ok(())
+        }
+    }
+    let client = Client::fake();
+    let untagged = Tagged::set().tags(Vec::<String>::new());
+    untagged.perform_async(&client, ()).await.unwrap();
+    untagged.perform_bulk(&client, vec![()]).await.unwrap();
+    let later = SystemTime::now() + Duration::from_secs(60);
+    untagged
+        .perform_bulk_at(&client, vec![((), later)])
+        .await
+        .unwrap();
+    let jobs = client.jobs::<Tagged>();
+    assert_eq!(jobs.len(), 3);
+    assert!(jobs.iter().all(|job| job.tags.is_empty()), "{jobs:?}");
+    client.clear_all();
+    Tagged::perform_async(&client, ()).await.unwrap();
+    assert_eq!(client.jobs::<Tagged>()[0].tags, ["type"]);
+}
+
 #[tokio::test]
 async fn set_allows_multiple_calls() {
     let redis = TestRedis::start().await;
