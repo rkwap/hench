@@ -203,9 +203,16 @@ async fn request_values_in_the_mount_cannot_point_elsewhere() {
     );
     post.headers_mut()
         .insert("host", "dash.example".parse().unwrap());
+    // Nor can the page the form was sent from.
+    post.headers_mut().insert(
+        "referer",
+        "https://evil.example/%5Cevil.example/jobs/retries?page=2"
+            .parse()
+            .unwrap(),
+    );
     let response = app.oneshot(post).await.unwrap();
     let location = response.headers()["location"].to_str().unwrap();
-    assert_eq!(location, "/%5Cevil.example/jobs/retries");
+    assert_eq!(location, "/%5Cevil.example/jobs/retries?page=2");
 }
 
 #[tokio::test]
