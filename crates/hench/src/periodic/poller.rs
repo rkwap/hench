@@ -236,11 +236,12 @@ mod running {
                 poller.check_registration().await;
                 next_check = later(check_every).into_std();
             }
-            let until_check = next_check.saturating_duration_since(Instant::now());
+            let register = poller.needs_registration().then_some(next_register);
+            let pause = pause_until(pause, Instant::now(), next_check, register);
             let jitter = JITTER
                 .min(config.periodic_poll_interval)
                 .mul_f64(fastrand::f64());
-            let pause = pause.min(until_check) + jitter;
+            let pause = pause + jitter;
             if engine
                 .stopping
                 .run_until_cancelled(tokio::time::sleep(pause))
@@ -251,6 +252,19 @@ mod running {
             }
         }
         tracing::debug!("periodic poller stopped");
+    }
+
+    /// How long the loop sleeps when the poll may rest for `pause`: until the next registration
+    /// check at the latest, and until `next_register` while the crontab is still to be registered
+    /// (a process that does not poll would otherwise only try again at its next check).
+    fn pause_until(
+        pause: Duration,
+        now: Instant,
+        next_check: Instant,
+        next_register: Option<Instant>,
+    ) -> Duration {
+        let until = next_register.map_or(next_check, |register| register.min(next_check));
+        pause.min(until.saturating_duration_since(now))
     }
 
     /// The outcome of one fire, for the poll's logs.
@@ -1285,6 +1299,25 @@ mod running {
             assert!(cached.serves("d1", start + Duration::from_secs(299)));
             assert!(!cached.serves("d1", start + TZ_REFRESH));
             assert!(!cached.serves("d2", start), "another definition");
+        }
+
+        #[test]
+        fn a_crontab_still_to_register_shortens_the_pause() {
+            let now = Instant::now();
+            let secs = Duration::from_secs;
+            let next_check = now + secs(60);
+            // A process that does not poll rests until its next check...
+            assert_eq!(pause_until(secs(60), now, next_check, None), secs(60));
+            // ...but tries a failed registration again after its shorter delay.
+            let register = Some(now + REGISTER_RETRY);
+            assert_eq!(pause_until(secs(60), now, next_check, register), secs(5));
+            assert_eq!(pause_until(secs(1), now, next_check, register), secs(1));
+            // An attempt overdue, or a check sooner than the attempt.
+            assert_eq!(
+                pause_until(secs(60), now + secs(6), next_check, register),
+                Duration::ZERO
+            );
+            assert_eq!(pause_until(secs(60), now, now + secs(2), register), secs(2));
         }
     }
 }
