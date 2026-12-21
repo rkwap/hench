@@ -852,12 +852,16 @@ impl JobSet {
     async fn remove_once(&self, value: &str) -> Removal {
         let key = self.name();
         let attempt: Result<u64> = async {
-            let mut conn = self.api.redis().conn().await?;
-            Ok(::redis::cmd("ZREM")
-                .arg(key)
-                .arg(value)
-                .query_async(&mut conn)
-                .await?)
+            let redis = self.api.redis();
+            Ok(redis
+                .run_once(|mut conn| async move {
+                    ::redis::cmd("ZREM")
+                        .arg(key)
+                        .arg(value)
+                        .query_async(&mut conn)
+                        .await
+                })
+                .await??)
         }
         .await;
         let error = match attempt {
@@ -919,18 +923,21 @@ impl JobSet {
             Target::Schedule { .. } => keys::SCHEDULE.to_owned(),
             Target::Drop => self.name().to_owned(),
         };
+        let mut invocation = MOVE_OUT.prepare_invoke();
+        invocation
+            .key(self.name())
+            .key(&target_key)
+            .key(keys::QUEUES)
+            .arg(&value)
+            .arg(mode)
+            .arg(job)
+            .arg(&extra);
+        let invocation = &invocation;
         let attempt: Result<i64> = async {
-            let mut conn = self.api.redis().conn().await?;
-            Ok(MOVE_OUT
-                .key(self.name())
-                .key(&target_key)
-                .key(keys::QUEUES)
-                .arg(&value)
-                .arg(mode)
-                .arg(job)
-                .arg(&extra)
-                .invoke_async(&mut conn)
-                .await?)
+            let redis = self.api.redis();
+            Ok(redis
+                .run_once(|mut conn| async move { invocation.invoke_async(&mut conn).await })
+                .await??)
         }
         .await;
         let moved = match attempt {
@@ -1012,14 +1019,18 @@ impl JobSet {
             let count = remaining.min(BULK_BATCH);
             // Sent once: a repeat after a dropped connection would move another batch (and the
             // first batch's jobs could not be reported to the death handlers).
-            let mut conn = self.api.redis().conn().await?;
-            let batch: Vec<String> = MOVE_LOWEST
-                .key(self.name())
-                .key(morgue.name())
-                .arg(count)
-                .arg(now_secs_f64())
-                .invoke_async(&mut conn)
-                .await?;
+            let redis = self.api.redis();
+            let batch: Vec<String> = redis
+                .run_once(|mut conn| async move {
+                    MOVE_LOWEST
+                        .key(self.name())
+                        .key(morgue.name())
+                        .arg(count)
+                        .arg(now_secs_f64())
+                        .invoke_async(&mut conn)
+                        .await
+                })
+                .await??;
             if batch.is_empty() {
                 break;
             }
@@ -1587,16 +1598,20 @@ impl DeadSet {
             }
         }
         // Sent once: a repeat after a dropped connection would report a moved job as missing.
-        let mut conn = self.api.redis().conn().await?;
-        let moved: i64 = MOVE_TO_MORGUE
-            .key(source)
-            .key(key)
-            .arg(job)
-            .arg(now_secs_f64())
-            .arg(cutoff)
-            .arg(rank)
-            .invoke_async(&mut conn)
-            .await?;
+        let redis = self.api.redis();
+        let moved = redis
+            .run_once(|mut conn| async move {
+                MOVE_TO_MORGUE
+                    .key(source)
+                    .key(key)
+                    .arg(job)
+                    .arg(now_secs_f64())
+                    .arg(cutoff)
+                    .arg(rank)
+                    .invoke_async(&mut conn)
+                    .await
+            })
+            .await??;
         Ok(moved)
     }
 

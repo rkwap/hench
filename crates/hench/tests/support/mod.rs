@@ -421,6 +421,10 @@ pub fn init_logging() {
 pub struct Proxy {
     addr: std::net::SocketAddr,
     blackhole: Arc<std::sync::atomic::AtomicBool>,
+    /// Connections accepted so far.
+    accepted: Arc<AtomicUsize>,
+    /// How many of them, the oldest first, are silenced for good.
+    silenced: Arc<AtomicUsize>,
     accept: tokio::task::JoinHandle<()>,
 }
 
@@ -455,22 +459,30 @@ impl Proxy {
         let blackhole = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let target = target.to_owned();
         let flag = blackhole.clone();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let silenced = Arc::new(AtomicUsize::new(0));
+        let (count, silent) = (accepted.clone(), silenced.clone());
         let accept = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
+                let index = count.fetch_add(1, Ordering::SeqCst);
                 let Ok(server) = tokio::net::UnixStream::connect(&target).await else {
                     continue;
                 };
-                let flag = flag.clone();
+                let (flag, silent) = (flag.clone(), silent.clone());
+                let silent = move || index < silent.load(Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut buffer = vec![0_u8; 16 * 1024];
                     loop {
-                        while flag.load(Ordering::SeqCst) {
+                        while flag.load(Ordering::SeqCst) || silent() {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                         tokio::select! {
                             ready = client.readable() => {
                                 if ready.is_err() {
                                     return;
+                                }
+                                if silent() {
+                                    continue;
                                 }
                                 match client.try_read(&mut buffer) {
                                     Ok(0) => return,
@@ -486,6 +498,9 @@ impl Proxy {
                             ready = server.readable() => {
                                 if ready.is_err() {
                                     return;
+                                }
+                                if silent() {
+                                    continue;
                                 }
                                 match server.try_read(&mut buffer) {
                                     Ok(0) => return,
@@ -506,6 +521,8 @@ impl Proxy {
         Self {
             addr,
             blackhole,
+            accepted,
+            silenced,
             accept,
         }
     }
@@ -513,6 +530,13 @@ impl Proxy {
     /// The proxy's URL.
     pub fn url(&self) -> String {
         format!("redis://{}", self.addr)
+    }
+
+    /// Silences the connections open now for good, without closing them, as when a load balancer
+    /// forgets idle connections: nothing sent on them is answered, while new connections work.
+    pub fn silence_open_connections(&self) {
+        self.silenced
+            .store(self.accepted.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
     /// Starts (`true`) or heals (`false`) a partition.

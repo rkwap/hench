@@ -174,15 +174,18 @@ pub(crate) async fn live_process_count(redis: &RedisPool) -> Result<u64> {
 pub(crate) async fn cleanup_processes(redis: &RedisPool) -> Result<u64> {
     // Sent once: repeated after a dropped connection, `SET NX` would find its own lock and
     // skip the cleanup.
-    let mut conn = redis.conn().await?;
-    let locked: Option<String> = ::redis::cmd("SET")
-        .arg(keys::PROCESS_CLEANUP)
-        .arg("1")
-        .arg("NX")
-        .arg("EX")
-        .arg(keys::PROCESS_TTL.as_secs())
-        .query_async(&mut conn)
-        .await?;
+    let locked: Option<String> = redis
+        .run_once(|mut conn| async move {
+            ::redis::cmd("SET")
+                .arg(keys::PROCESS_CLEANUP)
+                .arg("1")
+                .arg("NX")
+                .arg("EX")
+                .arg(keys::PROCESS_TTL.as_secs())
+                .query_async(&mut conn)
+                .await
+        })
+        .await??;
     if locked.is_none() {
         return Ok(0);
     }

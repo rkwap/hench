@@ -915,23 +915,31 @@ impl Fetcher {
         let ttl_ms = u64::try_from(lock_ttl.as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        let mut conn = redis.conn().await?;
-        let locked: Option<String> = ::redis::cmd("SET")
-            .arg(keys::INPROGRESS_RECOVERY)
-            .arg(identity)
-            .arg("NX")
-            .arg("PX")
-            .arg(ttl_ms)
-            .query_async(&mut conn)
-            .await?;
+        // Sent once: repeated after a dropped connection, `SET NX` would find its own lock.
+        let locked: Option<String> = redis
+            .run_once(|mut conn| async move {
+                ::redis::cmd("SET")
+                    .arg(keys::INPROGRESS_RECOVERY)
+                    .arg(identity)
+                    .arg("NX")
+                    .arg("PX")
+                    .arg(ttl_ms)
+                    .query_async(&mut conn)
+                    .await
+            })
+            .await??;
         if locked.is_none() {
             tracing::debug!("another process is recovering orphaned jobs");
             return Ok(0);
         }
         let lock = RecoveryLock::new(redis, identity, lock_ttl);
-        let owners: Vec<String> = ::redis::cmd("SMEMBERS")
-            .arg(keys::INPROGRESS)
-            .query_async(&mut conn)
+        let owners: Vec<String> = redis
+            .with_retry(|mut conn| async move {
+                ::redis::cmd("SMEMBERS")
+                    .arg(keys::INPROGRESS)
+                    .query_async(&mut conn)
+                    .await
+            })
             .await?;
         let others: Vec<String> = owners
             .into_iter()

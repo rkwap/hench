@@ -365,6 +365,41 @@ async fn shutdown_is_bounded_when_redis_stops_answering() {
     assert_eq!(runs.count("done:x"), 1);
 }
 
+/// The connections of a process go silent without being closed (its load balancer forgot them),
+/// while new ones work: the process opens new ones and goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workers_replace_silent_connections() {
+    init_logging();
+    let redis = TestRedis::start().await;
+    let proxy = Proxy::start(redis.socket_path()).await;
+    let runs = Arc::new(Runs::default());
+    let config = hench::RedisConfig::new(proxy.url()).response_timeout(Duration::from_millis(300));
+    let hench = Hench::builder()
+        .redis_config(config)
+        .heartbeat_interval(Duration::from_millis(100))
+        .fetch_timeout(Duration::from_millis(200))
+        .register(Echo)
+        .data_arc(runs.clone())
+        .build()
+        .await
+        .unwrap();
+    let launcher = hench.start().await.unwrap();
+    let client = redis.client().await;
+    Echo::perform_async(&client, ("before".into(),))
+        .await
+        .unwrap();
+    runs.wait_for(1).await;
+    proxy.silence_open_connections();
+    // Redis ends the fetches that were blocked on the silent connections (they would take the
+    // job into the in-progress list, where it would wait for the reconciliation).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    Echo::perform_async(&client, ("after".into(),))
+        .await
+        .unwrap();
+    runs.wait_for(2).await;
+    launcher.stop().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_job_is_lost_across_a_network_partition() {
     const JOBS: usize = 60;

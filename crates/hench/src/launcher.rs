@@ -774,9 +774,12 @@ async fn unregister(engine: &Engine) {
         .cmd("UNLINK")
         .arg(keys::work(&engine.identity))
         .ignore();
+    let pipe = &pipe;
     let result = async {
-        let mut conn = engine.redis.conn().await?;
-        pipe.exec_async(&mut conn).await?;
+        engine
+            .redis
+            .run_once(|mut conn| async move { pipe.exec_async(&mut conn).await })
+            .await??;
         Ok::<(), Error>(())
     }
     .await;
@@ -1033,9 +1036,8 @@ impl Heartbeat {
 
     /// Times a `PING`, in microseconds, warning when Redis is consistently slow.
     async fn measure_rtt(&mut self) -> Result<u64> {
-        let mut conn = self.engine.redis.conn().await?;
         let started = std::time::Instant::now();
-        let _: String = ::redis::cmd("PING").query_async(&mut conn).await?;
+        self.engine.redis.ping().await?;
         let rtt = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         if self.rtt.len() == RTT_READINGS {
             self.rtt.pop_front();

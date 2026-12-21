@@ -1896,7 +1896,7 @@ the implementation plan.
 | D6 | reopen: adds members; succeeded → `Succeeded`; cancelled → `Cancelled`; missing → `NotFound`; malformed → `InvalidBid` | Pro `Immutable` #4845; BullMQ #3264 |
 | D7 | same `commit_id` twice → `already_applied`, nothing pushed | loader retries |
 | D8 | proxy drops the reply of the first commit attempt → resent → one copy of every member | B2 |
-| D9 | `CLIENT PAUSE` longer than `batch_commit_timeout` → `Unconfirmed`; commit again with the same id → applied exactly once | B2 |
+| D9 | A stall of Redis longer than `batch_commit_timeout` → `Unconfirmed`; commit again with the same id → applied exactly once | B2 |
 | D10 | `batch_max_commit_jobs + 1` pushes → `TooLarge` from the push; nothing written | Pro #6967 |
 | D11 | duplicate explicit jid → `DuplicateJid`; push after the commit → `Closed`; a payload whose `bid` names another batch → `InvalidJob` | |
 | D12 | scheduled member: expiry ≥ run-at + ttl; batch completes only after it runs | Pro notes (scheduled jobs) |
