@@ -871,6 +871,49 @@ async fn usage_reads_every_kind() {
 }
 
 #[tokio::test]
+async fn usage_of_a_window_takes_a_few_lookups() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let lpush = async |key: &str, stamps: &[i64]| -> i64 {
+        command(&pool, ::redis::cmd("LPUSH").arg(key).arg(stamps)).await
+    };
+    // Every number of grants still in the window, among older ones and equal ones.
+    let window = rule("w=6/1s", "counted");
+    for recent in 0..=6_i64 {
+        command::<()>(&pool, ::redis::cmd("DEL").arg(&window.state)).await;
+        lpush(&window.state, &[T0 - 2_000, T0 - 1_000]).await;
+        let stamps: Vec<i64> = (0..recent).map(|at| T0 - 900 + at / 2).collect();
+        if !stamps.is_empty() {
+            lpush(&window.state, &stamps).await;
+        }
+        let usage = scripts::usage(&pool, &[UsageArgs::of(&window)], Some(T0))
+            .await
+            .unwrap();
+        assert_eq!(usage[0].used, Some(recent as f64));
+        let free_in = if recent == 6 { 100 } else { 0 };
+        assert_eq!(usage[0].free_in, Some(Duration::from_millis(free_in)));
+    }
+    // A large window is not read whole: Redis would serve nobody else meanwhile.
+    let large = rule("w=100000/1d", "large");
+    for _ in 0..50 {
+        lpush(&large.state, &[T0; 1_000]).await;
+    }
+    command::<()>(&pool, ::redis::cmd("CONFIG").arg("RESETSTAT")).await;
+    let usage = scripts::usage(&pool, &[UsageArgs::of(&large)], Some(T0 + 1))
+        .await
+        .unwrap();
+    assert_eq!(usage[0].used, Some(50_000.0));
+    let calls: String = command(&pool, ::redis::cmd("INFO").arg("commandstats")).await;
+    let lookups: u32 = calls
+        .lines()
+        .find_map(|line| line.strip_prefix("cmdstat_lindex:calls="))
+        .and_then(|rest| rest.split(',').next()?.parse().ok())
+        .unwrap_or(0);
+    assert!((1..=20).contains(&lookups), "{calls}");
+    assert!(!calls.contains("cmdstat_lrange"), "{calls}");
+}
+
+#[tokio::test]
 async fn redis_time_is_used_outside_tests() {
     let redis = TestRedis::start().await;
     let pool = redis.pool().await;
