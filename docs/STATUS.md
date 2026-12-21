@@ -3,13 +3,10 @@
 Tracks progress against `docs/DESIGN.md`. Update in the same commit as the work.
 Legend: `[ ]` todo · `[~]` in progress / partial · `[x]` done and tested.
 
-**Release state: 0.1.1 prepared (2026-11-15) on `chore/release-0.1.1`: version, links and
-changelog are in place; the tag `v0.1.1` and `cargo publish` are the owner's. 0.1.0
-(2026-11-03) is published on crates.io and tagged `v0.1.0`.** The four
-crates are at 0.1.1, with `CHANGELOG.md` (its 0.1.0 entry: features, known limitations,
-requirements) and the roadmap (`docs/ROADMAP.md`); every gate passes (review log, release review round 4, and the
-release gate on `main`; two timing-sensitive tests that failed once under load have been fixed
-since). The repository is public.
+**Release state: 0.1.1 (2026-11-15) is published on crates.io and tagged `v0.1.1`.** Since then,
+unreleased: the fixes of the whole-repository review (review log, `CHANGELOG.md`), among them the
+`serde_json` minimum for RUSTSEC-2026-0650, which reaches users with the next release only (the
+published `hench-server` locks the older version). The repository is public.
 Phase 3 of the pro features (below) is deferred to 0.2 by the owner's decision and is not
 started.
 
@@ -332,7 +329,7 @@ The owner deferred it to 0.2 when releasing 0.1.0; the README's roadmap and `CHA
   `benchmarks/sidekiq/Gemfile.lock`) on one machine, each run against a fresh private
   `redis-server`, rounds alternating, and records the environment, every run's output, a CSV
   and the medians under `benchmarks/results/`; `benchmarks/README.md` has the results next to
-  the figures Sidekiq published. On an EC2 c7i.4xlarge (medians of five runs, the CPU idle
+  the figures Sidekiq published. On an EC2 c7i.4xlarge (medians of five runs, three for `multi_queue_bench`, the CPU idle
   state C6 disabled, which `setup-ubuntu.sh` now does and `run.sh` records; Hench with `TCP_NODELAY`,
   its dashboard from the session before), Hench runs `bin/sidekiqload` 2.79 times as fast as Sidekiq 8.1.7
   with reliable fetch and 4.82 times with basic fetch; with 1 ms of latency 0.52 and 0.98 times at
