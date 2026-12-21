@@ -47,6 +47,10 @@ const MAX_GAP_SECS: i64 = 2 * 3_600;
 /// 28 years hold every weekday of every date, the 29th of February included.
 const DATE_CHECK_YEARS: i32 = 29;
 
+/// `croner`'s flag of a weekday field's "last such weekday of the month" (`5L`), which it does
+/// not export.
+const LAST_WEEKDAY: u8 = 1 << 6;
+
 /// Why a tick could not be computed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TimingError(pub(crate) String);
@@ -252,7 +256,7 @@ fn parse_cron(expression: &str) -> Result<Cron, TimingError> {
         .alternative_weekdays(false)
         .sloppy_ranges(false)
         .build();
-    let cron = parser.parse(&source).map_err(|error| {
+    let mut cron = parser.parse(&source).map_err(|error| {
         let reason = match error {
             CronError::InvalidPattern(message)
             | CronError::IllegalCharacters(message)
@@ -274,6 +278,12 @@ fn parse_cron(expression: &str) -> Result<Cron, TimingError> {
         if field.values().is_empty() {
             return Err(invalid(&format!("its {name} field names no value")));
         }
+    }
+    // `croner` reads weekday 7 as Sunday (0), except in `7L`.
+    let weekdays = &mut cron.pattern.days_of_week;
+    if weekdays.is_bit_set(7, LAST_WEEKDAY).unwrap_or(false) {
+        let _ = weekdays.unset_bit(7, LAST_WEEKDAY);
+        let _ = weekdays.set_bit(0, LAST_WEEKDAY);
     }
     Ok(cron)
 }
@@ -880,6 +890,18 @@ mod tests {
         assert_eq!(
             cron("  0   2  *  *  *  ", "UTC").expression(),
             Some("0 2 * * *")
+        );
+        // Weekday 7 is Sunday with `L` too.
+        for sunday in ["0 9 * * 0L", "0 9 * * 7L", "0 9 * * 7#L", "0 9 * * SUNL"] {
+            assert_eq!(
+                ticks(&cron(sunday, "UTC"), "2026-12-01T00:00:00Z", 2),
+                ["2026-12-27T09:00:00+00:00", "2027-01-31T09:00:00+00:00"],
+                "{sunday}"
+            );
+        }
+        assert_eq!(
+            ticks(&cron("0 9 * * 5L,7L", "UTC"), "2026-12-01T00:00:00Z", 2),
+            ["2026-12-25T09:00:00+00:00", "2026-12-27T09:00:00+00:00"]
         );
         // `@midnight` is `@daily`, stored as written.
         let midnight = cron("@midnight", "UTC");
