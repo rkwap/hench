@@ -260,6 +260,21 @@
     }
     var timer = null;
     var running = false;
+    var help = button.title;
+    var status = document.getElementById("live-toggle-status");
+
+    // Says whether the last refresh failed: on the switch, and once to screen readers.
+    function setStale(stale) {
+      if (button.classList.contains("is-stale") === stale) {
+        return;
+      }
+      var text = stale ? button.getAttribute("data-failed-text") || "" : "";
+      button.classList.toggle("is-stale", stale);
+      button.title = text || help;
+      if (status) {
+        status.textContent = text;
+      }
+    }
 
     function schedule() {
       window.clearTimeout(timer);
@@ -280,12 +295,14 @@
           return response.ok ? response.text() : null;
         })
         .then(function (html) {
-          if (html === null || !running || viewerIsBusy(main)) {
+          if (!running) {
             return;
           }
-          var fresh = new DOMParser().parseFromString(html, "text/html");
-          var content = fresh.getElementById("content");
-          if (!content) {
+          var fresh = html === null ? null : new DOMParser().parseFromString(html, "text/html");
+          // An error, or another page (a login form).
+          var content = fresh && fresh.getElementById("content");
+          setStale(!content);
+          if (!content || viewerIsBusy(main)) {
             return;
           }
           var nodes = Array.prototype.map.call(content.childNodes, function (node) {
@@ -304,6 +321,7 @@
         })
         .catch(function () {
           // Network hiccup: try again at the next tick.
+          setStale(running);
         })
         .then(schedule, schedule);
     }
@@ -312,6 +330,7 @@
       running = on;
       button.setAttribute("aria-pressed", on ? "true" : "false");
       storageSet(LIVE_KEY, on ? "on" : null);
+      setStale(false);
       schedule();
     }
 
