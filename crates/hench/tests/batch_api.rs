@@ -464,6 +464,28 @@ async fn pages_past_the_end_are_empty() {
     }
 }
 
+/// `search` applies a text given as its filter, as `page` does, together with its own text.
+#[tokio::test]
+async fn search_applies_a_text_filter() {
+    let redis = TestRedis::start().await;
+    let client = redis.client().await;
+    let api = batches(&client);
+    let customers = parked(&client, "Import customers", 1).await;
+    parked(&client, "Import orders", 1).await;
+    parked(&client, "Export customers", 1).await;
+    let import = BatchFilter::Text("Import".to_owned());
+    let found = |text: Option<&'static str>| {
+        let (api, import) = (&api, &import);
+        async move {
+            let found = api.search(import, text, 1, 10).await.unwrap();
+            found.page.items.into_iter().map(|batch| batch.bid)
+        }
+    };
+    assert_eq!(found(None).await.len(), 2);
+    let both: Vec<String> = found(Some("customers")).await.collect();
+    assert_eq!(both, [customers]);
+}
+
 /// Child batches one commit of the trees below defines: a child counts as 10 jobs toward
 /// `batch_max_commit_jobs` (10 000 by default), so wide trees are built over several commits,
 /// the first creating the root and the next ones reopening it, as an application adds

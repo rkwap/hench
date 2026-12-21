@@ -398,17 +398,14 @@ impl Batches {
         page: usize,
         size: usize,
     ) -> Result<Page<BatchSummary>> {
-        let (state, text) = match filter {
-            BatchFilter::Text(text) => (BatchFilter::All, Some(text.as_str())),
-            other => (other.clone(), None),
-        };
-        Ok(self.search(&state, text, page, size).await?.page)
+        Ok(self.search(filter, None, page, size).await?.page)
     }
 
     /// One page (from 1) of the batches in state `state` whose bid or description contains
     /// `text` (`*` standing for any run of characters), most recently active first. Without a
     /// filter (`All`, no text) the index is paged directly; otherwise its 50 000 most recently
     /// active entries are searched and at most 500 matches kept ([`BatchSearch`] says so).
+    /// With [`BatchFilter::Text`] as `state`, both texts must match.
     pub async fn search(
         &self,
         state: &BatchFilter,
@@ -418,8 +415,17 @@ impl Batches {
     ) -> Result<BatchSearch> {
         let page = page.max(1);
         let size = size.clamp(1, MAX_PAGE_SIZE);
-        let text = text.filter(|text| !text.is_empty());
-        let filtered = text.is_some() || *state != BatchFilter::All;
+        let (state, filter) = match state {
+            BatchFilter::Text(filter) => (&BatchFilter::All, Some(filter.as_str())),
+            state => (state, None),
+        };
+        let patterns: Vec<Pattern> = [text, filter]
+            .into_iter()
+            .flatten()
+            .filter(|text| !text.is_empty())
+            .map(Pattern::new)
+            .collect();
+        let filtered = !patterns.is_empty() || *state != BatchFilter::All;
         if !filtered {
             let total = self.size().await?;
             let bids = match bounds(page, size) {
@@ -438,7 +444,6 @@ impl Batches {
                 truncated: false,
             });
         }
-        let pattern = text.map(Pattern::new);
         let mut matches = Vec::new();
         let mut searched = 0_u64;
         let mut truncated = false;
@@ -456,7 +461,7 @@ impl Batches {
                     continue;
                 };
                 if matches_state(state, &fields)
-                    && pattern.as_ref().is_none_or(|pattern| {
+                    && patterns.iter().all(|pattern| {
                         pattern.matches(&bid)
                             || fields.get("desc").is_some_and(|desc| pattern.matches(desc))
                     })
