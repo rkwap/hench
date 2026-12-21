@@ -1379,9 +1379,9 @@ and the message), so a `retry: false` batch member's failure summary names its e
   enqueued, retries, scheduled, dead). Dashboard: a live SVG chart of the jobs processed and
   failed between two polls of `/stats` (60 points; interval slider 1–60 s, the range the
   server accepts, so it always shows the interval in use, remembered in `localStorage`; paused
-  while the tab is hidden, and no point for the time hidden or failing; a status line with the latest numbers for screen readers that is
-  not a live region — routine polls are not announced — and a polite live region that
-  announces a refresh starting to fail, once per failure), the daily
+  while the tab is hidden, and no point for the time hidden or failing; a status line with the
+  latest numbers for screen readers that is not a live region — routine polls are not announced —
+  and a polite live region that announces a refresh starting to fail, once per failure), the daily
   history chart (1 week / 1 month / 3 months / 6 months, oldest first, with a table view),
   and the Redis panel (store name — Redis, Valkey or Dragonfly — version, uptime, connections,
   used and peak memory; "not available" when `INFO` is refused). Busy: status figures
@@ -1397,12 +1397,12 @@ and the message), so a `retry: false` batch member's failure summary names its e
   any other. Queue: newest or oldest first with positions (the place in line: 1 is the next to
   run, also in filtered lists), pager, Delete per job. Retries/scheduled/morgue: soonest first
   (dead jobs: latest first), checkboxes (select all, shift-click ranges, buttons disabled until
-  something is selected; `autocomplete="off"`, as browsers restore ticks by position after
-  Back, on other rows when the list changed), bulk actions, and all-jobs actions whose confirmations name the whole
-  set and its size (`Delete all 340 dead jobs?`) — not offered in filtered lists, where they
-  would not act on the matches only (select the matches instead). A page past the end of a list
-  that is not empty (its last rows were just removed) shows the last page instead of an empty
-  one. Detail pages show every
+  something is selected; `autocomplete="off"`, as browsers restore ticks by position after Back,
+  on other rows when the list changed), bulk actions, and all-jobs actions whose confirmations
+  name the whole set and its size (`Delete all 340 dead jobs?`) — not offered in filtered lists,
+  where they would not act on the matches only (select the matches instead). A page past the end
+  of a list that is not empty (its last rows were just removed) shows the last page instead of an
+  empty one. Detail pages show every
   field (full arguments pretty-printed, extras, retry and error fields, decoded backtrace, raw
   JSON). Lists cut arguments at 120 characters (expandable to 10 000); detail pages show them
   whole. Times are relative ("3 minutes ago", the wording of `Intl.RelativeTimeFormat`) with
@@ -1435,11 +1435,11 @@ and the message), so a `retry: false` batch member's failure summary names its e
   distribution; per minute: executions, failures, seconds, median, 95th percentile), the
   deploy list; `No execution of “X” was recorded in the last hour.` when the class did not
   run. Neither page has the "Live" switch (Sidekiq's metrics pages are not pollable either);
-  pages of the last hour re-fetch their content every 60 s in place (keeping the charted
-  classes and their colors), skipped while the tab is hidden or the viewer is busy with the content (a table
-  view open, or the keyboard focus on something in it: a field, a link, a chart explored with
-  the arrow keys). The overview's table view follows the ticked classes (`metrics.js` rebuilds
-  it from the chart's data; rows are the buckets where a charted class took time).
+  pages of the last hour re-fetch their content every 60 s in place (keeping the charted classes
+  and their colors), skipped while the tab is hidden or the viewer is busy with the content (a
+  table view open, or the keyboard focus on something in it: a field, a link, a chart explored
+  with the arrow keys). The overview's table view follows the ticked classes (`metrics.js`
+  rebuilds it from the chart's data; rows are the buckets where a charted class took time).
 - **Iterable jobs.** The busy page (running jobs) and the retries list show the progress of
   iterable jobs under the time or error (`cursor {"offset":500} · 7 executions · 12.346 s`,
   cursors cut at 100 characters, a `cancelled` chip), from one
