@@ -385,7 +385,7 @@ pub(crate) fn render_listing(
             .iter()
             .map(|lock| {
                 vec![
-                    lock.digest.clone(),
+                    printable(&lock.digest).into_owned(),
                     printable(&lock.class).into_owned(),
                     printable(&lock.queue).into_owned(),
                     policy(lock.until).to_owned(),
@@ -529,7 +529,7 @@ pub(crate) fn render_lock(lock: &UniqueLock, whereabouts: &str, now: SystemTime)
         rows.push(("Holder runs", when(at, now)));
     }
     rows.push(("Where", whereabouts.to_owned()));
-    let mut out = format!("---- Lock {} ----\n", lock.digest);
+    let mut out = format!("---- Lock {} ----\n", printable(&lock.digest));
     for (label, value) in rows {
         out.push_str(&format!("{label:>11}: {value}\n"));
     }
