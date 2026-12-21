@@ -846,7 +846,8 @@ Spine details:
   that died until they are pruned) × `average_scheduled_poll_interval`. Errors are reported
   like fetch errors (`could not enqueue scheduled jobs`). Initial wait
   `initial_scheduler_wait` (skipped when `poll_interval_average` is set) + rand ×
-  `initial_scheduler_jitter`, then before every poll prune dead processes (`process_cleanup`
+  `initial_scheduler_jitter`, then before every regular poll (not at the wake-ups of parked jobs,
+  §9j) prune dead processes (`process_cleanup`
   lock: `SET NX EX 60`, so the cluster does the work once a minute; `SSCAN processes`, remove
   members without an `info` field — the same function as `api::ProcessSet::cleanup`). It used
   to prune once at start, so processes that died while others started (a crash loop) stayed
@@ -1174,7 +1175,7 @@ Implementation (api lane):
     `queue_summaries` lists the queues of `queues` plus every paused queue (an emptied or
     never-used queue stays listed, with size 0, while it is paused, so that it can be resumed;
     `Stats::queues`, like Sidekiq's, lists `queues` alone).
-  - `ProcessSet::cleanup` and the workers' scheduler (before every poll) share one
+  - `ProcessSet::cleanup` and the workers' scheduler (before every regular poll) share one
     implementation (`api::cleanup_processes`: the `process_cleanup` lock `SET NX EX 60` sent
     once, then `SSCAN processes`, pipelined `HGET <identity> info`, `SREM` of the members
     without one). `Stats::processes_size` counts the live members (those whose heartbeat has
@@ -2656,10 +2657,13 @@ Throttle and Limited rows on job pages). `hench limits
 8. Parked jobs come back at their slots: the process that parks a job (throttled at the gate,
    or rescheduled by a limiter's refusal) asks its own scheduler to poll when the job comes
    due (`scheduled::Wakeups`, at most 1,024 pending, a wake-up merged into one at most 20 ms
-   later). Without it, the parked jobs of a busy limit came back at the scheduler's next random
-   poll (with N processes, one every N × `average_scheduled_poll_interval` on average), in
-   bursts that the limit refused again but for a few: in the `pro` soak scenario a 3-slot
-   throttle drained its backlog at about one job a second instead of its capacity.
+   later). A wake-up only polls: the prune and the count of the processes (a command per process)
+   stay with the regular polls, whose times wake-ups do not move (a failed one brings the next
+   regular poll forward, to 5 s later at most). Without wake-ups, the parked jobs of a busy limit
+   came back at the scheduler's next random poll (with N processes, one every N ×
+   `average_scheduled_poll_interval` on average), in bursts that the limit refused again but for a
+   few: in the `pro` soak scenario a 3-slot throttle drained its backlog at about one job a second
+   instead of its capacity.
 9. Round 3 (`STATUS.md`): per-execution lease tokens; separate budgets for throttle parkings
    and limiter reschedules, the latter restarted by progress; places kept in the line (tickets
    in `limited.s`, line admission only for callers that come back, no jitter with a line, the
