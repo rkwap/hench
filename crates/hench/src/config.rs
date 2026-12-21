@@ -2038,6 +2038,10 @@ mod tests {
                 "batch_maintenance_interval",
             ),
             (
+                Hench::builder().batch_maintenance_interval(Duration::MAX),
+                "batch_maintenance_interval",
+            ),
+            (
                 Hench::builder().over_limit_max_delay(Duration::ZERO),
                 "over_limit_max_delay",
             ),
