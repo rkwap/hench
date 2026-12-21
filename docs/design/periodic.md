@@ -411,8 +411,11 @@ and hours fields that do not start with `*`: single values, lists and ranges. Ro
 `determine_job_type` counts single values only, so lists and ranges such as `30 1,13 * * *` ran
 twice in a fold and not at all in a gap; the wrapper now classifies by the fields' text and,
 for lists and ranges, drops the second pass of a fold and adds the instant after a gap (of up to
-two hours) in which a skipped wall clock time matches. The dashboard shows ticks in the
-schedule's zone with the UTC instant in the tooltip.
+two hours) in which a skipped wall clock time matches. Single values go through the same rules
+since then: croner's own gave a time of the hour before a gap a second tick right after it
+(`30 1 * * *` in Paris: 01:30 and 03:00), and none to a weekday's time skipped by a gap that ends
+at midnight (`30 23 * * SAT` in Nuuk). The dashboard shows ticks in the schedule's zone with the
+UTC instant in the tooltip.
 
 #### 2.2.5 Catch-up policies
 
