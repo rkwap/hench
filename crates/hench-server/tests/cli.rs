@@ -565,6 +565,45 @@ async fn stats_print_json() {
 }
 
 #[tokio::test]
+async fn a_section_reads_only_what_it_prints() {
+    // Every section read the whole report first: the processes, the sizes of the sets and the
+    // sixty hashes of the last hour's metrics for a list of queues.
+    let mut redis = TestRedis::start().await;
+    let api = seed(&redis).await;
+    let mut conn = api.redis().conn().await.unwrap();
+    for (section, unread) in [
+        ("queues", &["hgetall", "zcard"][..]),
+        ("processes", &["llen", "zcard"]),
+        ("overview", &["hgetall"]),
+        ("metrics", &["llen", "zcard"]),
+    ] {
+        let _: () = redis_rs::cmd("CONFIG")
+            .arg("RESETSTAT")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        run(&redis, &["stats", section]).await.unwrap();
+        let stats: String = redis_rs::cmd("INFO")
+            .arg("commandstats")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        for command in unread {
+            let stat = format!("cmdstat_{command}:");
+            assert!(!stats.contains(&stat), "{section} calls {command}: {stats}");
+        }
+    }
+    // The version needs no Redis.
+    redis.stop();
+    let text = run(&redis, &["stats", "version"]).await.unwrap();
+    assert!(text.starts_with("hench "), "{text}");
+    let json = run(&redis, &["stats", "version", "--json"]).await.unwrap();
+    let json: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+    assert!(json["time"].is_string(), "{json}");
+}
+
+#[tokio::test]
 async fn processes_can_be_quieted_and_stopped() {
     let redis = TestRedis::start().await;
     let api = seed(&redis).await;

@@ -1634,7 +1634,8 @@ and the message), so a `retry: false` batch member's failure summary names its e
   classes, identities, tags, labels, versions) are
   printed with their control characters spelled out (`\n`, `\u{1b}`), so that no job can send
   escape sequences or extra lines to the operator's terminal; process times the calendar
-  cannot show are `unknown` (`null` in JSON).
+  cannot show are `unknown` (`null` in JSON). A section reads only what it prints (`version`
+  needs no Redis).
 - `hench quiet|stop <identity|all>`: sends `TSTP`/`TERM` through `api::Process`; `all` skips
   embedded processes (and says how many it left alone), an unknown identity is an error.
 - `hench enqueue <class> [--args JSON] [--queue Q] [--in 5m | --at RFC3339] [--retry
