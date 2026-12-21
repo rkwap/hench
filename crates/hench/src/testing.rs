@@ -558,7 +558,7 @@ impl Executor {
                 Gate::Failed(error) => {
                     // A failure specific to the job (a throttle key it cannot have), as in a
                     // worker.
-                    outcome(client, &state, &no_retry(&fetched, &error));
+                    not_run(client, &state, &no_retry(&fetched, &error));
                     return Err(Error::Job(error));
                 }
             }
@@ -643,12 +643,12 @@ impl Executor {
             .as_ref()
             .is_some_and(|member| crate::batch::model::is_cancelled(client, &member.bid))
         {
-            outcome(client, state, &Classified::Skipped);
+            not_run(client, state, &Classified::Skipped);
             return Ok(Ran::Done);
         }
         if client.is_inline() {
             let error = JobError::over_limit(OverLimit::new(reschedule.label));
-            outcome(client, state, &no_retry(fetched, &error));
+            not_run(client, state, &no_retry(fetched, &error));
             return Err(Error::Job(error));
         }
         let budget = crate::limit::memory::throttle_budget(client, state);
@@ -668,6 +668,7 @@ impl Executor {
         throttled: bool,
     ) -> Result<Ran> {
         let copy = continuation(state, fetched.clone());
+        let outcome = if throttled { not_run } else { outcome };
         let parked =
             crate::limit::memory::park(&copy, &reschedule, budget, now_secs_f64(), now_millis());
         match parked {
@@ -708,9 +709,18 @@ fn outcome(client: &Client, state: &Fetched, classified: &Classified) {
     if state.is_plain() {
         return;
     }
+    not_run(client, state, classified);
+    crate::limit::memory::after(client, state, classified);
+}
+
+/// [`outcome`] for a job its throttle did not let run: it holds none of the limits' leases (those
+/// there are belong to other jobs of the throttle).
+fn not_run(client: &Client, state: &Fetched, classified: &Classified) {
+    if state.is_plain() {
+        return;
+    }
     crate::batch::model::account(client, state, classified);
     crate::unique::fake::after(client, state, classified);
-    crate::limit::memory::after(client, state, classified);
 }
 
 /// The result of pushing an interrupted job back. One that is not pushed (client middleware
