@@ -431,10 +431,10 @@ pub(crate) async fn adjust(
             .unwrap_or_default(),
     ];
     let reply = if delta < 0 {
-        let mut conn = pool.conn().await?;
-        invocation(&LIMIT_ADJUST, &keys, &argv)
-            .invoke_async(&mut conn)
-            .await?
+        let refund = invocation(&LIMIT_ADJUST, &keys, &argv);
+        let refund = &refund;
+        pool.run_once(|mut conn| async move { refund.invoke_async(&mut conn).await })
+            .await??
     } else {
         run_script(pool, &LIMIT_ADJUST, &keys, &argv).await?
     };
