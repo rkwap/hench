@@ -891,8 +891,8 @@ unique design's `PUSH_BACK_UNIQUE` (lock held, TTL `for` + delay) for unique job
 
 - **`limit/`** (new, spine-owned module with engine hooks): types of §2.4, script invocations through
   `RedisPool::with_retry` (a dropped connection resends once: idempotent for concurrency tokens; for rate
-  kinds a resend may charge a unit twice, which only under-admits; timeouts are never resent, as
-  everywhere in hench), the wait loop (sleep toward the slot with `tokio::time::sleep`,
+  kinds a resend may charge a unit twice, which only under-admits; a points refund is not resent, since
+  refunding twice would over-admit; timeouts are never resent, as everywhere in hench), the wait loop (sleep toward the slot with `tokio::time::sleep`,
   at least 10 ms, plus up to 10 % jitter; concurrency polls with jittered backoff 25 ms → 400 ms and wakes
   on local releases of the same identity through a process-wide `Notify` map; the `JobContext`'s stopping
   token ends a wait at once with the `OverLimit`), permit renewal tasks (`tokio::spawn`, every lease / 3,

@@ -157,7 +157,8 @@ impl Permit {
     /// [`Limiter::acquire_n`](crate::limit::Limiter::acquire_n)) by the actual cost, refunding
     /// or charging the difference. A refund never takes the budget above full; an extra charge
     /// may take it below empty (debt that later callers wait out). Does nothing for other
-    /// limits.
+    /// limits. A refund whose reply is lost is not sent again (it would count twice): the call
+    /// fails, and the budget may have been refunded or not.
     pub async fn points_used(&mut self, actual: u32) -> Result<()> {
         let Some(held) = self.held.as_mut() else {
             return Ok(());

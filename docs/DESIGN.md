@@ -2594,8 +2594,9 @@ the same wait) or poll with local wake-ups (concurrency, 25-400 ms whatever the 
 estimate), end at `max_wait` or when the job is stopping. A refusal names the caller's place
 (`OverLimit::retry_after` leads there).
 `Permit`: concurrency leases renewed every third of the lease by a task, given back on
-`release` or drop (spawned), `lost()` after a lease without renewal; `points_used` corrects a
-points cost.
+`release` or drop (spawned; also when the future of an `acquire` or a `release` is dropped before
+Redis answered), `lost()` as soon as a lease ended without renewal; `points_used` corrects a
+points cost (a refund is never resent: applied twice it would over-admit).
 
 **Over-limit reschedules.** An `OverLimit` returned by a job (or recognized by
 `over_limit_when`) reschedules the job *as fetched* through the processor's `PUSH_BACK`
