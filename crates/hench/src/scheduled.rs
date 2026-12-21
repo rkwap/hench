@@ -35,7 +35,8 @@
 //! for a busy limit: the process that parked a job asks its own scheduler to poll when the job
 //! comes due ([`Wakeups`]), instead of leaving it to the next random poll (with N processes,
 //! one every N × `average_scheduled_poll_interval` on average), which would bring the parked
-//! jobs back in bursts that the limit refuses again but for a few.
+//! jobs back in bursts that the limit refuses again but for a few. A wake-up is an extra poll:
+//! the regular ones, which also prune and count the processes, keep their own times.
 //
 // LANE: engine — this module is owned by the engine lane.
 
@@ -83,7 +84,8 @@ const SETS: [&str; 2] = [keys::RETRY, keys::SCHEDULE];
 /// scheduler cannot finish (crash, lost reply, Redis unavailable), the job is due again then.
 pub(crate) const LEASE: Duration = Duration::from_secs(60);
 
-/// Pause after a failed poll-interval computation (Redis unreachable).
+/// Pause after a failed poll-interval computation (Redis unreachable), or a failed poll at a
+/// wake-up.
 const ERROR_PAUSE: Duration = Duration::from_secs(5);
 
 /// Pause after the poller itself panicked (a bug in hench), before it polls again.
@@ -163,15 +165,14 @@ impl Wakeups {
     }
 }
 
-/// Sleeps `pause`, or until the earliest wake-up before its end (see [`Wakeups`]). `false`
-/// once the process is quiet.
-async fn sleep_until_poll(engine: &Engine, pause: Duration) -> bool {
-    let deadline = later(pause);
+/// Sleeps until `regular`, the time of the next regular poll, or until the earliest wake-up
+/// before it (see [`Wakeups`]). `false` once the process is quiet.
+async fn sleep_until_poll(engine: &Engine, regular: tokio::time::Instant) -> bool {
     loop {
         // Registered before the wake-ups are read, so that one added meanwhile is noticed.
         let earlier = engine.wakeups.earlier.notified();
-        let wakeup = engine.wakeups.next().filter(|at| *at < deadline);
-        let until = wakeup.unwrap_or(deadline);
+        let wakeup = engine.wakeups.next().filter(|at| *at < regular);
+        let until = wakeup.unwrap_or(regular);
         tokio::select! {
             () = engine.quiet.cancelled() => return false,
             () = tokio::time::sleep_until(until) => {
@@ -192,14 +193,20 @@ pub(crate) async fn run(engine: Arc<Engine>) {
         config.initial_scheduler_wait
     };
     let wait = wait.saturating_add(scale(config.initial_scheduler_jitter, fastrand::f64()));
-    if !sleep_until_poll(&engine, wait).await {
+    let mut next_regular = later(wait);
+    if !sleep_until_poll(&engine, next_regular).await {
         return;
     }
     while !engine.quiet.is_cancelled() {
-        // Every poll, so that a process that died leaves the list about a minute after its
-        // heartbeat expired (the cleanup's lock lets one process in the cluster do the work once
-        // a minute, the others only send a `SET NX`).
-        prune_dead_processes(&engine.redis).await;
+        // A busy limit wakes the scheduler up to 50 times a second: a wake-up only polls, and
+        // leaves the time of the next regular poll alone, so it cannot put that off either.
+        let regular = tokio::time::Instant::now() >= next_regular;
+        if regular {
+            // Every regular poll, so that a process that died leaves the list about a minute
+            // after its heartbeat expired (the cleanup's lock lets one process in the cluster do
+            // the work once a minute, the others only send a `SET NX`).
+            prune_dead_processes(&engine.redis).await;
+        }
         // Every job stays in Redis while it is handled, so a panic (a bug in hench: client
         // middleware panics are caught where it runs) loses nothing and the poller goes on;
         // and at the end of a shutdown a push still in progress (slow client middleware) can
@@ -212,7 +219,8 @@ pub(crate) async fn run(engine: Arc<Engine>) {
             tracing::debug!("the shutdown interrupted a scheduler poll");
             break;
         };
-        let pause = match polled {
+        let crashed = polled.is_err();
+        let failed = match polled {
             Ok(Ok(Poll { enqueued, failed })) => {
                 if enqueued > 0 {
                     tracing::debug!(enqueued, "enqueued due jobs");
@@ -220,31 +228,44 @@ pub(crate) async fn run(engine: Arc<Engine>) {
                 if !failed {
                     engine.schedule_outage.succeeded();
                 }
-                None
+                failed
             }
             Ok(Err(error)) => {
                 engine.schedule_outage.failed(config, error);
-                None
+                true
             }
             Err(panic) => {
                 config.handle_error(
                     &JobError::panic(panic),
                     &ErrorContext::new("scheduler crashed; restarting it"),
                 );
-                Some(CRASH_PAUSE)
+                true
             }
         };
-        let pause = match pause {
-            Some(pause) => pause,
-            None => match process_count(&engine.redis).await {
+        let pause = if crashed {
+            Some(CRASH_PAUSE)
+        } else if regular {
+            Some(match process_count(&engine.redis).await {
                 Ok(count) => random_poll_interval(config, count),
                 Err(error) => {
                     tracing::debug!(%error, "could not count processes");
                     ERROR_PAUSE
                 }
-            },
+            })
+        } else {
+            // What a failed wake-up left behind does not wait for a regular poll that may be
+            // minutes away.
+            failed.then_some(ERROR_PAUSE)
         };
-        if !sleep_until_poll(&engine, pause).await {
+        if let Some(pause) = pause {
+            let next = later(pause);
+            next_regular = if regular {
+                next
+            } else {
+                next_regular.min(next)
+            };
+        }
+        if !sleep_until_poll(&engine, next_regular).await {
             break;
         }
     }
@@ -752,5 +773,94 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+/// Tests of the poller's loop against a private Redis.
+#[cfg(all(test, feature = "test-util"))]
+mod redis_tests {
+    use super::*;
+    use crate::test_util::TestRedis;
+
+    async fn query<T: ::redis::FromRedisValue>(pool: &RedisPool, command: &::redis::Cmd) -> T {
+        let mut conn = pool.conn().await.unwrap();
+        command.query_async(&mut conn).await.unwrap()
+    }
+
+    /// An engine polling every `average` on average, with nothing but its scheduler running.
+    async fn scheduler(
+        redis: &TestRedis,
+        average: Duration,
+    ) -> (Arc<Engine>, tokio::task::JoinHandle<()>) {
+        let builder = redis.builder().await.poll_interval_average(average);
+        let hench = builder.build().await.unwrap();
+        let engine = Arc::new(Engine::new(&hench, "test".to_owned(), true));
+        let poller = tokio::spawn(run(engine.clone()));
+        (engine, poller)
+    }
+
+    /// How often the process list was scanned: once per count, and once per prune that took the
+    /// cluster-wide lock (the first one here, for a minute).
+    async fn scans(pool: &RedisPool) -> u64 {
+        let info: String = query(pool, ::redis::cmd("INFO").arg("commandstats")).await;
+        info.lines()
+            .find_map(|line| line.strip_prefix("cmdstat_sscan:calls="))
+            .and_then(|stats| stats.split(',').next())
+            .map_or(0, |calls| calls.parse().unwrap())
+    }
+
+    async fn wait_for(what: &str, mut condition: impl AsyncFnMut() -> bool) {
+        let waiting = async {
+            while !condition().await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(20), waiting).await;
+        assert!(waited.is_ok(), "{what}");
+    }
+
+    /// A wake-up brings due jobs back; the process list is only pruned and counted at the
+    /// regular polls. (A busy limit wakes the scheduler dozens of times a second, and the count
+    /// costs a command per process of the cluster.)
+    #[tokio::test]
+    async fn wakeups_do_not_count_the_processes() {
+        let redis = TestRedis::start().await;
+        let pool = redis.pool().await;
+        let (engine, poller) = scheduler(&redis, Duration::from_secs(3_600)).await;
+        wait_for("the first, regular poll", async || scans(&pool).await == 2).await;
+        for enqueued in 1..=4_u64 {
+            let mut job = JobPayload::new("Parked", vec![]);
+            job.queue = "default".into();
+            job.jid = format!("{enqueued:0>24}");
+            let mut zadd = ::redis::cmd("ZADD");
+            zadd.arg(keys::SCHEDULE)
+                .arg(now_secs_f64())
+                .arg(job.to_json().unwrap());
+            let () = query(&pool, &zadd).await;
+            engine.wakeups.after(Duration::ZERO);
+            wait_for("the wake-up's poll", async || {
+                let mut llen = ::redis::cmd("LLEN");
+                query::<u64>(&pool, llen.arg(keys::queue("default"))).await == enqueued
+            })
+            .await;
+        }
+        assert_eq!(scans(&pool).await, 2);
+        engine.quiet.cancel();
+        poller.await.unwrap();
+    }
+
+    /// Wake-ups that keep coming more often than the regular polls do not put those off.
+    #[tokio::test]
+    async fn steady_wakeups_do_not_postpone_the_regular_polls() {
+        let redis = TestRedis::start().await;
+        let pool = redis.pool().await;
+        let (engine, poller) = scheduler(&redis, Duration::from_millis(400)).await;
+        wait_for("five regular polls", async || {
+            engine.wakeups.after(Duration::from_millis(10));
+            scans(&pool).await >= 6
+        })
+        .await;
+        engine.quiet.cancel();
+        poller.await.unwrap();
     }
 }

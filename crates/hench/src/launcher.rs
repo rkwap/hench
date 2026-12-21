@@ -128,7 +128,7 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
-    fn new(hench: &Hench, hostname: String, embedded: bool) -> Self {
+    pub(crate) fn new(hench: &Hench, hostname: String, embedded: bool) -> Self {
         let identity = keys::identity(&hostname, std::process::id(), &random_hex(6));
         Self {
             config: hench.config.clone(),
