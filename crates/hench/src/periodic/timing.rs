@@ -466,9 +466,11 @@ impl Timing {
         let at = timestamp(t).ok()?;
         let window = 24 * 3_600;
         let near = |transition: Timestamp| (transition.as_second() - t).abs() <= window;
+        // `preceding` leaves out its instant, and a tick moved by a skipped interval is exactly at
+        // the transition.
         let transition = cron
             .tz
-            .preceding(at)
+            .preceding(timestamp(t + 1).ok()?)
             .next()
             .filter(|transition| near(transition.timestamp()))
             .or_else(|| {
@@ -1577,6 +1579,12 @@ mod tests {
         let note = london.transition_note(at("2026-10-25T00:30:00Z")).unwrap();
         assert!(note.contains("+01:00 to +00:00"), "{note}");
         assert!(note.contains("2026-10-25 02:00:00"), "{note}");
+        // The tick the spring change moved, exactly at the change.
+        let moved = at("2026-03-29T01:00:00Z");
+        assert_eq!(london.next_after(moved - 1).unwrap(), moved);
+        let note = london.transition_note(moved).unwrap();
+        assert!(note.contains("+00:00 to +01:00"), "{note}");
+        assert!(note.ends_with("runs right after it"), "{note}");
         assert_eq!(london.transition_note(at("2026-07-01T00:30:00Z")), None);
         assert_eq!(Timing::every(60, 0).unwrap().transition_note(0), None);
         assert_eq!(
