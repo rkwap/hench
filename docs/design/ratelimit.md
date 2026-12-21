@@ -857,7 +857,8 @@ harmless: the second finds nothing and counts an overage, so the client does not
 #### 2.9.4 `RENEW` (prototype `renew.lua`)
 
 KEYS: state, stats per permit. ARGV: now override, n, then token, lease ms, limit per permit. Live lease →
-`ZADD XX` + extend TTL → 1. Ended or missing and `ZCOUNT (now, +inf) < limit` → re-added (`restored` +1)
+extend TTL + `ZADD XX` → 1 (in this order: under `OOM` Redis allows the `ZADD` after a write that it
+never refuses; likewise `ZREM` + `ZADD` when re-adding). Ended or missing and `ZCOUNT (now, +inf) < limit` → re-added (`restored` +1)
 → 2. Otherwise → removed if present, `ov` +1 → 0 (lost). Used by permit tasks (one permit) and the
 heartbeat (all engine-held permits).
 
@@ -940,7 +941,7 @@ unique design's `PUSH_BACK_UNIQUE` (lock held, TTL `for` + delay) for unique job
 | Lost reply on the reschedule `PUSH_BACK` | Repeated by `persist`; the `LPOS` guard makes it run once. |
 | Redis unreachable | Limiter calls fail with the Redis error (fail-closed; `fail_open` grants rate kinds). Throttle gate: requeue + outage notice (or run, with `fail_open`). Renewals keep failing; leases end; permits are flagged lost after a lease without renewal. |
 | Redis restart without persistence, `FLUSHALL`, failover to a replica that missed writes | Limits restart from zero: up to one extra window's worth may be admitted; running holders are restored by their next renewal when capacity allows, else counted as overages. Documented as the limit of the guarantees (G1, G2 hold per Redis lifetime). |
-| `OOM` | Grants are refused (error, fail-closed); refusals still answer; reschedules are retried by `persist` until memory frees (like any outcome write). |
+| `OOM` | Grants are refused (error, fail-closed); refusals still answer; the leases of running holders are still renewed (else others would take their slots); reschedules are retried by `persist` until memory frees (like any outcome write). |
 | Eviction (`allkeys-*`, `volatile-*`) | Limiter keys have TTLs and are evicted first under `volatile-*`: limits reset (over-admission). `start` already warns unless `noeviction`. |
 | Clock skew between hosts | Irrelevant to decisions (Redis `TIME`). Only `limited.at` and the minute of the event counters use the worker's clock. |
 | Redis clock jumps (failover to a host with another clock) | Backward: leases, windows and lines last longer (stricter, never looser). Forward: they end early (looser by the jump). Fixed buckets follow the new clock. Keep NTP on Redis hosts. |

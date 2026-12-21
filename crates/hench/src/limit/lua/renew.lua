@@ -17,11 +17,14 @@ for i = 1, n do
   local token, lease, limit = ARGV[b + 1], tonumber(ARGV[b + 2]), tonumber(ARGV[b + 3])
   local ttl = tonumber(ARGV[b + 4])
   local score = redis.call('ZSCORE', state, token)
+  -- Each write below starts with one Redis allows over its memory limit (PEXPIRE, ZREM): the
+  -- ZADD is then allowed too. A lease that lapsed while its holder runs lets another one in.
   if score and tonumber(score) > now then
+    redis.call('PEXPIRE', state, math.max(redis.call('PTTL', state), lease))
     redis.call('ZADD', state, 'XX', now + lease, token)
-    h_extend_at_least(state, lease)
     out[i] = 1
   elseif redis.call('ZCOUNT', state, '(' .. now, '+inf') < limit then
+    redis.call('ZREM', state, token)
     redis.call('ZADD', state, now + lease, token)
     h_extend_at_least(state, lease)
     if ttl then hl_count(stats, 'restored', 1, ttl) end
