@@ -1,9 +1,30 @@
 // The dashboard's refresh slider shows the interval the live chart polls at, over the whole
 // range the server accepts (web-functional-7), and routine polls are not announced to screen
-// readers: only a failing refresh is, once (web-functional-10).
+// readers: only a failing refresh is, once (web-functional-10). A refresh leaves the keyboard
+// focus on the chart, at the point being explored.
 // Usage: node dashboard.js <dashboard URL with a 1 s poll interval> <with 60 s>
 const { chromium } = require('playwright');
-const { check, done } = require('./support');
+const { check, done, eventually } = require('./support');
+
+// Answers the page's polls of /stats with the counters of `stats` (which a test changes), and
+// polls on demand: `page.clock` stands still in between.
+async function controlled(browser, base) {
+  const page = await browser.newPage();
+  const stats = { processed: 100, failed: 0 };
+  await page.route('**/stats', (route) => route.fulfill({
+    json: { hench: stats, redis: {}, server_utc_time: '12:00:00 UTC', server_time: '2026-01-01T12:00:00Z' },
+  }));
+  await page.clock.install();
+  await page.goto(base);
+  // Waits until the page shows the counters' latest values, polling as the seconds pass.
+  const refresh = async () => {
+    await page.clock.runFor(1_000);
+    const shown = `document.querySelector('[data-total="processed"]').textContent === '${stats.processed.toLocaleString('en')}'`;
+    check(await eventually(page, shown), `a refresh shows ${stats.processed} processed`);
+  };
+  await refresh();
+  return { page, stats, refresh };
+}
 
 (async () => {
   const [fast, slow] = process.argv.slice(2);
@@ -68,6 +89,33 @@ const { check, done } = require('./support');
     announced = await page.evaluate(() => window.announced.filter((text) => text.trim() !== ''));
     check(announced.length === 1, `recovering is quiet (${JSON.stringify(announced)})`);
     await page.close();
+
+    // Exploring the chart with the keyboard, over a refresh.
+    {
+      const { page, stats, refresh } = await controlled(browser, fast);
+      for (const processed of [103, 108, 110]) {
+        stats.processed = processed;
+        await refresh();
+      }
+      await page.focus('#live-chart svg');
+      await page.keyboard.press('Home');
+      await page.keyboard.press('ArrowRight');
+      const explored = () => page.evaluate(() => ({
+        focused: document.activeElement === document.querySelector('#live-chart svg'),
+        point: document.querySelector('#live-chart .chart-tooltip:not([hidden]) strong')?.textContent,
+      }));
+      let state = await explored();
+      check(state.focused && state.point === '3', `the second point is explored (${JSON.stringify(state)})`);
+      stats.processed = 111;
+      await refresh();
+      state = await explored();
+      check(state.focused, 'a refresh leaves the focus on the chart');
+      check(state.point === '3', `the tooltip stays on its point (${state.point})`);
+      await page.keyboard.press('End');
+      state = await explored();
+      check(state.point === '1', `the keyboard reaches the new point (${state.point})`);
+      await page.close();
+    }
   } finally {
     await browser.close();
   }
