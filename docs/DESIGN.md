@@ -1569,8 +1569,11 @@ and the message), so a `retry: false` batch member's failure summary names its e
   is contacted lazily: the server listens at once (its first `PING` runs in the background), and
   its connection makes one reconnection attempt per command (like the one-shot commands), so
   pages and health checks fail within moments while Redis is down instead of waiting through the
-  workers' six attempts. Every request is logged (method, path, status, milliseconds; assets and
-  health checks at debug).
+  workers' six attempts. The server never trims the dead set (`server::manager`: no morgue
+  limits): it does not know the workers' `dead_max_jobs` and `dead_timeout`, and a kill from the
+  dashboard would delete the dead jobs beyond the library's defaults; the workers trim with
+  their own limits at their next dead job. Every request is logged (method, path, status,
+  milliseconds; assets and health checks at debug).
 - **Connections** (`hench_server::connections`; `axum::serve` gives hyper no timer, so no
   request-head timeout, and limits neither connections nor the shutdown: a thousand clients
   sending half a request head each exhausted the file descriptors, and one of them kept a

@@ -210,6 +210,14 @@ async fn log_requests(request: Request, next: Next) -> Response {
     response
 }
 
+/// What the server manages Redis with. It never trims the dead set: the server does not know
+/// the workers' `dead_max_jobs` and `dead_timeout`, and with the library's defaults, killing one
+/// job from the dashboard would delete every dead job beyond them. The workers trim with their
+/// own limits whenever one of their jobs dies.
+pub fn manager(redis: RedisPool) -> Api {
+    Api::new(redis).with_dead_limits(usize::MAX, Duration::MAX)
+}
+
 /// Serves until the first message of `signals` (see [`connections::shutdown_signals`]), then
 /// lets the requests in flight finish (within [`Limits::shutdown_timeout`], or until a second
 /// message). Redis is contacted lazily: the server listens at once even when Redis is down
@@ -236,7 +244,7 @@ pub async fn serve(
     let listener = TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("cannot listen on {}", config.bind))?;
-    serve_on(listener, &config, Api::new(pool), signals).await
+    serve_on(listener, &config, manager(pool), signals).await
 }
 
 /// [`serve`] on a listener already bound, with `api`'s Redis.

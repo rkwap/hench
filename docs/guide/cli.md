@@ -59,6 +59,10 @@ subdomains, `*` every name). Like `hench enqueue`, the JSON API pushes jobs by c
 without knowing their job types: a job without `"queue"` goes to `default`, and one without
 `"throttle"` (and `"throttle_key"`) runs unthrottled, whatever its job type declares.
 
+Killing jobs from this dashboard adds them to the dead set without trimming it: the server does
+not know your workers' `dead_max_jobs` and `dead_timeout`, so the workers do it, the next time
+one of their jobs dies.
+
 Slow or idle clients cannot hold the server: a request head must arrive within 10 seconds (an
 idle connection is closed after as long), a body within 30 seconds, and a response the client
 stops reading is abandoned after 30 seconds; at most 512 connections are served at once
