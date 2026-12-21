@@ -535,6 +535,7 @@ pub struct ReplyDropper {
     addr: std::net::SocketAddr,
     armed: Arc<std::sync::atomic::AtomicBool>,
     dropped: Arc<AtomicUsize>,
+    refusal: Arc<Mutex<Option<&'static [u8]>>>,
     accept: tokio::task::JoinHandle<()>,
 }
 
@@ -546,13 +547,14 @@ impl ReplyDropper {
         let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let dropped = Arc::new(AtomicUsize::new(0));
         let target = target.to_owned();
-        let (flag, count) = (armed.clone(), dropped.clone());
+        let refusal = Arc::new(Mutex::new(None::<&'static [u8]>));
+        let (flag, count, refuse) = (armed.clone(), dropped.clone(), refusal.clone());
         let accept = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let Ok(server) = tokio::net::UnixStream::connect(&target).await else {
                     continue;
                 };
-                let (flag, count) = (flag.clone(), count.clone());
+                let (flag, count, refuse) = (flag.clone(), count.clone(), refuse.clone());
                 tokio::spawn(async move {
                     let mut buffer = vec![0_u8; 64 * 1024];
                     loop {
@@ -564,6 +566,18 @@ impl ReplyDropper {
                                 match client.try_read(&mut buffer) {
                                     Ok(0) => return,
                                     Ok(n) => {
+                                        let script = buffer[..n].windows(7).any(|w| w == b"EVALSHA");
+                                        let refusal = if script && !flag.load(Ordering::SeqCst) {
+                                            refuse.lock().unwrap().take()
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(refusal) = refusal {
+                                            if write_all!(client, refusal).is_err() {
+                                                return;
+                                            }
+                                            continue;
+                                        }
                                         if write_all!(server, &buffer[..n]).is_err() {
                                             return;
                                         }
@@ -604,8 +618,20 @@ impl ReplyDropper {
             addr,
             armed,
             dropped,
+            refusal,
             accept,
         }
+    }
+
+    /// Answers the first script call after the lost reply with `error` (`-CODE message\r\n`)
+    /// instead of passing it on, as a server that is restarting or busy does.
+    pub fn refuse_the_resend(&self, error: &'static [u8]) {
+        *self.refusal.lock().unwrap() = Some(error);
+    }
+
+    /// Whether the refusal of [`refuse_the_resend`](Self::refuse_the_resend) was sent.
+    pub fn refused(&self) -> bool {
+        self.refusal.lock().unwrap().is_none()
     }
 
     /// The proxy's URL.

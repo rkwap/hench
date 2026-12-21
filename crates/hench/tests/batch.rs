@@ -435,6 +435,31 @@ async fn a_lost_commit_reply_is_resent_and_applied_once() {
     assert_eq!((status.total, status.pending), (3, 3));
 }
 
+/// A server that is not ready when the commit is sent again (it restarted: `LOADING`) says
+/// nothing about the first send, which it had applied: the commit is resent until it is
+/// confirmed, instead of failing as if nothing was written.
+#[tokio::test]
+async fn a_server_not_ready_after_a_lost_commit_reply_is_asked_again() {
+    init_logging();
+    let redis = TestRedis::start().await;
+    let proxy = ReplyDropper::start(redis.socket_path(), COMMIT_REPLY).await;
+    proxy.refuse_the_resend(b"-LOADING Redis is loading the dataset in memory\r\n");
+    let pool = RedisPool::from_config(RedisConfig::new(proxy.url()))
+        .await
+        .unwrap();
+    let committed = Batch::new(&Client::new(pool))
+        .jobs(|jobs| async move {
+            Work::perform_async(&jobs, work("m", "ok")).await?;
+            Ok::<_, hench::Error>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(proxy.dropped(), 1, "the first reply was lost");
+    assert!(proxy.refused(), "the second send was refused");
+    assert_eq!(committed.jids.len(), 1);
+    assert_eq!(queue_size(&redis.pool().await, "default").await, 1);
+}
+
 /// D9: no reply within `batch_commit_timeout` is `Unconfirmed`; committing again with the
 /// same commit id settles it, applied exactly once.
 #[tokio::test]
