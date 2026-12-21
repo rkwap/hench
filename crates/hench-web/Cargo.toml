@@ -38,6 +38,5 @@ tokio = { workspace = true, features = ["test-util", "process"] }
 tower.workspace = true
 http-body-util.workspace = true
 scraper.workspace = true
-anyhow.workspace = true
 # The `embedded` example.
 tracing-subscriber.workspace = true
