@@ -71,7 +71,9 @@ pub struct UniqueLock {
     /// When the lock expires, from its remaining time to live when it was read (`None`: no
     /// expiry, which hench never sets).
     pub expires_at: Option<SystemTime>,
-    /// When the holder runs, while it waits in the schedule (a debounce push may replace it).
+    /// When the holder was last scheduled to run, if it was: while that is to come, a debounce
+    /// push may replace it. The lock keeps the time once it has passed, until a retry or a push
+    /// back clears it.
     pub scheduled_at: Option<SystemTime>,
     /// The lock's hash as stored, every field (for inspection).
     pub fields: BTreeMap<String, String>,

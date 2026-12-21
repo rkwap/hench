@@ -2001,12 +2001,14 @@ the scripts that write its outcome, never by middleware around them.
   copy — is stored with `"unique": false`, so it waits and runs without a lock; the flag lives in
   the execution's state, shared by its context and the processor, nothing process-wide).
 - **Data model.** `unique:<digest>` HASH {`jid`, `class`, `queue`, `until`, `for` (s), `t` (lock
-  time), `at` (score while the holder waits in `schedule`), `m` (its member there, the job's
-  JSON: a debounce push finds it with one `ZSCORE`)} with `PEXPIRE` always;
+  time), `at` (the holder's score in `schedule`), `m` (its member there, the job's
+  JSON: a debounce push finds it with one `ZSCORE`)} with `PEXPIRE` always; `at` and `m` stay
+  once the holder left the schedule (moves never touch locks), until its next hold (a retry, a
+  push back) clears them or the lock ends;
   `unique-locks` ZSET (member digest, score expiry; trimmed 10 per push, by reads and
   `UniqueLocks::trim`); `u|YYYYMMDD|H:MM` HASH `<class>|d` duplicates, `|r` replaced, `|z`
-  lapses (8 h, under `pcall`). About 436 B per lock, plus the job's JSON while its holder waits
-  in the schedule.
+  lapses (8 h, under `pcall`). About 436 B per lock, plus the job's JSON for a holder that was
+  scheduled.
 - **Scripts** (`unique/lua/*.lua` after the prelude and the frozen `lib.lua`, §9k): `UNIQUE_PUSH`
   (chunks of 100; per job `{1}` pushed, `{2, jid}` already pushed, `{0, holder}` duplicate, `{3,
   old}` replaced, `{4, err}` pushed without lock, `{-1, err}` not pushed; trim last),
@@ -2782,8 +2784,8 @@ The conventions shared by the four features (`docs/design/pro-features.md` §2),
   (Before round 3's fixes, measured the same way in alternation: throttled 78 µs, per key
   85 µs, periodic 28 µs, the rest within 3 %; the throttle's kept places and hold times cost
   about 4 µs a job.)
-  Memory: about 436 B per unique lock (plus the job's JSON while its holder waits in the
-  schedule), 200 B per batch plus 72 B per pending and 300 B per failed member, 1 KB per schedule
+  Memory: about 436 B per unique lock (plus the job's JSON for a holder that was
+  scheduled), 200 B per batch plus 72 B per pending and 300 B per failed member, 1 KB per schedule
   plus 200 B per history entry, limiter state of 88 B (bucket, leaky), about 10 B per unit of a
   window, per concurrency holder about 30 B for a limiter's permit and 60 B for a throttled
   job (its token names the execution: the jid, `~` and 16 hex digits; some 140 B each beyond
