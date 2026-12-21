@@ -471,10 +471,14 @@ async fn enqueue(
         )
             .into_response(),
         Ok(_) => (StatusCode::OK, Json(json!({"jid": null}))).into_response(),
-        Err(Error::DuplicateJob { holder, .. }) => error(
+        Err(Error::DuplicateJob { holder, .. }) => (
             StatusCode::CONFLICT,
-            format!("a job with the same unique key is held by {holder}"),
-        ),
+            Json(json!({
+                "error": format!("a job with the same unique key is held by {holder}"),
+                "duplicate_of": holder,
+            })),
+        )
+            .into_response(),
         Err(Error::InvalidJob(message)) => error(StatusCode::BAD_REQUEST, message),
         Err(Error::Json(failure)) => error(StatusCode::BAD_REQUEST, failure.to_string()),
         Err(failure) => unavailable(&failure),

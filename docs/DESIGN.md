@@ -1674,7 +1674,8 @@ and the message), so a `retry: false` batch member's failure summary names its e
   NAME[:KEY]` (a dropped duplicate prints `duplicate of <holder>`, or `{"jid": null,
   "duplicate_of"}` with `--json`, and exits 0; `--on-conflict error` makes it a failure), and
   `POST /jobs` the fields `unique`, `throttle` and `throttle_key` (`201` pushed or replaced,
-  `200` with `duplicate_of` for a dropped duplicate, `409` for `on_conflict: "error"`).
+  `200` with `duplicate_of` for a dropped duplicate, `409` with `error` and `duplicate_of` for
+  `on_conflict: "error"`).
   `unique` is read strictly at the API (round 3, web-api-security-4): `false`, `null` or an
   object of `for`, `until`, `on_conflict`, `across_queues`, `key` and `digest` only, `until`
   one of `success`, `start`, `expired` (`422` otherwise); a stored job's `unique` stays
