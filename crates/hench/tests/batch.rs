@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use batch_support::*;
-use hench::batch::{BatchDefaults, BatchError, BatchEvent, Committed};
+use hench::batch::{BatchDefaults, BatchError, BatchEvent, Committed, Stage, Workflow};
 use hench::prelude::*;
 use hench::test_util::TestRedis;
 use hench::{RedisConfig, keys, now_secs_f64};
@@ -756,6 +756,46 @@ async fn workflows_check_every_stage_against_the_commit_cap() {
         .start()
         .await
         .unwrap();
+}
+
+/// What the commit of a stage refuses (a job that replaces another, a description too long) is
+/// refused when the workflow starts, whatever the stage, and nothing is written: a later stage
+/// used to be refused in its `hench::WorkflowNext`, once the earlier stages had run, and the
+/// workflow stalled there.
+#[tokio::test]
+async fn workflows_check_the_jobs_and_descriptions_of_every_stage() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let client = redis.client().await.with_unique_jobs(true);
+    let before = dbsize(&pool).await;
+    let one = |s: Stage| s.job::<Work>(work("one", "ok"));
+    let refusal = |error: hench::Error| match error {
+        hench::Error::InvalidJob(message) => message,
+        error => panic!("{error:?}"),
+    };
+    let replacing = Workflow::new(&client)
+        .stage(one)
+        .stage(|s| {
+            let setter = Work::set()
+                .unique_for(Duration::from_secs(60))
+                .on_conflict(OnConflict::Replace);
+            s.job_with(setter, work("two", "ok"))
+        })
+        .start()
+        .await;
+    let message = refusal(replacing.unwrap_err());
+    assert!(message.contains("OnConflict::Replace"), "{message}");
+    // The description of a stage's batch starts with "stage 2 of 2: ".
+    let described = |length| {
+        Workflow::new(&client)
+            .stage(one)
+            .stage(|s| one(s).description("é".repeat(length)))
+            .start()
+    };
+    let message = refusal(described(987).await.unwrap_err());
+    assert!(message.contains("stage 2 of 2"), "{message}");
+    assert_eq!(dbsize(&pool).await, before, "nothing written");
+    described(986).await.unwrap();
 }
 
 /// D11: a jid twice, a push after the commit, a job naming another batch.

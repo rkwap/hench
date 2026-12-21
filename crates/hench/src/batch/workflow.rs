@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::batch::collect::CHILD_WEIGHT;
-use crate::batch::define::{BuildJob, capture, typed_push};
+use crate::batch::collect::{CHILD_WEIGHT, refuse_replace};
+use crate::batch::define::{BuildJob, MAX_DESCRIPTION_CHARS, capture, typed_push};
 use crate::batch::model::HOLD;
 use crate::batch::{Batch, BatchError, BatchEvent, Committed, WORKFLOW_NEXT};
 use crate::client::{Client, ClientMode};
@@ -242,7 +242,7 @@ impl Workflow {
     /// stage small enough for the commit that starts it (its jobs plus its batch, which counts as
     /// 10, at most `batch_max_commit_jobs`: [`BatchError::StageTooLarge`]; the later stages start
     /// from workers, which should have the same setting), at most 1 MiB of stored stages, no
-    /// scheduled job (`at`/`delay`). After
+    /// scheduled job (`at`/`delay`) and none with `OnConflict::Replace`. After
     /// [`BatchError::Unconfirmed`], starting it again with the same
     /// [`Workflow::with_bid`] bid and [`commit_id`](Workflow::commit_id) settles it.
     pub async fn start(self) -> Result<Committed> {
@@ -320,7 +320,8 @@ impl Stage {
         self
     }
 
-    /// Text shown for the stage's batch in the dashboard (after "stage k of N").
+    /// Text shown for the stage's batch in the dashboard, after "stage k of N: " (at most 1 000
+    /// characters with it, checked when the workflow starts).
     pub fn description(mut self, text: impl Into<String>) -> Self {
         self.description = Some(text.into());
         self
@@ -354,7 +355,8 @@ fn root_client(client: &Client) -> Client {
 }
 
 /// Normalizes the jobs of stage `number` of `count` (no jid, no times: each gets them when its
-/// stage starts).
+/// stage starts), and refuses what the stage's commit would refuse: a later stage starts in a
+/// worker, where a refusal would stall the workflow.
 async fn prepare(
     client: &Client,
     stage: Stage,
@@ -378,6 +380,7 @@ async fn prepare(
                 job.class
             )));
         }
+        refuse_replace(&job)?;
         job.jid = String::new();
         job.created_at = None;
         job.enqueued_at = None;
@@ -387,6 +390,12 @@ async fn prepare(
         Some(text) => format!("stage {number} of {count}: {text}"),
         None => format!("stage {number} of {count}"),
     };
+    if desc.chars().count() > MAX_DESCRIPTION_CHARS {
+        return Err(Error::InvalidJob(format!(
+            "the description of a stage, after its \"stage {number} of {count}: \", is at most \
+             {MAX_DESCRIPTION_CHARS} characters in all"
+        )));
+    }
     Ok(StoredStage { desc, jobs })
 }
 

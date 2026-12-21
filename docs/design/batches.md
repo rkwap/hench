@@ -1705,7 +1705,9 @@ Mechanism, on top of §2.2.5:
    - Validate: 1 to 100 stages, 1 to 1 000 jobs per stage, every stage within one commit (its
      jobs plus its batch's weight of 10 at most `batch_max_commit_jobs`, else
      `BatchError::StageTooLarge`; release review), at most 1 MiB of templates; setters with
-     `at`/`delay` are refused. Larger stages contain a loader job, which adds to its stage batch
+     `at`/`delay`, jobs with `OnConflict::Replace` and descriptions too long for a batch are
+     refused, whatever their stage (a later stage refused by its own commit would stall the
+     workflow). Larger stages contain a loader job, which adds to its stage batch
      through `ctx.batch()`.
    - Normalize every job: class options, default options, arguments checked, no jid.
    - Commit, in one `BATCH_COMMIT`:
