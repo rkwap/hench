@@ -498,6 +498,30 @@ impl ClientMiddleware for Middle {
     }
 }
 
+/// A check interval beyond what the clock can count means "never check the registration", not a
+/// poller that dies at its start: the schedules fire.
+#[tokio::test]
+async fn schedules_fire_whatever_the_check_interval() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let clock = ManualClock::new(at(T0));
+    let worker = poller(&redis, |builder| {
+        builder
+            .data(clock.clone())
+            .periodic_check_interval(Duration::MAX)
+            .periodic(
+                Periodic::every("a", Duration::from_secs(60))
+                    .class("Report", vec![])
+                    .queue("out"),
+            )
+    })
+    .await;
+    wait_for_field(&pool, "a", "next", "1793613660").await;
+    clock.set(at(T0 + 30));
+    wait_for_field(&pool, "a", "last_result", "enqueued").await;
+    worker.launcher.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn client_middleware_modifies_halts_schedules_or_fails_ticks() {
     let redis = TestRedis::start().await;
