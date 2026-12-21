@@ -15,6 +15,7 @@ use futures::Stream;
 use serde_json::Value;
 
 use crate::api::events::{EventKind, read as read_events};
+use crate::api::page::bounds;
 use crate::api::{
     Api, JobRecord, JobSet, Page, SortOrder, SortedEntry, Work, batched, json_escaped,
     literal_pattern,
@@ -269,15 +270,14 @@ impl UniqueLocks {
     ) -> Result<Page<UniqueLock>> {
         let (number, size) = (page.max(1), size.min(MAX_PAGE_SIZE));
         let total = self.size().await?;
-        if size == 0 {
+        let Some((offset, _)) = bounds(number, size) else {
             return Ok(Page {
                 items: Vec::new(),
                 number,
                 size,
                 total,
             });
-        }
-        let offset = (number - 1).saturating_mul(size);
+        };
         let now = after(now_secs_f64());
         let (now, order) = (&now, order);
         let digests: Vec<String> = self

@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::api::events::{self, EventKind};
+use crate::api::page::bounds;
 use crate::api::{Api, JobRecord, Page};
 use crate::batch::dispatch::{dispatch_chain, settle};
 use crate::batch::model::{Model, ModelBatch};
@@ -421,8 +422,10 @@ impl Batches {
         let filtered = text.is_some() || *state != BatchFilter::All;
         if !filtered {
             let total = self.size().await?;
-            let start = (page - 1).saturating_mul(size);
-            let bids = self.index_slice(start, size).await?;
+            let bids = match bounds(page, size) {
+                Some(_) => self.index_slice((page - 1) * size, size).await?,
+                None => Vec::new(),
+            };
             let summaries = self.summaries(&bids).await?;
             return Ok(BatchSearch {
                 page: Page {

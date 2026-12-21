@@ -65,7 +65,7 @@
 //! entry of their collection, so they are for admin tools, not application logic.
 
 pub(crate) mod events;
-mod page;
+pub(crate) mod page;
 mod process;
 mod queue;
 mod record;
