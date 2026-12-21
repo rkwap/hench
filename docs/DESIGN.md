@@ -441,7 +441,9 @@ Implementation notes (spine):
 - `push_bulk`: an explicit `jid` is honored for a single job (Sidekiq silently replaces it);
   setting the template's `at` is an error (use `BulkPush::at*`); `batch_size` 0 is an error.
 - Failover retry lives in `RedisPool::with_retry`: `READONLY`/`NOREPLICAS`/`UNBLOCKED` are
-  detected structurally (also inside an aborted `MULTI`), replace the shared connection and
+  detected structurally (also inside an aborted `MULTI`, and in the text with which Redis 6.2
+  reports an error raised inside a script, whose own code is `ERR`: `redis::has_code`, used
+  wherever hench looks at a code), replace the shared connection and
   retry once; dropped/refused connections retry once on the auto-reconnecting connection;
   timeouts are never retried (the command may have run), but replace the shared connection
   too (§5).

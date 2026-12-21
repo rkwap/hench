@@ -14,7 +14,6 @@ use hench::prelude::*;
 use hench::test_util::TestRedis;
 use hench::{Error, Hench, RedisConfig, redis_rs};
 use support::*;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 /// How long a sentinel may take to see a replica or to fail over.
 const SENTINEL_WAIT: Duration = Duration::from_secs(30);
@@ -106,56 +105,33 @@ async fn named_primary(port: u16) -> Option<u16> {
 /// A sentinel reduced to what the pool asks: it names the server at `127.0.0.1:primary` as the
 /// primary of any service, or answers nothing while that is 0.
 struct FakeSentinel {
-    port: u16,
+    server: FakeServer,
     primary: Arc<AtomicU16>,
-    /// Connections accepted, one per question.
+    /// Connections that sent something: one per question.
     asked: Arc<AtomicUsize>,
-    accept: tokio::task::JoinHandle<()>,
 }
 
 impl FakeSentinel {
     async fn start() -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
         let (primary, asked) = (Arc::new(AtomicU16::new(0)), Arc::new(AtomicUsize::new(0)));
         let (named, count) = (primary.clone(), asked.clone());
-        let accept = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                count.fetch_add(1, Ordering::SeqCst);
-                let named = named.clone();
-                tokio::spawn(async move {
-                    let (reader, mut writer) = stream.into_split();
-                    let mut lines = tokio::io::BufReader::new(reader).lines();
-                    // Each command: `*<arguments>`, then a length and a value per argument.
-                    while let Ok(Some(head)) = lines.next_line().await {
-                        let count: usize = head[1..].parse().unwrap();
-                        let mut command = String::new();
-                        for index in 0..count * 2 {
-                            let line = lines.next_line().await.unwrap().unwrap();
-                            if index == 1 {
-                                command = line.to_uppercase();
-                            }
-                        }
-                        let port = named.load(Ordering::SeqCst).to_string();
-                        let reply = match (port.as_str(), command.as_str()) {
-                            ("0", _) => continue,
-                            (_, "SENTINEL") => {
-                                format!("*2\r\n$9\r\n127.0.0.1\r\n${}\r\n{port}\r\n", port.len())
-                            }
-                            _ => "+OK\r\n".to_owned(),
-                        };
-                        if writer.write_all(reply.as_bytes()).await.is_err() {
-                            return;
-                        }
-                    }
-                });
+        let server = FakeServer::start(move |connection, command| {
+            count.fetch_max(connection + 1, Ordering::SeqCst);
+            let port = named.load(Ordering::SeqCst).to_string();
+            match (port.as_str(), command) {
+                ("0", _) => None,
+                (_, "SENTINEL") => Some(format!(
+                    "*2\r\n$9\r\n127.0.0.1\r\n${}\r\n{port}\r\n",
+                    port.len()
+                )),
+                _ => Some("+OK\r\n".to_owned()),
             }
-        });
+        })
+        .await;
         Self {
-            port,
+            server,
             primary,
             asked,
-            accept,
         }
     }
 
@@ -167,16 +143,13 @@ impl FakeSentinel {
 
     /// A pool of this sentinel's service, with short timeouts.
     fn config(&self) -> RedisConfig {
-        RedisConfig::new(format!("redis+sentinel://127.0.0.1:{}/mymaster", self.port))
-            .connection_timeout(Duration::from_millis(200))
-            .response_timeout(Duration::from_millis(200))
-            .reconnect_retries(0)
-    }
-}
-
-impl Drop for FakeSentinel {
-    fn drop(&mut self) {
-        self.accept.abort();
+        RedisConfig::new(format!(
+            "redis+sentinel://127.0.0.1:{}/mymaster",
+            self.server.port()
+        ))
+        .connection_timeout(Duration::from_millis(200))
+        .response_timeout(Duration::from_millis(200))
+        .reconnect_retries(0)
     }
 }
 

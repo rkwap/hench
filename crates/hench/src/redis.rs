@@ -960,9 +960,57 @@ pub(crate) fn is_transient(error: &RedisError) -> bool {
         || error.is_timeout()
         || error.is_connection_dropped()
         || error.is_connection_refusal()
-        || error
-            .code()
-            .is_some_and(|code| TRANSIENT_CODES.contains(&code))
+        || has_code(error, &TRANSIENT_CODES)
+}
+
+/// `true` if `error` has one of `codes`: the error itself, or that of a command inside the
+/// pipeline or transaction it reports. Use it rather than [`RedisError::code`], which is `ERR`
+/// for every error raised inside a script on Redis 6.2 (see [`refusal_in_script`]).
+pub(crate) fn has_code(error: &RedisError, codes: &[&str]) -> bool {
+    let matches = |code: &str, detail: Option<&str>| {
+        codes.contains(&code)
+            || (code == "ERR"
+                && detail
+                    .and_then(refusal_in_script)
+                    .is_some_and(|(code, _)| codes.contains(&code)))
+    };
+    error
+        .code()
+        .is_some_and(|code| matches(code, error.detail()))
+        || error.clone().into_server_errors().is_some_and(|errors| {
+            errors
+                .iter()
+                .any(|(_, error)| matches(error.code(), error.details()))
+        })
+}
+
+/// The code and the message with which Redis 6.2 refused a command inside a script
+/// (`READONLY`, `OOM`, `MISCONF`, `NOREPLICAS`), which it only reports in the text of another
+/// error; later versions keep the code. The text is the script's error,
+/// `Error running script (call to f_<sha1>): @user_script:<line>: ` followed by what the
+/// script itself gets from `pcall`: `@user_script: <line>: -OOM command not allowed ...`.
+/// Matched from its start: a code further on may be data.
+pub(crate) fn refusal_in_script(text: &str) -> Option<(&str, &str)> {
+    let is_line = |line: &str| !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit());
+    let caught = match text.strip_prefix("Error running script (call to ") {
+        Some(call) => {
+            let (_, raised) = call.split_once("): @user_script:")?;
+            let (line, caught) = raised.split_once(": ")?;
+            is_line(line).then_some(caught)?
+        }
+        None => text,
+    };
+    let (line, refusal) = caught.strip_prefix("@user_script: ")?.split_once(": -")?;
+    let (code, message) = refusal.split_once(' ')?;
+    (is_line(line) && is_code(code)).then_some((code, message))
+}
+
+/// `true` if `word` looks like the code of a Redis error (`WRONGTYPE`).
+pub(crate) fn is_code(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte == b'_')
 }
 
 /// `true` for errors that the commands sent next on the same shared connection would get too,
@@ -980,15 +1028,7 @@ fn needs_new_connection(error: &RedisError) -> bool {
 
 /// Classifies a Redis error for [`RedisPool::with_retry`].
 pub(crate) fn retry_action(error: &RedisError) -> Option<RetryAction> {
-    let failover = error
-        .code()
-        .is_some_and(|code| FAILOVER_CODES.contains(&code))
-        || error.clone().into_server_errors().is_some_and(|errors| {
-            errors
-                .iter()
-                .any(|(_, server_error)| FAILOVER_CODES.contains(&server_error.code()))
-        });
-    if failover {
+    if has_code(error, &FAILOVER_CODES) {
         Some(RetryAction::Reconnect)
     } else if error.is_connection_dropped() || error.is_connection_refusal() {
         Some(RetryAction::Retry)
@@ -998,7 +1038,7 @@ pub(crate) fn retry_action(error: &RedisError) -> Option<RetryAction> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ::redis::{ConnectionAddr, ErrorKind, make_extension_error};
 
@@ -1375,6 +1415,57 @@ mod tests {
         }
         let other = make_extension_error("WRONGTYPE".to_owned(), None);
         assert_eq!(retry_action(&other), None);
+    }
+
+    /// The reply of Redis 6.2 to a script one of whose commands it refused with `refusal`.
+    pub(crate) fn refused_script(refusal: &str) -> RedisError {
+        let reply = format!(
+            "-ERR Error running script (call to f_6b1bf486c81ceb7edf3c093f4c48582e38c0e791): \
+             @user_script:12: @user_script: 12: {refusal}\r\n"
+        );
+        let value = ::redis::parse_redis_value(reply.as_bytes()).unwrap();
+        value.extract_error().unwrap_err()
+    }
+
+    #[test]
+    fn codes_of_errors_raised_in_scripts_by_redis_6_2() {
+        let readonly = refused_script("-READONLY You can't write against a read only replica.");
+        assert_eq!(readonly.code(), Some("ERR"));
+        assert!(has_code(&readonly, &["OOM", "READONLY"]));
+        assert!(!has_code(&readonly, &["OOM"]));
+        assert_eq!(retry_action(&readonly), Some(RetryAction::Reconnect));
+        let replicas = refused_script("-NOREPLICAS Not enough good replicas to write.");
+        assert_eq!(retry_action(&replicas), Some(RetryAction::Reconnect));
+        let oom = refused_script("-OOM command not allowed when used memory > 'maxmemory'.");
+        assert!(has_code(&oom, &["OOM"]));
+        assert_eq!(retry_action(&oom), None);
+        // As later versions report it.
+        let kept = make_extension_error("OOM".to_owned(), Some("command not allowed".to_owned()));
+        assert!(has_code(&kept, &["OOM"]));
+    }
+
+    #[test]
+    fn codes_mentioned_in_the_text_of_an_error_are_not_its_code() {
+        for refusal in [
+            // An error of a command, and one raised by the script, quoting data.
+            "WRONGTYPE Operation against a key holding @user_script: 1: -READONLY data",
+            "bad name `@user_script: 1: -READONLY data`",
+        ] {
+            assert!(
+                !has_code(&refused_script(refusal), &["READONLY"]),
+                "{refusal}"
+            );
+        }
+        for detail in [
+            "unknown command 'x', with args beginning with: '-READONLY x'",
+            "no such job: Error running script (call to f_0): @user_script:1: @user_script: 1: \
+             -READONLY x",
+            "-READONLY x",
+            "@user_script: one: -READONLY x",
+        ] {
+            let error = make_extension_error("ERR".to_owned(), Some(detail.to_owned()));
+            assert!(!has_code(&error, &["READONLY"]), "{detail}");
+        }
     }
 
     #[test]

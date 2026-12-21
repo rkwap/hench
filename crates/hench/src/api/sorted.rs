@@ -26,7 +26,7 @@ use crate::lua::{LuaScript, PRELUDE};
 use crate::payload::{
     JobPayload, now_millis, now_secs_f64, secs_to_system_time, system_time_to_secs,
 };
-use crate::redis::RedisPool;
+use crate::redis::{RedisPool, has_code};
 use crate::unique::{self, LockRef};
 
 /// Entries fetched per round trip while iterating a set.
@@ -1182,14 +1182,7 @@ fn is_unavailable(error: &Error) -> bool {
                 || error.is_connection_refusal()
                 || error.is_unrecoverable_error()
                 || error.is_cluster_error()
-                || error.code().is_some_and(|code| SERVER_WIDE.contains(&code))
-                // A transaction aborted at queue time (`EXECABORT`) or a pipeline: the errors
-                // of the commands inside it.
-                || error.clone().into_server_errors().is_some_and(|errors| {
-                    errors
-                        .iter()
-                        .any(|(_, error)| SERVER_WIDE.contains(&error.code()))
-                })
+                || has_code(error, &SERVER_WIDE)
         }
         Error::Shutdown | Error::Io(_) => true,
         _ => false,
@@ -1673,6 +1666,8 @@ mod tests {
             std::io::ErrorKind::ConnectionReset,
         )));
         assert!(is_unavailable(&io));
+        let in_script = Error::Redis(crate::redis::tests::refused_script("-MISCONF Errors."));
+        assert!(is_unavailable(&in_script));
         let readonly = Error::Redis(::redis::make_extension_error("READONLY".to_owned(), None));
         assert!(is_unavailable(&readonly));
         let wrongtype = Error::Redis(::redis::make_extension_error("WRONGTYPE".to_owned(), None));

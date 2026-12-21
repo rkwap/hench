@@ -13,7 +13,7 @@ use crate::client::{PushResult, Stored};
 use crate::error::{Error, Result};
 use crate::keys;
 use crate::payload::{JobPayload, now_millis};
-use crate::redis::RedisPool;
+use crate::redis::{RedisPool, is_code, refusal_in_script};
 use crate::unique::lua::UNIQUE_PUSH;
 use crate::unique::types::{MAX_UNIQUE_FOR_SECS, valid_digest};
 use crate::unique::{OnConflict, UniqueOption, UniqueUntil};
@@ -252,12 +252,10 @@ fn result_of(job: &Prepared, code: i64, detail: String) -> Result<PushResult> {
 /// so that callers recognize Redis being unavailable as for any other command.
 pub(crate) fn script_error(text: &str) -> Error {
     let text = text.trim();
-    let (code, detail) = text.split_once(' ').unwrap_or((text, ""));
-    if !code.is_empty()
-        && code
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte == b'_')
-    {
+    let (code, detail) = refusal_in_script(text)
+        .or_else(|| text.split_once(' '))
+        .unwrap_or((text, ""));
+    if is_code(code) {
         Error::Redis(::redis::make_extension_error(
             code.to_owned(),
             Some(detail.to_owned()),
@@ -351,6 +349,17 @@ mod tests {
             panic!("a Redis error");
         };
         assert_eq!(error.code(), Some("OOM"));
+        // As Redis 6.2 gives it to the script.
+        let Error::Redis(error) = script_error(
+            "@user_script: 82: -OOM command not allowed when used memory > 'maxmemory'.\r\n",
+        ) else {
+            panic!("a Redis error");
+        };
+        assert_eq!(error.code(), Some("OOM"));
+        assert_eq!(
+            error.detail(),
+            Some("command not allowed when used memory > 'maxmemory'.")
+        );
         let Error::Redis(error) = script_error("WRONGTYPE Operation against a key") else {
             panic!("a Redis error");
         };
