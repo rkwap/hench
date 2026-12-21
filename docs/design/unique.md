@@ -659,6 +659,7 @@ local function hu_take(lock, index, digest, jid, ttl_ms, now_ms, fields, at)
 end
 
 -- Keeps `jid`'s lock for at least ttl_ms. 1 = held and kept, 2 = was free and taken, 0 = other holder.
+-- (The code also records the queue of `fields` when it changed: a job retried in its `retry_queue`.)
 local function hu_hold(lock, index, digest, jid, ttl_ms, now_ms, fields, at)
   local holder = redis.call('HGET', lock, 'jid')
   if holder == jid then

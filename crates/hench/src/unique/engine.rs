@@ -61,6 +61,13 @@ pub(crate) fn lock_op(
     if !lock.follows_the_job() || fetched.early_release.released() {
         return None;
     }
+    let mut lock = lock.clone();
+    if let Classified::Failure(verdict) = classified
+        && let Verdict::Retry { job, .. } = verdict.as_ref()
+    {
+        // The queue the retry goes to (`retry_queue`): where the lock says its holder waits.
+        lock.queue.clone_from(&job.queue);
+    }
     let action = match classified {
         Classified::Success | Classified::Skipped => LockAction::Release,
         Classified::Interrupted | Classified::OverLimit(_) | Classified::Throttled(_) => {
@@ -77,10 +84,7 @@ pub(crate) fn lock_op(
             },
         },
     };
-    Some(LockOp {
-        lock: lock.clone(),
-        action,
-    })
+    Some(LockOp { lock, action })
 }
 
 /// The job as fetched, `job`, made into the copy that continues its execution (a retry, a job

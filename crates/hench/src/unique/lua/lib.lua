@@ -33,10 +33,10 @@ local function hu_count(events, class, event)
   redis.call('EXPIRE', events, 28800)
 end
 
--- The member `fields` carries for the schedule ('m', the job's JSON there), or nil.
-local function hu_member(fields)
+-- The value `fields` carries for `name` ('m': the job's JSON in the schedule), or nil.
+local function hu_field(fields, name)
   for i = 1, #fields - 1, 2 do
-    if fields[i] == 'm' then return fields[i + 1] end
+    if fields[i] == name then return fields[i + 1] end
   end
   return nil
 end
@@ -53,16 +53,18 @@ local function hu_take(lock, index, digest, jid, ttl_ms, now_ms, fields, at)
 end
 
 -- Keeps `jid`'s lock for at least `ttl_ms` (never shortens it) and records `at` with the member
--- `fields` carries (or clears both). Returns 1 = held and kept, 2 = was free and taken, 0 =
--- another job holds it (untouched).
+-- `fields` carries (or clears both), and the queue `fields` carries (a retry may change it).
+-- Returns 1 = held and kept, 2 = was free and taken, 0 = another job holds it (untouched).
 local function hu_hold(lock, index, digest, jid, ttl_ms, now_ms, fields, at)
-  local holder = redis.call('HGET', lock, 'jid')
+  local held = redis.call('HMGET', lock, 'jid', 'queue')
+  local holder = held[1]
   if holder == jid then
     if redis.call('PTTL', lock) < ttl_ms then
       redis.call('PEXPIRE', lock, ttl_ms)
       redis.call('ZADD', index, hu_score(now_ms + ttl_ms), digest)
     end
-    local member = hu_member(fields)
+    local queue, member = hu_field(fields, 'queue'), hu_field(fields, 'm')
+    if queue and queue ~= held[2] then redis.call('HSET', lock, 'queue', queue) end
     if at ~= '' and member then
       redis.call('HSET', lock, 'at', at, 'm', member)
     elseif at ~= '' then

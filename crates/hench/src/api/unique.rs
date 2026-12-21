@@ -59,7 +59,8 @@ pub struct UniqueLock {
     pub jid: String,
     /// The holder's class.
     pub class: String,
-    /// The holder's queue when it took the lock (a lock across queues covers every queue).
+    /// The holder's queue: the one it was pushed to, or its `retry_queue` once it was retried (a
+    /// lock across queues covers every queue).
     pub queue: String,
     /// When the lock is released.
     pub until: UniqueUntil,

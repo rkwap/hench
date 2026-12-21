@@ -2720,8 +2720,8 @@ The conventions shared by the four features (`docs/design/pro-features.md` §2),
 - **The unique lock library** (`unique/lua/lib.lua`, frozen; `BATCH_COMMIT`, `PERIODIC_FIRE`
   and `PERIODIC_ENQUEUE_NOW` include it): `hu_check(lock, jid)` → `'free'`, `'self'` or the
   holder; `hu_take(lock, index, digest, jid, ttl_ms, now_ms, fields, at)`;
-  `hu_hold(..same..)` → 1 held (extended, never shortened), 2 taken (it was free), 0 another
-  job holds it; `hu_release(lock, index, digest, jid)` → 1 released, 0 nothing to release,
+  `hu_hold(..same..)` → 1 held (extended, never shortened, its `queue` that of `fields`: a
+  retry may wait in its `retry_queue`), 2 taken (it was free), 0 another job holds it; `hu_release(lock, index, digest, jid)` → 1 released, 0 nothing to release,
   -1 another holder; `hu_count(events, class, event)` (per-minute `HINCRBY` under `pcall`,
   `EXPIRE` 8 h); `hu_trim(index, now_ms, limit)`; `hu_push_one(lock, index, events, digest,
   jid, class, ttl_ms, now_ms, fields, at, write)` → `{1}` pushed (`write()` then the lock),
