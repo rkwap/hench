@@ -367,7 +367,8 @@ pub fn parse_retry(text: &str) -> Result<Value, String> {
 pub const HEALTH_PATH: &str = "/healthz";
 
 /// Parses `--prefix`: `""` or `/path` (a trailing slash is dropped; `/` means the root), but
-/// not the health check's path.
+/// not the health check's path, nor a path with a `.` or `..` segment, which browsers resolve
+/// before they send it.
 pub fn parse_prefix(text: &str) -> Result<String, String> {
     let trimmed = text.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -380,6 +381,9 @@ pub fn parse_prefix(text: &str) -> Result<String, String> {
     }
     let valid = trimmed.starts_with('/')
         && !trimmed.contains("//")
+        && !trimmed
+            .split('/')
+            .any(|segment| matches!(segment, "." | ".."))
         && trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~'));
@@ -387,7 +391,8 @@ pub fn parse_prefix(text: &str) -> Result<String, String> {
         Ok(trimmed.to_owned())
     } else {
         Err(format!(
-            "`{text}` is not a path prefix like /hench (letters, digits, -, _, ., ~ and /)"
+            "`{text}` is not a path prefix like /hench (letters, digits, -, _, ., ~ and /, \
+             without . or .. segments)"
         ))
     }
 }
@@ -449,7 +454,10 @@ mod tests {
         assert_eq!(parse_prefix("/").unwrap(), "");
         assert_eq!(parse_prefix("/hench/").unwrap(), "/hench");
         assert_eq!(parse_prefix("/a/b-c").unwrap(), "/a/b-c");
-        for bad in ["hench", "//x", "/a b", "/a?b", "/<x>"] {
+        assert_eq!(parse_prefix("/v1.2/..a").unwrap(), "/v1.2/..a");
+        for bad in [
+            "hench", "//x", "/a b", "/a?b", "/<x>", "/.", "/..", "/a/../b", "/a/./b", "/a/..",
+        ] {
             assert!(parse_prefix(bad).is_err(), "{bad}");
         }
         // The health check keeps its path (a dashboard nested there panicked the router).

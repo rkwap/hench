@@ -1550,8 +1550,8 @@ and the message), so a `retry: false` batch member's failure summary names its e
   `HENCH_WEB_READ_ONLY`, `HENCH_WEB_PREFIX`, `HENCH_WEB_API`, `HENCH_WEB_ALLOWED_HOSTS`
   comma-separated, blank entries left out, `HENCH_WEB_MAX_CONNECTIONS`; the switches take
   `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`/nothing, any other word is an error): the dashboard at the prefix (mounted with
-  `nest_service`, so `<prefix>/` is the home page too; `/` redirects to it; `/healthz` is
-  refused as a prefix), the JSON API at `<prefix>/api/v1` with `--api`, `GET /healthz` (also
+  `nest_service`, so `<prefix>/` is the home page too; `/` redirects to it; `/healthz` and paths
+  with a `.` or `..` segment, which browsers resolve, are refused as a prefix), the JSON API at `<prefix>/api/v1` with `--api`, `GET /healthz` (also
   `<prefix>/healthz`; unauthenticated, whatever the host name; `PING` within 1 s: 200 `ok`,
   else 503). Basic authentication covers the dashboard and the API (401 with a
   `WWW-Authenticate` challenge): credentials are reduced to 128-bit keyed (SipHash, random keys
