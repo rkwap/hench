@@ -292,10 +292,10 @@ impl TableState {
             let mut mismatch = None;
             if keep_stats {
                 let waited = i64::try_from(args.waited.as_millis()).unwrap_or(i64::MAX);
-                for (rule, reclaimed) in args.rules.iter().zip(&reclaimed) {
+                for (index, (rule, reclaimed)) in args.rules.iter().zip(&reclaimed).enumerate() {
                     let previous = self.touch(rule, now, "g");
                     if mismatch.is_none() {
-                        mismatch = previous;
+                        mismatch = previous.map(|previous| (index, previous));
                     }
                     let stats = self.stats.entry(rule.stats.clone()).or_default();
                     if waited > 0 {
@@ -415,11 +415,11 @@ impl TableState {
         }
         let mut mismatch = None;
         if keep_stats {
-            for (rule, check) in args.rules.iter().zip(&checks) {
+            for (index, (rule, check)) in args.rules.iter().zip(&checks).enumerate() {
                 if !check.ok {
                     let previous = self.touch(rule, now, "r");
                     if mismatch.is_none() {
-                        mismatch = previous;
+                        mismatch = previous.map(|previous| (index, previous));
                     }
                 }
             }
