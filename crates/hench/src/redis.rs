@@ -35,7 +35,7 @@ pub type RedisConnection = ConnectionManager;
 pub struct RedisConfig {
     /// Redis URL: `redis://[user:password@]host[:port][/db]`, `rediss://...` (TLS, needs the
     /// `tls` feature; `rediss://host:port/#insecure` does not verify the server's certificate,
-    /// see [`TlsConfig::danger_accept_invalid_certs`]),
+    /// see `TlsConfig::danger_accept_invalid_certs`),
     /// `redis+unix:///path/to/redis.sock[?db=N&pass=...]`, `unix:///path/to/redis.sock`, or,
     /// for the primary of a service monitored by Redis Sentinel,
     /// `redis+sentinel://[[user]:password@]host[:port][,host[:port]...]/service[/db]` (the
