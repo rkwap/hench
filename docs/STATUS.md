@@ -342,8 +342,8 @@ The owner deferred it to 0.2 when releasing 0.1.0; the README's roadmap and `CHA
   made the latency runs 1.33 to 1.73 times as fast (before it, Nagle's algorithm
   on the shared connection held commands back: 0.30 and 0.59 times Sidekiq at 30 threads). A
   first session with C6 enabled, which slowed both systems down by up to six times, is kept.
-- [x] Release: `docs/RELEASING.md` (repository settings, version bumps, the gate, the tag, the
-  publishing order, compatibility promises); `CHANGELOG.md` (Keep a Changelog: 0.1.0's features, known
+- [x] Release: `docs/RELEASING.md` (version bumps, the gate, the tag, the publishing order,
+  compatibility promises); `CHANGELOG.md` (Keep a Changelog: 0.1.0's features, known
   limitations and requirements; `[Unreleased]` names what 0.2 plans); the roadmap and
   installation from crates.io; `ci/check-package.sh` (a step of the release gate) packages
   the crates, builds every target of the packaged `hench`, `hench-web` and `hench-server`
