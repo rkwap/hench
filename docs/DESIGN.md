@@ -1379,7 +1379,7 @@ and the message), so a `retry: false` batch member's failure summary names its e
   enqueued, retries, scheduled, dead). Dashboard: a live SVG chart of the jobs processed and
   failed between two polls of `/stats` (60 points; interval slider 1–60 s, the range the
   server accepts, so it always shows the interval in use, remembered in `localStorage`; paused
-  while the tab is hidden; a status line with the latest numbers for screen readers that is
+  while the tab is hidden, and no point for the time hidden or failing; a status line with the latest numbers for screen readers that is
   not a live region — routine polls are not announced — and a polite live region that
   announces a refresh starting to fail, once per failure), the daily
   history chart (1 week / 1 month / 3 months / 6 months, oldest first, with a table view),

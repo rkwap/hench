@@ -1,7 +1,8 @@
 // The dashboard's refresh slider shows the interval the live chart polls at, over the whole
 // range the server accepts (web-functional-7), and routine polls are not announced to screen
 // readers: only a failing refresh is, once (web-functional-10). A refresh leaves the keyboard
-// focus on the chart, at the point being explored.
+// focus on the chart, at the point being explored. After a pause (a hidden tab, a failing
+// refresh) the chart goes on from the counters it finds, without one huge point.
 // Usage: node dashboard.js <dashboard URL with a 1 s poll interval> <with 60 s>
 const { chromium } = require('playwright');
 const { check, done, eventually } = require('./support');
@@ -114,6 +115,40 @@ async function controlled(browser, base) {
       await page.keyboard.press('End');
       state = await explored();
       check(state.point === '1', `the keyboard reaches the new point (${state.point})`);
+      await page.close();
+    }
+
+    // Jobs that ran while the tab was hidden, then while the refresh failed.
+    {
+      const { page, stats, refresh } = await controlled(browser, fast);
+      const latest = () => page.evaluate(() => document.getElementById('live-status').textContent);
+      stats.processed = 102;
+      await refresh();
+      check((await latest()).includes(' 2 processed'), `two jobs in one refresh (${await latest()})`);
+
+      const hide = (hidden) => page.evaluate((hidden) => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+        document.dispatchEvent(new Event('visibilitychange'));
+      }, hidden);
+      await hide(true);
+      await page.clock.runFor(3_000);
+      stats.processed = 50_000;
+      await hide(false);
+      check(await eventually(page, `document.querySelector('[data-total="processed"]').textContent === '50,000'`), 'the totals are up to date once the tab is shown again');
+      check((await latest()).includes(' 2 processed'), `the jobs of the hidden time are no point of the chart (${await latest()})`);
+      stats.processed = 50_004;
+      await refresh();
+      check((await latest()).includes(' 4 processed'), `the chart goes on from there (${await latest()})`);
+
+      await page.route('**/stats', (route) => route.abort(), { times: 1 });
+      await page.clock.runFor(1_000);
+      check(await eventually(page, `document.getElementById('live-chart').classList.contains('is-stale')`), 'a refresh fails');
+      stats.processed = 90_000;
+      await refresh();
+      check((await latest()).includes(' 4 processed'), `nor are the jobs of an outage (${await latest()})`);
+      stats.processed = 90_001;
+      await refresh();
+      check((await latest()).includes(' 1 processed'), `the chart goes on after the outage (${await latest()})`);
       await page.close();
     }
   } finally {
