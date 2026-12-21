@@ -337,6 +337,11 @@ time {
   white-space: nowrap;
 }
 
+/* Inside the tab: the tabs' scrolling box would cut it off. */
+.nav a:focus-visible {
+  outline-offset: -3px;
+}
+
 .nav a:hover {
   background: var(--surface-2);
   color: var(--text);
@@ -1038,6 +1043,7 @@ input[type="search"] {
 
 .segmented {
   display: inline-flex;
+  flex-wrap: wrap;
   padding: 3px;
   gap: 2px;
   border-radius: 10px;

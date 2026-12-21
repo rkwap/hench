@@ -2,9 +2,10 @@
 // letters (`overflow-wrap: anywhere` squeezed their columns to a few pixels; web-functional-11),
 // nor are limit names and batch ids.
 // Muted labels on the secondary surface reach WCAG AA contrast (4.5:1) in both themes
-// (web-functional-15). The header's tabs are in sight at every width, or fade out.
-// Usage: node layout.js <dashboard URL with retries, a queue, an embedded process, a limit and a
-// batch>
+// (web-functional-15). The header's tabs are in sight at every width, or fade out, and show
+// their focus ring whole; links in sentences are underlined.
+// Usage: node layout.js <dashboard URL with retries, a queue, an embedded process, a limit, a
+// batch and a lock whose holder waits in a queue>
 const { chromium } = require('playwright');
 const { check, done, contrast } = require('./support');
 
@@ -76,7 +77,33 @@ async function contrasts(page, selector) {
       check(state.scrolled.length === 0, `${width} px: the tabs scroll into full view (not ${JSON.stringify(state.scrolled)})`);
       check(/gradient/.test(state.mask), `${width} px: tabs that do not fit fade out (${state.mask})`);
     }
+    // The focus ring of a tab is drawn whole, inside their scrolling box.
+    await tabs.focus('.brand');
+    await tabs.keyboard.press('Tab');
+    const ring = await tabs.evaluate(() => {
+      const tab = document.activeElement;
+      const style = getComputedStyle(tab);
+      const reach = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+      const [box, nav] = [tab.getBoundingClientRect(), document.querySelector('.nav').getBoundingClientRect()];
+      return { tab: tab.closest('.nav') !== null, width: parseFloat(style.outlineWidth), above: box.top - reach - nav.top, below: nav.bottom - box.bottom - reach };
+    });
+    check(ring.tab && ring.width >= 2 && ring.above >= 0 && ring.below >= 0, `the focus ring of a tab is not cut off (${JSON.stringify(ring)})`);
     await tabs.close();
+
+    // The narrowest screens (320 px, or a page zoomed to 400 %): no sideways scroll.
+    await phone.setViewportSize({ width: 320, height: 700 });
+    for (const path of ['/', '/queues/maintenance', '/metrics', '/locks']) {
+      await phone.goto(base + path);
+      const overflow = await phone.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      check(overflow <= 0, `${path}: no sideways scroll at 320 px (${overflow} px)`);
+    }
+
+    // A link inside a sentence is underlined: its color alone does not tell it from the text.
+    await phone.goto(base + '/locks');
+    await phone.click('.lock-holder-link');
+    await phone.waitForSelector('.lock-holder a');
+    const decoration = await phone.$eval('.lock-holder a', (link) => getComputedStyle(link).textDecorationLine);
+    check(decoration === 'underline', `the link to the holder is underlined (${decoration})`);
 
     for (const scheme of ['light', 'dark']) {
       const page = await browser.newPage({ colorScheme: scheme });

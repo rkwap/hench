@@ -289,6 +289,7 @@ async fn queue_jobs_can_be_sorted_both_ways() {
     assert_eq!(res.texts("code.args"), ["1000", "1001", "1002"]);
     assert_eq!(res.texts("tbody td.num"), ["1", "2", "3"]);
     assert_eq!(res.texts(".segmented [aria-current]"), ["Oldest first"]);
+    assert_eq!(res.attrs("nav.segmented", "aria-label"), ["Order"]);
     app.get("/queues/default?direction=sideways")
         .await
         .assert_status(StatusCode::BAD_REQUEST);
