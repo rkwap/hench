@@ -1609,7 +1609,9 @@ and the message), so a `retry: false` batch member's failure summary names its e
   `{"error": "..."}`, every one: a path parameter that is not UTF-8 once percent-decoded is a
   400, a path the API does not serve a 404 and a method a route does not take a 405 (with
   `Allow`), all in JSON (the API is mounted with `nest_service` and has its own fallbacks,
-  so no path under `/api/v1` reaches the dashboard's HTML pages). The server knows no job
+  so no path under `/api/v1` reaches the dashboard's HTML pages), and so are the refusals that
+  come before the API's router: 401 without the credentials, 408 and 413 for the body, 400 for
+  one that cannot be read. Only the 403 for a foreign host name is plain text. The server knows no job
   types: without `queue` a job goes to `default` with the default options, whatever its job
   type declares (Sidekiq's raw `Client.push`).
 - `hench stats [all|version|overview|processes|queues|metrics|periodic|batches|limits|locks]

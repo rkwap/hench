@@ -47,8 +47,9 @@ concurrency, mode and queue weights (`{"default": {"concurrency": 5, "mode": "we
 prefix (`/periodic`, `/batches`, `/limits`, `/locks`, described in their pages); a
 read-only server refuses every change. Requests are read strictly (an unknown field, in the
 body or in `unique`, or an unknown
-`unique.until` is a `422`), and every error is JSON, `{"error": "..."}`, unknown routes (`404`)
-and methods (`405`) included. `GET /healthz` answers `ok` while Redis does (`503` within a
+`unique.until` is a `422`), and every error is JSON, `{"error": "..."}`, missing credentials
+(`401`), unknown routes (`404`) and methods (`405`) included; only the `403` for a host name the
+server does not answer for (below) is plain text. `GET /healthz` answers `ok` while Redis does (`503` within a
 second otherwise). The
 server refuses to expose the API on a public address without credentials. Without
 credentials it also answers only requests addressed to `localhost` or an IP address: a web

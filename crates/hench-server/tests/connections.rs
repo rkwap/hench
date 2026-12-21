@@ -128,6 +128,13 @@ async fn read_response(stream: &mut TcpStream) -> (String, String) {
     (status, body)
 }
 
+/// Checks that `body` is an error of the JSON API: `{"error": "..."}`.
+fn assert_json_error(body: &str) {
+    let json: serde_json::Value =
+        serde_json::from_str(body).unwrap_or_else(|error| panic!("{error}: {body}"));
+    assert!(json["error"].is_string(), "{body}");
+}
+
 #[tokio::test]
 async fn an_unfinished_request_head_is_closed_after_the_header_timeout() {
     let server = Server::start(&[], no_redis(), |limits| {
@@ -204,6 +211,7 @@ async fn a_body_that_does_not_arrive_in_time_is_refused() {
         response.starts_with("HTTP/1.1 408"),
         "after {took:?}: {response}"
     );
+    assert_json_error(response.split_once("\r\n\r\n").unwrap().1);
     assert!(started.elapsed() >= Duration::from_millis(800));
     assert_eq!(api.queue("default").size().await.unwrap(), 0);
 
@@ -235,8 +243,21 @@ async fn a_body_that_does_not_arrive_in_time_is_refused() {
         )
         .await
         .unwrap();
-    let (status, _) = read_response(&mut stream).await;
+    let (status, body) = read_response(&mut stream).await;
     assert!(status.starts_with("HTTP/1.1 413"), "{status}");
+    assert_json_error(&body);
+    // The dashboard's refusals stay plain text.
+    let mut stream = server.connect().await;
+    stream
+        .write_all(
+            b"POST /retries HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+              Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 3000000\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let (status, body) = read_response(&mut stream).await;
+    assert!(status.starts_with("HTTP/1.1 413"), "{status}");
+    assert_eq!(body, "The request body is too large.\n");
 }
 
 #[tokio::test]

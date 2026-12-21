@@ -706,6 +706,36 @@ async fn api_errors_are_json_for_bad_paths_unknown_routes_and_methods() {
 }
 
 #[tokio::test]
+async fn requests_refused_before_the_api_get_json_errors_too() {
+    // Missing credentials and bodies that are too large are refused before the API's router.
+    for prefix in ["", "/hench"] {
+        let mut args = vec!["--api", "--username", "a", "--password", "b"];
+        if !prefix.is_empty() {
+            args.extend(["--prefix", prefix]);
+        }
+        let (_redis, _api, router) = server(&args).await;
+        for path in ["/api/v1/stats", "/api/v1/nope", "/api/v1"] {
+            let res = send(&router, get(&format!("{prefix}{path}"))).await;
+            assert_json_error(&res, StatusCode::UNAUTHORIZED, path);
+            assert!(res.headers.contains_key("www-authenticate"), "{path}");
+        }
+        let large = Request::post(format!("{prefix}/api/v1/jobs"))
+            .header("authorization", basic("a", "b"))
+            .header("content-type", "application/json")
+            .body(Body::from(vec![b' '; 3_000_000]))
+            .unwrap();
+        let res = send(&router, large).await;
+        assert_json_error(&res, StatusCode::PAYLOAD_TOO_LARGE, "a body of 3 MB");
+        // The dashboard's pages, and paths outside the prefix, answer in plain text.
+        for path in [format!("{prefix}/queues"), "/nowhere".to_owned()] {
+            let res = send(&router, get(&path)).await;
+            assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(res.body, "Authentication required\n", "{path}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn the_api_is_only_served_when_asked() {
     let (_redis, _api, router) = server(&[]).await;
     assert_eq!(

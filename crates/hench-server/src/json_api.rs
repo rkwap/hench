@@ -32,8 +32,11 @@
 //!
 //! Errors are JSON too: `{"error": "..."}`, with the status that says what went wrong: `400`
 //! for a malformed query or path (a path parameter that is not UTF-8 once percent-decoded),
-//! `404` for a path the API does not serve, `405` for a method a route does not take (with
-//! the `Allow` header), `422` for a request that is not a valid job, `503` when Redis fails.
+//! `401` without the credentials, `404` for a path the API does not serve, `405` for a method a
+//! route does not take (with the `Allow` header), `408` and `413` for a body that does not
+//! arrive in time or is too large, `422` for a request that is not a valid job, `503` when Redis
+//! fails. Only the `403` for a host name the server does not answer for ([`crate::hosts`]) is
+//! plain text.
 
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -106,6 +109,20 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error": message.into()}))).into_response()
 }
 
+/// A request refused before it reaches the API's router (wrong credentials, a body that is too
+/// large or never came whole), answered like the API's own errors.
+pub(crate) fn refusal(status: StatusCode, message: &str) -> Response {
+    let mut response = error(status, message);
+    set_headers(response.headers_mut());
+    response
+}
+
+/// The headers of every answer: never cached, and never sniffed as anything but what they say.
+fn set_headers(headers: &mut HeaderMap) {
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+}
+
 /// A path parameter that could not be read (not UTF-8 once percent-decoded), as a JSON error.
 fn bad_path(rejection: &PathRejection) -> Response {
     error(rejection.status(), rejection.body_text())
@@ -147,10 +164,7 @@ async fn refuse_cross_site(request: Request, next: Next) -> Response {
     } else {
         next.run(request).await
     };
-    // Responses are never cached, and never sniffed as anything but what they say.
-    let headers = response.headers_mut();
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    set_headers(response.headers_mut());
     response
 }
 
