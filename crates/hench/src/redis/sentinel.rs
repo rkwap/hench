@@ -352,11 +352,12 @@ impl SentinelTarget {
         {
             let primary = self.lock();
             if primary.lookups != before {
-                if let Some(client) = &primary.client {
-                    return Ok((client.clone(), false));
-                }
+                // First: the primary found before a failed lookup is still known.
                 if let Some(error) = &primary.failure {
                     return Err(error.clone());
+                }
+                if let Some(client) = &primary.client {
+                    return Ok((client.clone(), false));
                 }
             }
         }
@@ -476,6 +477,20 @@ impl SentinelTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The callers waiting for a lookup share its failure even while the primary found before is
+    /// known: it may be the one that no longer answers.
+    #[tokio::test]
+    async fn a_failure_is_shared_though_a_primary_was_known() {
+        // Nothing listens on port 1.
+        let url = SentinelUrl::parse("redis+sentinel://127.0.0.1:1/mymaster").unwrap();
+        let second = Duration::from_secs(1);
+        let target = SentinelTarget::new(&url, second, second, "0").unwrap();
+        target.lock().client = Some(Client::open("redis://127.0.0.1:2/").unwrap());
+        let (asking, waiting) = tokio::join!(target.lookup(), target.lookup());
+        assert!(asking.is_err() && waiting.is_err());
+        assert_eq!(target.lock().lookups, 1);
+    }
 
     #[test]
     fn urls() {
