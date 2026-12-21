@@ -121,6 +121,9 @@ pub(crate) struct QueuePage {
     pub(crate) oldest_href: String,
     pub(crate) filter_action: String,
     pub(crate) filter_value: String,
+    /// The order and the page size, which filtering keeps.
+    pub(crate) filter_fields: Vec<(&'static str, String)>,
+    pub(crate) clear_href: String,
     pub(crate) filter_summary: Option<String>,
     /// What the page says when it has no rows.
     pub(crate) empty_text: &'static str,
@@ -144,6 +147,9 @@ pub(crate) struct SetPage {
     pub(crate) list_url: String,
     pub(crate) filter_action: String,
     pub(crate) filter_value: String,
+    /// The order and the page size, which filtering keeps.
+    pub(crate) filter_fields: Vec<(&'static str, String)>,
+    pub(crate) clear_href: String,
     pub(crate) filter_summary: Option<String>,
     pub(crate) rows: Vec<JobRow>,
     pub(crate) pager: Option<Pager>,

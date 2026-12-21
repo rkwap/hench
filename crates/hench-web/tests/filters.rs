@@ -170,6 +170,51 @@ async fn queue_filters_say_when_they_stopped_early() {
 }
 
 #[tokio::test]
+async fn filters_and_orders_keep_each_other() {
+    let app = App::new().await;
+    for index in 1..=3 {
+        for class in ["Mail", "Other"] {
+            push_raw(&app, "q", &json!({"class": class, "args": [index]})).await;
+        }
+    }
+    // Another order of a filtered queue shows the same matches the other way round.
+    let filtered = app.get("/queues/q?substr=Mail&count=2").await;
+    assert_eq!(filtered.texts("code.args"), ["3", "2", "1"]);
+    let links = filtered.attrs(".segmented a", "href");
+    assert_eq!(
+        links,
+        [
+            "/queues/q?count=2&substr=Mail",
+            "/queues/q?count=2&direction=asc&substr=Mail"
+        ]
+    );
+    let oldest = app.get(&links[1]).await;
+    assert_eq!(oldest.texts("code.args"), ["1", "2", "3"]);
+
+    // The filter form and the link that clears the filter keep the order and the page size.
+    let hidden =
+        |res: &Res, attribute: &str| res.attrs(".filter-form input[type=hidden]", attribute);
+    for res in [
+        &oldest,
+        &app.get("/queues/q?direction=asc&count=2&page=2").await,
+    ] {
+        assert_eq!(hidden(res, "name"), ["count", "direction"]);
+        assert_eq!(hidden(res, "value"), ["2", "asc"]);
+    }
+    assert_eq!(
+        oldest.attrs(".filter-form a", "href"),
+        ["/queues/q?count=2&direction=asc"]
+    );
+    let retries = app.get("/retries?substr=Mail&count=50").await;
+    assert_eq!(hidden(&retries, "name"), ["count"]);
+    assert_eq!(
+        retries.attrs(".filter-form a", "href"),
+        ["/retries?count=50"]
+    );
+    assert!(hidden(&app.get("/retries").await, "name").is_empty());
+}
+
+#[tokio::test]
 async fn set_filters_show_the_first_matches_in_the_list_order() {
     // web-functional-5: the 500 matches shown used to be the first 500 `ZSCAN` returned (hash
     // order), sorted afterwards: the soonest jobs could be missing.
