@@ -344,8 +344,8 @@ impl SentinelTarget {
 
     /// Asks the sentinels for the primary, and remembers it; callers that wait for a lookup
     /// under way take its result, a failure included (else each would wait for the lookups of
-    /// all those before it, while no sentinel answers). Returns the primary, and `true` if it is not the one found
-    /// before (a failover moved it).
+    /// all those before it, while no sentinel answers). Returns the primary, and `true` if it
+    /// is not the one found before (a failover moved it).
     pub(super) async fn lookup(&self) -> RedisResult<(Client, bool)> {
         let before = self.lock().lookups;
         let _turn = self.lookup.lock().await;
