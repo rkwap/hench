@@ -595,6 +595,31 @@ async fn s11_cancellation_skips_completes_never_succeeds() {
     ));
 }
 
+/// A cancel returns the bids of all its children, however many: more values than Lua's `unpack`
+/// returns (some 8 000) used to fail the script after it had marked the batch, so that no child
+/// was ever cancelled.
+#[tokio::test]
+async fn a_cancel_returns_every_child_of_a_very_wide_batch() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let b = bid(113);
+    new_with_members(&pool, "c1", new_batch(&b), 1).await;
+    let mut kids: Vec<String> = (0..10_000).map(|n| bid(1_000 + n)).collect();
+    let mut conn = pool.conn().await.unwrap();
+    let mut add = redis::cmd("SADD");
+    let _: i64 = add
+        .arg(keys::batch_kids(&b))
+        .arg(&kids)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let mut cancelled = scripts::cancel(&pool, &b).await.unwrap();
+    assert!(cancelled.first);
+    cancelled.children.sort_unstable();
+    kids.sort_unstable();
+    assert!(cancelled.children == kids, "every child is returned");
+}
+
 #[tokio::test]
 async fn s12_a_destination_of_the_wrong_type_refuses_the_commit_before_any_write() {
     let redis = TestRedis::start().await;

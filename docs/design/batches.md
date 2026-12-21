@@ -1051,7 +1051,7 @@ return {applied, undispatched, touched, unpack(fired)}
 - **KEYS**: hash, `:pending`, `:failed`, `:kids`, `batch-events`. **ARGV**: bid.
 - **Steps**: `NOBATCH` or `SUCCEEDED` errors; `HSETNX cancelled_at`; `hb_evaluate` (`complete` may
   fire at once if every member left has already failed, or if nothing is left).
-- **Returns** `{first (1/0), dispatch needed, child bids…}`. The client cancels each child the
+- **Returns** `{first (1/0), dispatch needed, {child bids…}}`. The client cancels each child the
   same way, level by level, 500 scripts per pipelined round trip, the whole tree in one call
   (round 3: it stopped at 1 000 batches with an error, and a repeated call walked the same
   thousand again; batches-4), and then dispatches. Descendants that are gone or succeeded are
