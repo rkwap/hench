@@ -55,10 +55,11 @@ dev-dependency enables it; from the published crate, `cargo test --features test
 checks of the repository itself (`tests/spec_parity.rs`, which reads the macro crate's sources,
 and `tests/readme.rs`) are left out of the package, and `ci/check-package.sh` builds every
 target of the packaged `hench`, `hench-web` and `hench-server` from their `.crate` files and
-runs the doc tests of the README and of the guide from the packaged `hench-server` (CI's
-`package` job). `crates/hench-server/README.md` is a symbolic link to the repository's README,
-and `crates/hench-server/guide` one to `docs/guide`, which the package carries as files, so
-`ReadmeDoctests` and `guide_doctests` include them in the repository and in the package alike.
+runs the doc tests of the README and of the guide from the packaged `hench-server` (a step of
+the release gate, `docs/RELEASING.md`). `crates/hench-server/README.md` is a symbolic link to
+the repository's README, and `crates/hench-server/guide` one to `docs/guide`, which the package
+carries as files, so `ReadmeDoctests` and `guide_doctests` include them in the repository and
+in the package alike.
 The README is an overview (crates.io shows it, so its links are absolute and pinned to the
 release's tag); the guide (`docs/guide`, a page per topic) holds the details, and
 `tests/readme.rs` checks that every page with an example is a doc test and that the documents'
@@ -2930,7 +2931,7 @@ Port the relevant Sidekiq test files scenario-by-scenario (behaviour, not code):
 | manager_test, launcher_test, capsule_test, actors_test | `tests/launcher.rs` |
 | api_test, api_utils_test, dead_set_test, filtering_test, paginator_test | `tests/api.rs` |
 | (cross-lane) the API against running workers | `tests/api_engine.rs` |
-| (README and guide) the embedding wiring of Getting started; the examples of each against the dependencies it lists; the guide's pages as doc tests, and the documents' links | `tests/embedding.rs`; `ci/check-readme-examples.sh` (CI job `readme`); `tests/readme.rs` |
+| (README and guide) the embedding wiring of Getting started; the examples of each against the dependencies it lists; the guide's pages as doc tests, and the documents' links | `tests/embedding.rs`; `ci/check-readme-examples.sh` (release gate); `tests/readme.rs` |
 | (supply chain) RustSec advisories, licenses, bans and sources of the dependency graph | `deny.toml` (CI job `deny`, cargo-deny) |
 | middleware_test | `tests/middleware.rs` |
 | testing_test, testing_fake_test, testing_inline_test | `tests/testing.rs` (+ `tests/testing_spans.rs`: a binary of its own, since `tracing` caches callsite interest process-wide) |
@@ -2988,11 +2989,11 @@ killed jobs lapse, permits of killed processes wait for their lease); and no fea
 without expiry but configuration and index keys. The burst's drain (time and how busy the
 throttle's slots were) is measured, not asserted (the drain itself is the rate-limiting lane's
 round-3 fix). `ci/soak.sh` runs the scenarios (`--short`: crash, proxy, redis-none,
-stale-sched, pro, pro-crash and pro-redis-none for CI; `pro-crash` runs the features under
-stopped, remotely stopped and quieted workers, paused queues, `CLIENT PAUSE` and `kill -9` of
-Redis, `pro-redis-none` under restarts without persistence); the `Soak` workflow
-runs it nightly and by hand, not on every push (minutes per scenario, fixed ports). It found
-problems no in-process test had (a stale `processes` set, completed iterable jobs redone,
+stale-sched, pro, pro-crash and pro-redis-none, for the release gate; `pro-crash` runs the
+features under stopped, remotely stopped and quieted workers, paused queues, `CLIENT PAUSE` and
+`kill -9` of Redis, `pro-redis-none` under restarts without persistence); it is run by hand and
+before a release, not by CI (minutes per scenario, fixed ports). It found problems no
+in-process test had (a stale `processes` set, completed iterable jobs redone,
 ambiguous push errors, parked jobs returning only at the scheduler's random polls), each then
 reproduced by a test of the suite. A job's death handlers run in its worker after the outcome
 write, so a `kill -9` between them skips the handlers: the checker accepts a missing death

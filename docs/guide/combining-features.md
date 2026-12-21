@@ -9,8 +9,8 @@ batch's callbacks and the schedule's record of the run.
 
 [`crates/hench/examples/features.rs`][example-features] is a complete program
 that uses the four (a unique job, a batch with a callback, a throttle with a key and a
-schedule) against a private `redis-server` and checks what each did; CI runs it (`cargo run -p
-hench --example features --features test-util`).
+schedule) against a private `redis-server` and checks what each did (`cargo run -p hench
+--example features --features test-util`).
 
 A nightly sync, as a periodic job that never overlaps itself, defines a batch of throttled jobs
 that call a rate-limited API, and runs a callback when they all succeeded:

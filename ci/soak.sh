@@ -5,7 +5,7 @@
 # and prints a summary; the script fails if any scenario violates an invariant.
 #
 # Usage: ci/soak.sh [--short] [scenario...]
-#   --short   CI durations (about 12 minutes of load and chaos in all, plus the drains)
+#   --short   the release gate's durations (about 12 minutes of load and chaos in all, plus the drains)
 #   scenario  crash redis-aof proxy redis-none mixed-basic long-pause soak-long stale-sched
 #             sched-control stale-procs pro pro-crash pro-redis-none (default: all but
 #             stale-procs; with --short: crash proxy redis-none stale-sched pro pro-crash
