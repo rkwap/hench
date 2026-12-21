@@ -1057,14 +1057,15 @@ async fn act(ctx: &Ctx, bid: &str, form: &PostForm) -> WebResult<Response> {
         let jid = jid.as_ref();
         let skipped = batches.skip(bid, jid).await.map_err(refused)?;
         tracing::info!(bid, jid, skipped, "dashboard skipped a batch member");
-        Ok(ctx.redirect(
-            &page,
-            Some(Notice::new(
-                NoticeKind::MemberSkipped,
-                u64::from(skipped),
-                u64::from(!skipped),
-            )),
-        ))
+        let notice = if skipped {
+            Notice::new(NoticeKind::MemberSkipped, 1, 0)
+        } else {
+            Notice {
+                failed: 1,
+                ..Notice::about(NoticeKind::MemberSkipped, jid)
+            }
+        };
+        Ok(ctx.redirect(&page, Some(notice)))
     } else if form.has("dispatch") {
         let dispatched = batches.dispatch(bid).await.map_err(refused)?;
         tracing::info!(bid, dispatched, "dashboard dispatched batch callbacks");

@@ -365,7 +365,10 @@ async fn retries_list_and_detail() {
     assert!(detail.body.contains("RuntimeError"));
     assert_eq!(detail.texts(".nav [aria-current=page]"), ["Retries"]);
     assert_eq!(detail.count("button[name=retry]"), 1);
-    assert_eq!(detail.count("button[name=kill]"), 1);
+    assert_eq!(
+        detail.attrs("button[name=kill]", "data-confirm"),
+        ["Move this job to the dead set?"]
+    );
 }
 
 #[tokio::test]

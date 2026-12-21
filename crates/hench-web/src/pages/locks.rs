@@ -575,7 +575,10 @@ async fn release_shown(ctx: &Ctx, digest: &str, form: &PostForm) -> WebResult<Re
             ..Notice::about(NoticeKind::LocksReleased, digest)
         }
     } else {
-        Notice::new(NoticeKind::Gone, 0, 0)
+        Notice {
+            failed: 1,
+            ..Notice::about(NoticeKind::LocksReleased, digest)
+        }
     };
     Ok(ctx.redirect(&back, Some(notice)))
 }
@@ -958,7 +961,7 @@ mod tests {
         // Nothing selected.
         let res = app.post("/locks", &[("release", "1")]).await;
         let shown = app.follow(&res).await;
-        assert_eq!(shown.texts(".notice"), ["Select at least one job first."]);
+        assert_eq!(shown.texts(".notice"), ["Select at least one row first."]);
         // No action, too many locks.
         app.post("/locks", &[("key", "a.b")])
             .await
@@ -1194,7 +1197,15 @@ mod tests {
         let holder = app.push(SYNC).await.unwrap();
         let res = app.post(&path, &[("jid", &jid), ("release", "1")]).await;
         let shown = app.follow(&res).await;
-        assert!(shown.texts(".notice")[0].starts_with("That job is gone"));
+        assert_eq!(shown.count(".notice-warning"), 1);
+        assert_eq!(
+            shown.texts(".notice"),
+            [format!(
+                "Lock “{}” was not released: the job shown no longer holds it (it expired, was \
+                 released or was taken again).",
+                SYNC.digest()
+            )]
+        );
         assert_eq!(app.lock_of(SYNC).await.jid, holder);
         // No holder named.
         app.post(&path, &[("release", "1")])

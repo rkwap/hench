@@ -97,6 +97,11 @@ async fn the_list_shows_every_identity_in_use() {
         ["c:erp", "w:api:acme"]
     );
 
+    assert_eq!(
+        res.attrs("[data-check-all]", "aria-label"),
+        ["Select all limits on this page"]
+    );
+
     // Sorting and filtering.
     let by_name = app.get("/limits?sort=name").await;
     assert_eq!(by_name.texts(".limit-name"), ["w:api:acme", "c:erp"]);
