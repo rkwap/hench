@@ -2074,7 +2074,8 @@ the scripts that write its outcome, never by middleware around them.
      always after it.
   3. `Replace` never replaces a batch member (its batch would wait for it forever).
   4. `release_unique_lock` makes the job's outcome skip its lock work (no lapse counted, no hold
-     on retry): the job gave its lock up. Round 3: the copy continuing the execution is stored
+     on retry), whether it held the lock or not (the call may be a resend after a lost reply):
+     the job gave its lock up. Round 3: the copy continuing the execution is stored
      without uniqueness (its retry used to count a lapse), the renewals skip the execution, and
      the flag is the execution's own (a process-wide map of jids leaked the notes of `Expired`
      jobs, scanned them under a mutex every unique outcome took, and could make a later job

@@ -949,6 +949,14 @@ impl Job for Releaser {
     async fn perform(&self, ctx: &JobContext, (key, mode): Self::Args) -> Result<(), JobError> {
         let shared = ctx.data::<Shared>()?;
         let execution = shared.execution(key);
+        if mode == "unheld" {
+            // As when the reply of a first release was lost: the lock is gone already.
+            del(
+                ctx.client().redis(),
+                &keys::unique_lock(&releaser_digest(key)),
+            )
+            .await;
+        }
         let released = ctx.release_unique_lock().await?;
         let unique = ctx.unique().is_some();
         shared.runs.record(format!(
@@ -957,6 +965,7 @@ impl Job for Releaser {
         match mode.as_str() {
             "fail_once" if execution == 1 => Err(JobError::msg("boom after giving the lock up")),
             "interrupt_once" if execution == 1 => Err(JobError::interrupted()),
+            "unheld" => Err(JobError::msg("boom without a lock to give up")),
             _ => Ok(()),
         }
     }
@@ -1038,6 +1047,28 @@ async fn a_copy_continuing_a_job_that_gave_its_lock_up_runs_without_a_lock() {
         assert_eq!(lapses_of(&pool, Releaser::NAME).await, 0, "{fetch:?}");
         w.launcher.stop().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_job_that_gave_up_a_lock_it_no_longer_held_does_not_take_it_back() {
+    let redis = TestRedis::start().await;
+    let client = redis.client().await;
+    let pool = redis.pool().await;
+    let w = workers(&redis, |b| b.register(Releaser)).await;
+    Releaser::perform_async(&client, (3, "unheld".to_owned()))
+        .await
+        .unwrap()
+        .expect("pushed");
+    wait_for("the retry waiting", WAIT, || async {
+        zcard(&pool, keys::RETRY).await == 1
+    })
+    .await;
+    w.launcher.stop().await.unwrap();
+    assert_eq!(w.shared.runs.entries()[0], "3:1:released=false:unique=true");
+    let (retry, _) = sorted_jobs(&pool, keys::RETRY).await.remove(0);
+    assert_eq!(retry.unique, Some(hench::UniqueOption::Disabled));
+    assert!(!exists(&pool, &keys::unique_lock(&releaser_digest(3))).await);
+    assert_eq!(lapses_of(&pool, Releaser::NAME).await, 0);
 }
 
 /// An `expired` job (a throttle window) that reopens its window early.
