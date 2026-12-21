@@ -320,6 +320,33 @@ async fn a_release_dropped_before_it_completes_is_done_in_the_background() {
 }
 
 #[tokio::test]
+async fn waiters_for_a_slot_poll_less_and_less_often() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let limiter = Limiter::concurrent("polled", 1).max_wait(Duration::from_millis(1_500));
+    // Short holds (measured), then a long one.
+    for _ in 0..5 {
+        limiter
+            .acquire(&pool)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+    }
+    let _held = limiter.acquire(&pool).await.unwrap();
+    let refusals = async || -> u32 {
+        let stats = hgetall(&pool, &keys::limit_stats('c', "polled")).await;
+        stats.get("r").map_or(0, |count| count.parse().unwrap())
+    };
+    let before = refusals().await;
+    over(limiter.acquire(&pool).await);
+    // 25 ms doubling to 400 ms, each at least halved by the jitter: 13 polls at most.
+    let polls = refusals().await - before;
+    assert!((2..=20).contains(&polls), "{polls} polls in 1.5 s");
+}
+
+#[tokio::test]
 async fn a_lost_key_is_restored_when_a_slot_is_free() {
     let redis = TestRedis::start().await;
     let pool = redis.pool().await;
