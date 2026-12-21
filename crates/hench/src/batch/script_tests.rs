@@ -153,7 +153,7 @@ async fn succeeded(pool: &RedisPool, bid: &str, jid: &str) -> Accounted {
 async fn failed(pool: &RedisPool, bid: &str, jid: &str, retry: bool) -> Accounted {
     let state = if retry { "retry" } else { "dead" };
     let outcome = Outcome::Failed {
-        retry,
+        retry: retry.then_some(0.0),
         summary: json!({"class": "W", "state": state}).to_string(),
     };
     scripts::account(pool, bid, jid, &outcome).await.unwrap()
@@ -1107,6 +1107,49 @@ async fn a_reopened_child_extends_its_ancestors() {
     assert_every_key_expires(&redis, &pool).await;
 }
 
+/// A batch outlives the retry of its member, and so do its ancestors: with a short expiry, a
+/// retry due later used to find no batch, and the batch's callbacks never ran.
+#[tokio::test]
+async fn a_batch_outlives_the_retry_of_a_member() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let (p, c) = (bid(181), bid(182));
+    let mut parent = new_batch(&p);
+    parent.ttl_secs = 3_600;
+    let mut child = batch(CommitMode::New, &c, 1);
+    child.ttl_secs = 3_600;
+    let jobs = [
+        queued(2, &jid(1), "q1", &c),
+        queued(2, &jid(2), "q1", &c),
+        queued(2, &jid(3), "q1", &c),
+    ];
+    commit(&pool, "c1", &[parent, child], &jobs).await.unwrap();
+    #[allow(clippy::cast_precision_loss)]
+    let at = (redis_now(&pool).await + 3 * 3_600) as f64;
+    let retried = |jid: String, at: f64| {
+        let (pool, c) = (pool.clone(), c.clone());
+        async move {
+            let outcome = Outcome::Failed {
+                retry: Some(at),
+                summary: "{}".to_owned(),
+            };
+            scripts::account(&pool, &c, &jid, &outcome).await.unwrap()
+        }
+    };
+    // Due within the hour the batch has left: nothing to extend.
+    assert!(!retried(jid(1), at - 3.0 * 3_600.0).await.refreshed);
+    // Due in 3 hours: extended to an hour after it, once.
+    assert!(retried(jid(2), at).await.refreshed);
+    assert!(!retried(jid(3), at + 60.0).await.refreshed);
+    refresh_ancestors(&pool, &c).await;
+    let hours = 3_600_000;
+    for batch in [&c, &p] {
+        let left = pttl(&pool, &keys::batch(batch)).await;
+        assert!(left > 4 * hours - 60_000, "{batch}: {left} ms");
+    }
+    assert_every_key_expires(&redis, &pool).await;
+}
+
 /// batches-9: outbox entries that cannot be dispatched go behind the others: 100 of them (a
 /// full round) no longer keep maintenance from a batch fired after them.
 #[tokio::test]
@@ -1312,7 +1355,7 @@ async fn out_of_memory_refuses_commits_and_failures_but_lets_successes_finish() 
         &b,
         &jid(1),
         &Outcome::Failed {
-            retry: true,
+            retry: Some(0.0),
             summary: "{}".to_owned(),
         },
     )

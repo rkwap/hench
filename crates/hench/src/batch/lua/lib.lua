@@ -75,17 +75,20 @@ end
 -- (an hour at most) went by since the last refresh, as its remaining lifetime shows: every key
 -- gets `ttl` again (or more: the hash's remaining lifetime when a scheduled member made it
 -- longer), and the index its new expiry. So a batch expires between 3/4 of `ttl` and `ttl` after
--- its last activity (with the default 30 days: an hour at most before). A finished batch
--- (`finished_at`: its linger started) keeps its linger. `keys` lists the six keys of the batch
--- (hash first). Returns 1 when it refreshed (the caller then refreshes the ancestors with
--- BATCH_TOUCH, so that a parent never expires before its child), else 0.
-local function hb_touch(keys, index, bid, now)
+-- its last activity (with the default 30 days: an hour at most before), or after `run_at` (epoch
+-- seconds, or nil), when a member runs again: it never expires while that member waits. A
+-- finished batch (`finished_at`: its linger started) keeps its linger. `keys` lists the six keys
+-- of the batch (hash first). Returns 1 when it refreshed (the caller then refreshes the
+-- ancestors with BATCH_TOUCH, so that a parent never expires before its child), else 0.
+local function hb_touch(keys, index, bid, now, run_at)
   local hash = keys[1]
   local h = redis.call('HMGET', hash, 'ttl', 'finished_at')
   if not h[1] or h[2] then return 0 end
   local ttl = tonumber(h[1]) * 1000
+  local slack = math.min(3600000, math.floor(ttl / 4))
+  if run_at then ttl = math.max(ttl, math.floor(run_at * 1000) - now + ttl) end
   local left = redis.call('PTTL', hash)
-  if left >= ttl - math.min(3600000, math.floor(ttl / 4)) then return 0 end
+  if left >= ttl - slack then return 0 end
   ttl = math.max(ttl, left)
   for _, key in ipairs(keys) do redis.call('PEXPIRE', key, ttl) end
   redis.call('HSET', hash, 'touched_at', now)

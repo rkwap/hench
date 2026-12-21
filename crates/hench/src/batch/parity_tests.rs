@@ -506,7 +506,7 @@ async fn step(
         Op::Succeeded(b, j) | Op::Failed(b, j, _) | Op::Skipped(b, j, _) => {
             let outcome = match op {
                 Op::Failed(_, _, retry) => Outcome::Failed {
-                    retry: *retry,
+                    retry: retry.then_some(0.0),
                     summary: "{}".to_owned(),
                 },
                 Op::Skipped(_, _, cancelled) => Outcome::Skipped {

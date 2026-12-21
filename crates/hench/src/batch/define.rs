@@ -348,7 +348,8 @@ impl Batch {
     }
 
     /// Expiry of the unfinished batch after its last activity (default `batch_ttl`, 30 days;
-    /// from 1 hour to 365 days).
+    /// from 1 hour to 365 days). A member scheduled for later, or waiting for its retry, counts
+    /// as active until it runs.
     pub fn expires_in(mut self, ttl: Duration) -> Self {
         self.ttl = Some(ttl);
         self
