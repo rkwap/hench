@@ -27,7 +27,7 @@ use crate::extension::JobInfoRow;
 use crate::flash::{Notice, NoticeKind};
 use crate::form::{self, PostForm};
 use crate::format::{self, TimeView};
-use crate::params::{Query, query_string};
+use crate::params::{self, Query, query_string};
 use crate::strings::batches::{self as texts, Texts};
 use crate::strings::{EN, Strings, errors};
 use crate::templates::Layout;
@@ -130,8 +130,9 @@ pub(crate) struct BatchesPage {
     pub(crate) pager: Option<Pager>,
     pub(crate) filter_action: String,
     pub(crate) filter_value: String,
-    /// The `state` parameter of the page, carried by the filter form.
-    pub(crate) state: &'static str,
+    /// The state and the page size, which filtering and clearing the filter keep.
+    pub(crate) filter_fields: Vec<(&'static str, String)>,
+    pub(crate) clear_href: String,
     pub(crate) empty_text: &'static str,
 }
 
@@ -502,9 +503,10 @@ async fn render_list(ctx: &Ctx) -> WebResult<Response> {
         total: format::delimit(found.page.total),
         rows,
         pager,
+        filter_fields: params::filter_fields(&ctx.query),
+        clear_href: params::clear_href(&list_url, &ctx.query),
         filter_action: list_url,
         filter_value,
-        state,
         empty_text: if text.is_some() {
             texts::EN.no_matches
         } else if size > 0 {

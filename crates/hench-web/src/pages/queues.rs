@@ -160,10 +160,7 @@ async fn render_queue(ctx: &Ctx, name: &str) -> WebResult<Response> {
         filter_action: queue_url.clone(),
         filter_value: filter.unwrap_or_default(),
         filter_fields: params::filter_fields(&ctx.query),
-        clear_href: format!(
-            "{queue_url}{}",
-            params::carry(&ctx.query, &[("substr", ""), ("page", "")])
-        ),
+        clear_href: params::clear_href(&queue_url, &ctx.query),
         filter_summary,
         empty_text,
         queue_url,

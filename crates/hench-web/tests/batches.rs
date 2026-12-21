@@ -212,6 +212,15 @@ async fn lists_page_and_keep_their_state() {
     );
     let last = app.get("/batches?state=all&count=2&page=9").await;
     assert_eq!(last.count(".batch-bid"), 1, "past the end: the last page");
+    // The filter is the text: filtering again and clearing it keep the state and the page size.
+    let filtered = app.get("/batches?state=all&count=2&substr=batch").await;
+    let hidden = "form[role=search] input[type=hidden]";
+    assert_eq!(filtered.attrs(hidden, "name"), ["count", "state"]);
+    assert_eq!(filtered.attrs(hidden, "value"), ["2", "all"]);
+    let clear = filtered.attrs("form[role=search] a", "href");
+    assert_eq!(clear, ["/batches?count=2&state=all"]);
+    let cleared = app.get(&clear[0]).await;
+    assert_eq!(cleared.texts(".batches-states a[aria-current]"), ["All"]);
 }
 
 #[tokio::test]

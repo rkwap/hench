@@ -192,6 +192,9 @@ struct LocksPage {
     latest_href: String,
     list_url: String,
     filter_value: String,
+    /// The order and the page size, which filtering and clearing the filter keep.
+    filter_fields: Vec<(&'static str, String)>,
+    clear_href: String,
     filter_summary: Option<String>,
     /// What the page says when it has no rows.
     empty_text: &'static str,
@@ -256,6 +259,8 @@ async fn list_page(ctx: &Ctx) -> WebResult<Response> {
         rows: found.iter().map(|lock| LockRow::new(ctx, lock)).collect(),
         release_all: (filter.is_none() && total > 0).then(|| text::confirm_release_all(total)),
         filter_value: filter.unwrap_or_default(),
+        filter_fields: params::filter_fields(&ctx.query),
+        clear_href: params::clear_href(&list_url, &ctx.query),
         list_url,
         filter_summary,
         empty_text,
@@ -921,6 +926,17 @@ mod tests {
         assert_eq!(res.texts(".locks-table .job-class"), ["Report"]);
         let res = app.get("/locks?substr=default&direction=desc").await;
         assert_eq!(res.texts(".locks-table .job-class"), ["Report", "Sync"]);
+        // Filtering again and clearing the filter keep the order and the page size.
+        let res = app
+            .get("/locks?substr=default&direction=desc&count=50")
+            .await;
+        let hidden = ".filter-form input[type=hidden]";
+        assert_eq!(res.attrs(hidden, "name"), ["count", "direction"]);
+        assert_eq!(res.attrs(hidden, "value"), ["50", "desc"]);
+        assert_eq!(
+            res.attrs(".filter-form a", "href"),
+            ["/locks?count=50&direction=desc"]
+        );
         let res = app.get("/locks?substr=nothing").await;
         assert_eq!(res.texts(".empty"), [LOCKS.no_matches]);
         let long = "x".repeat(257);

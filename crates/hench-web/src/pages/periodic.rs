@@ -32,7 +32,7 @@ use crate::extension::JobInfoRow;
 use crate::flash::{Notice, NoticeKind};
 use crate::form::PostForm;
 use crate::format::{self, TimeView};
-use crate::params::Query;
+use crate::params::{self, Query};
 use crate::search::{self, Outcome, Pattern};
 use crate::strings::periodic::{self as text, PERIODIC, PeriodicStrings};
 use crate::strings::{self, EN, Strings, errors};
@@ -426,6 +426,9 @@ struct ListPage {
     banners: Vec<String>,
     list_url: String,
     filter_value: String,
+    /// The page size, which filtering and clearing the filter keep.
+    filter_fields: Vec<(&'static str, String)>,
+    clear_href: String,
     filter_summary: Option<String>,
     /// What the page says when it has no rows.
     empty_text: &'static str,
@@ -488,6 +491,8 @@ async fn list_page(ctx: &Ctx) -> WebResult<Response> {
             .map(|entry| ScheduleRow::new(ctx, entry, &fleet))
             .collect(),
         filter_value: filter.unwrap_or_default(),
+        filter_fields: params::filter_fields(&ctx.query),
+        clear_href: params::clear_href(&list_url, &ctx.query),
         list_url,
         filter_summary,
         empty_text,
@@ -1438,6 +1443,10 @@ mod tests {
         let res = app.get("/periodic?substr=nothing").await;
         assert_eq!(res.texts(".empty"), [PERIODIC.no_matches]);
         assert_eq!(res.attrs("#filter-input", "value"), ["nothing"]);
+        // Filtering again and clearing the filter keep the page size.
+        let res = app.get("/periodic?substr=Digest&count=50").await;
+        assert_eq!(res.attrs(".filter-form input[name=count]", "value"), ["50"]);
+        assert_eq!(res.attrs(".filter-form a", "href"), ["/periodic?count=50"]);
     }
 
     #[tokio::test]
