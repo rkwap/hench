@@ -2048,7 +2048,8 @@ the scripts that write its outcome, never by middleware around them.
 - **Testing.** Fake and inline clients enforce locks in a per-client `UniqueTable` (shared with
   clones and collecting clients), a Rust port of the scripts' decisions: duplicates `None`,
   `Start` released before `perform`, `Success`/`Start` released at success and at failure (no
-  retries in testing), `Expired` kept, interrupted jobs keep theirs, debounce replaces a
+  retries in testing), `Expired` kept, interrupted jobs keep theirs (released when client
+  middleware stops the push back) unless they gave it up, debounce replaces a
   captured scheduled job that is not a batch member (as in Redis, whatever shares its run time).
   `Testing::unique_jobs(bool)` (default on; `from_hench` copies the
   builder's switch); `Client::unique_holder::<J>`, `unique_holder_for`, `clear_unique_locks`. A
