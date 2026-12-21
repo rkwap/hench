@@ -870,7 +870,8 @@ returns the new level (units).
 #### 2.9.6 `USAGE`, `RESET`, `CLEAR_LINE`
 
 `USAGE` (read only; prototype `usage.lua`): used units and when the next unit frees (`c`: earliest lease
-end, a worst case), plus `HGETALL stats`. `RESET`: `DEL state stats`, `ZREM limits member` (API and
+end, a worst case; a window's units are counted by binary search, `O(log N)` `LINDEX` calls), plus
+`HGETALL stats`. `RESET`: `DEL state stats`, `ZREM limits member` (API and
 dashboard). `CLEAR_LINE`: `HDEL stats line`.
 
 #### 2.9.7 `FETCH_GATE` (phase 3; prototype `fetch_gate.lua`)

@@ -35,15 +35,23 @@ for i = 1, n do
     end
   elseif limit and period then
     if kind == 'w' then
-      local stamps = redis.call('LRANGE', state, 0, limit - 1)
-      local count = 0
-      for _, stamp in ipairs(stamps) do
-        if tonumber(stamp) > now - period then count = count + 1 end
+      -- The grants still in the window come first: a binary search finds how many without
+      -- reading them all (a window may hold as many as its limit).
+      local function in_window(at)
+        local stamp = redis.call('LINDEX', state, at)
+        return stamp and tonumber(stamp) > now - period and tonumber(stamp)
       end
-      used = tostring(count)
-      if count >= limit then
-        free_in = math.max(0, math.ceil(tonumber(stamps[limit]) + period - now))
+      local last = in_window(limit - 1)
+      if last then
+        used = tostring(limit)
+        free_in = math.max(0, math.ceil(last + period - now))
       else
+        local low, high = 0, math.min(limit - 1, redis.call('LLEN', state))
+        while low < high do
+          local middle = math.floor((low + high) / 2)
+          if in_window(middle) then low = middle + 1 else high = middle end
+        end
+        used = tostring(low)
         free_in = 0
       end
     elseif kind == 'b' then
