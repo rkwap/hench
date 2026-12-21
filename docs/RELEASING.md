@@ -4,18 +4,6 @@ The four crates share one version (`[workspace.package] version`) and are publis
 What crates.io and docs.rs show of a version (its README, its metadata, its documentation) is
 frozen once it is published, so every step before `cargo publish` matters.
 
-## Before the first release (0.1.0)
-
-These are settings of the GitHub repository, which no commit can make:
-
-1. Make `github.com/rkwap/hench` public: crates.io, docs.rs, the README and the documentation
-   link to it (the crates' `repository`, the crate table and the examples of the README, and
-   `docs/DESIGN.md` and `docs/design/*.md` from the rustdoc).
-2. Make the released code the default branch's: fast-forward `main` to the release commit
-   (`git push origin <commit>:main`; `main` holds only the initial commit, an ancestor of the
-   release branch) or make the release branch the default one, so that visitors of the
-   repository find the code.
-
 ## Every release
 
 1. Bump `[workspace.package] version` and the versions of the internal dependencies in
