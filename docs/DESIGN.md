@@ -2138,9 +2138,10 @@ Redis and fire the same way, from a leaderless poller in every worker.
   cron: an expression is fixed-time when none of its seconds, minutes and hours fields starts
   with `*` (cronie's `MIN_STAR`/`HR_STAR`: single values, lists, ranges); a fixed-time tick in a
   skipped interval (of up to two hours) runs right after the gap, in a repeated interval once;
-  ticks of fields starting with `*` follow real time. `croner` applies those rules to single
-  values only: for lists and ranges the wrapper drops the second pass of a fold and adds the
-  instant after a gap in which a skipped wall clock time matches. Searches cross whole skipped
+  ticks of fields starting with `*` follow real time. The wrapper applies those rules itself to
+  `croner`'s results: it drops the second pass of a fold and adds the instant after a gap in
+  which a skipped wall clock time matches (`croner` has rules for single values only, which also
+  run a time of the hour before a gap a second time after it). Searches cross whole skipped
   days (Pacific/Apia 2011; a failed search is tried again only past the zone's transitions);
   backward searches are checked against the forward sequence. `Periodic::every(name, interval)` ticks at whole multiples of the interval since the
   epoch, shifted by `offset` (1 s to 100 years, offset below the interval).

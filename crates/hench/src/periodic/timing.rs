@@ -8,12 +8,13 @@
 //! minutes and hours fields do not start with `*` (single values, lists, ranges: cronie's
 //! `MIN_STAR`/`HR_STAR` rule) — that falls in a skipped interval runs at the first instant after
 //! the gap, and once in a repeated interval (its first pass); ticks of fields starting with `*`
-//! (`*`, `*/15`) follow real time (none in a gap, both passes of a fold). `croner` applies the
-//! fixed-time rules to single values only: for lists and ranges this module applies them to
-//! `croner`'s real-time results (it drops the second pass of a fold, and adds the instant after
-//! a gap of up to two hours in which a skipped wall clock time matches). `croner` gives up on a
-//! gap longer than two hours (the whole day Pacific/Apia skipped on 2011-12-30):
-//! [`Timing::next_after`] then searches again from the end of the gap.
+//! (`*`, `*/15`) follow real time (none in a gap, both passes of a fold). This module applies the
+//! fixed-time rules to `croner`'s results: it drops the second pass of a fold, and adds the
+//! instant after a gap of up to two hours in which a skipped wall clock time matches. (`croner`
+//! has rules of its own, for single values only; they also run a time of the hour before a gap
+//! again right after it, which this module drops, and check the date of a gap up to midnight on
+//! the day after.) `croner` gives up on a gap longer than two hours (the whole day Pacific/Apia
+//! skipped on 2011-12-30): [`Timing::next_after`] then searches again from the end of the gap.
 
 use std::fmt;
 
@@ -83,9 +84,6 @@ pub(crate) struct CronTiming {
     zone: String,
     /// Fixed-time in Vixie cron's sense (see [`vixie_fixed_time`]).
     fixed: bool,
-    /// Fixed-time but not for `croner` (a list or a range): this wrapper applies the fixed-time
-    /// rules to `croner`'s real-time results.
-    emulated: bool,
 }
 
 impl fmt::Debug for Timing {
@@ -285,7 +283,6 @@ impl Timing {
         let expression = normalize_expression(expression);
         let cron = parse_cron(&expression)?;
         let fixed = vixie_fixed_time(&expression);
-        let emulated = fixed && cron.determine_job_type() != croner::JobType::FixedTime;
         let time_zone = zone(tz)?;
         // An expression that never ticks (an impossible date) is refused now rather than when
         // the poller finds no next tick, and cheaply: no date matches its day fields.
@@ -302,7 +299,6 @@ impl Timing {
             expression,
             zone: tz.to_owned(),
             fixed,
-            emulated,
         }));
         let now = now.as_second();
         timing.next_after(now).map_err(|error| {
@@ -510,10 +506,10 @@ impl CronTiming {
         Ok(timestamp(t)?.to_zoned(self.tz.clone()))
     }
 
-    /// The first tick strictly after `t`: `croner`'s, with the fixed-time rules applied to the
-    /// lists and ranges it treats as real time (see the module's documentation).
+    /// The first tick strictly after `t`: `croner`'s, with the fixed-time rules applied (see the
+    /// module's documentation).
     fn next_after(&self, t: i64) -> Result<i64, TimingError> {
-        if !self.emulated {
+        if !self.fixed {
             return self.next_by_croner(t);
         }
         let mut from = t;
@@ -522,6 +518,12 @@ impl CronTiming {
             // A skipped interval before it in which the expression matches runs at its end.
             if let Some(after_gap) = self.skipped_tick(from, candidate)? {
                 return Ok(after_gap);
+            }
+            // The end of a gap in which the expression does not match: not a tick, `croner`
+            // walked into the gap from the hour before.
+            if !self.matches(candidate)? {
+                from = candidate;
+                continue;
             }
             // The second pass of a repeated interval: a fixed-time tick ran in the first.
             match self.second_pass_end(candidate)? {
@@ -537,8 +539,12 @@ impl CronTiming {
         ))
     }
 
-    /// `croner`'s first tick strictly after `t` (fixed-time rules for single values only), with
-    /// the retries past long gaps.
+    /// Whether the wall clock at `t` matches the expression.
+    fn matches(&self, t: i64) -> Result<bool, TimingError> {
+        Ok(self.cron.is_time_matching(&self.zoned(t)?).unwrap_or(false))
+    }
+
+    /// `croner`'s first tick strictly after `t`, with the retries past long gaps.
     fn next_by_croner(&self, t: i64) -> Result<i64, TimingError> {
         let start = self.zoned(t)?;
         match self.cron.find_next_occurrence(&start, false) {
@@ -664,7 +670,7 @@ impl CronTiming {
             let first = self.next_after(candidate - 1)?;
             // With the fixed-time rules applied here, the forward sequence may also hold a tick
             // after the candidate (the end of a skipped interval): walk it.
-            if first == candidate && !self.emulated {
+            if first == candidate && !self.fixed {
                 return Ok(candidate);
             }
             if first <= t {
@@ -781,6 +787,7 @@ pub(crate) fn spoken_duration(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::civil::Weekday;
     use proptest::prelude::*;
 
     /// Epoch seconds of `text` (`2026-10-25T00:30:00Z`).
@@ -1311,7 +1318,7 @@ mod tests {
     /// over `[start, end]`: each instant whose wall clock `matches`, except in the second pass
     /// of a repeated interval, plus the first instant after a skipped interval (of at most two
     /// hours) in which a wall clock minute matches.
-    fn vixie(tz: &TimeZone, matches: fn(i8, i8) -> bool, start: i64, end: i64) -> Vec<i64> {
+    fn vixie(tz: &TimeZone, matches: fn(&Zoned) -> bool, start: i64, end: i64) -> Vec<i64> {
         let mut runs = Vec::new();
         for t in (start..=end).step_by(60) {
             let zoned = Timestamp::from_second(t).unwrap().to_zoned(tz.clone());
@@ -1319,7 +1326,7 @@ mod tests {
                 tz.to_ambiguous_timestamp(zoned.datetime()).offset(),
                 jiff::tz::AmbiguousOffset::Fold { after, .. } if after == zoned.offset()
             );
-            if !later_pass && matches(zoned.hour(), zoned.minute()) {
+            if !later_pass && matches(&zoned) {
                 runs.push(t);
             }
         }
@@ -1336,7 +1343,7 @@ mod tests {
             let clock = TimeZone::fixed(before);
             let in_gap = (g..g + skipped).step_by(60).any(|x| {
                 let wall = Timestamp::from_second(x).unwrap().to_zoned(clock.clone());
-                matches(wall.hour(), wall.minute())
+                matches(&wall)
             });
             if in_gap {
                 runs.push(g);
@@ -1347,59 +1354,100 @@ mod tests {
         runs
     }
 
-    /// Lists and ranges against a brute-force model of Vixie cron, minute by minute, around each
-    /// DST change of 2026 in several zones.
+    /// Fixed-time expressions (single values, lists and ranges) against a brute-force model of
+    /// Vixie cron, minute by minute, around DST changes of 2026 in several zones.
     #[test]
-    fn lists_and_ranges_match_vixie_cron_minute_by_minute() {
-        type Case = (&'static str, &'static str, &'static str, fn(i8, i8) -> bool);
-        let cases: [Case; 8] = [
+    fn fixed_times_match_vixie_cron_minute_by_minute() {
+        type Case = (&'static str, &'static str, &'static str, fn(&Zoned) -> bool);
+        let cases: [Case; 16] = [
+            // Single values: in the gap, in the hour before it (once, not again after the gap)
+            // and in the repeated hour.
+            ("30 2 * * *", "Europe/Paris", "2026-03-28T00:00:00Z", |t| {
+                (t.hour(), t.minute()) == (2, 30)
+            }),
+            ("30 1 * * *", "Europe/Paris", "2026-03-28T00:00:00Z", |t| {
+                (t.hour(), t.minute()) == (1, 30)
+            }),
+            (
+                "0 1 * * *",
+                "America/New_York",
+                "2026-03-07T00:00:00Z",
+                |t| (t.hour(), t.minute()) == (1, 0),
+            ),
+            ("@daily", "Europe/London", "2026-03-28T00:00:00Z", |t| {
+                (t.hour(), t.minute()) == (0, 0)
+            }),
+            ("0 1 * * *", "Europe/London", "2026-10-24T00:00:00Z", |t| {
+                (t.hour(), t.minute()) == (1, 0)
+            }),
+            // The day before a gap at midnight.
+            (
+                "0 23 * * *",
+                "America/Havana",
+                "2026-03-07T00:00:00Z",
+                |t| (t.hour(), t.minute()) == (23, 0),
+            ),
+            // A gap up to midnight: the skipped time is Saturday's, the run on Sunday at 00:00.
+            (
+                "30 23 * * SAT",
+                "America/Nuuk",
+                "2026-03-28T00:00:00Z",
+                |t| (t.hour(), t.minute()) == (23, 30) && t.weekday() == Weekday::Saturday,
+            ),
+            (
+                "30 23 * * SUN",
+                "America/Nuuk",
+                "2026-03-28T00:00:00Z",
+                |t| (t.hour(), t.minute()) == (23, 30) && t.weekday() == Weekday::Sunday,
+            ),
+            // Lists and ranges.
             (
                 "30 1,13 * * *",
                 "Europe/London",
                 "2026-03-28T00:00:00Z",
-                |h, m| (h == 1 || h == 13) && m == 30,
+                |t| matches!(t.hour(), 1 | 13) && t.minute() == 30,
             ),
             (
                 "30 1,13 * * *",
                 "Europe/London",
                 "2026-10-24T00:00:00Z",
-                |h, m| (h == 1 || h == 13) && m == 30,
+                |t| matches!(t.hour(), 1 | 13) && t.minute() == 30,
             ),
             (
                 "0,20,40 2-3 * * *",
                 "Europe/Paris",
                 "2026-03-28T00:00:00Z",
-                |h, m| (2..=3).contains(&h) && m % 20 == 0,
+                |t| matches!(t.hour(), 2 | 3) && t.minute() % 20 == 0,
             ),
             (
                 "0,20,40 2-3 * * *",
                 "Europe/Paris",
                 "2026-10-24T00:00:00Z",
-                |h, m| (2..=3).contains(&h) && m % 20 == 0,
+                |t| matches!(t.hour(), 2 | 3) && t.minute() % 20 == 0,
             ),
             (
                 "0 2,14 * * *",
                 "America/New_York",
                 "2026-03-07T00:00:00Z",
-                |h, m| (h == 2 || h == 14) && m == 0,
+                |t| matches!(t.hour(), 2 | 14) && t.minute() == 0,
             ),
             (
                 "15 0-1 * * *",
                 "America/New_York",
                 "2026-10-31T00:00:00Z",
-                |h, m| h <= 1 && m == 15,
+                |t| t.hour() <= 1 && t.minute() == 15,
             ),
             (
                 "0,45 0 * * *",
                 "America/Santiago",
                 "2026-09-05T00:00:00Z",
-                |h, m| h == 0 && (m == 0 || m == 45),
+                |t| t.hour() == 0 && matches!(t.minute(), 0 | 45),
             ),
             (
                 "10,50 2 * * *",
                 "Australia/Lord_Howe",
                 "2026-10-03T00:00:00Z",
-                |h, m| h == 2 && (m == 10 || m == 50),
+                |t| t.hour() == 2 && matches!(t.minute(), 10 | 50),
             ),
         ];
         for (expression, zone, from, matches) in cases {
