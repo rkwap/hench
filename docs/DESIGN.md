@@ -2042,8 +2042,9 @@ the scripts that write its outcome, never by middleware around them.
   stops (the job is deleted); `SortedEntry::reschedule` of a scheduled or retrying job holding
   its lock extends the lock to `for` beyond the new time (`RESCORE_UNIQUE`: never shortened,
   never taken back once lapsed, `at` recorded in the schedule so that a debounce push finds the
-  job); retries, moves to queues and `clear` leave locks alone (round 3: drops kept locks and
-  reschedules let them lapse before the job ran, unique-2 and unique-5).
+  job), and so does a move (the scheduler's or the API's) that client middleware postpones to a
+  later time; retries, moves to queues and `clear` leave locks alone (round 3: drops kept locks
+  and reschedules let them lapse before the job ran, unique-2 and unique-5).
 - **Testing.** Fake and inline clients enforce locks in a per-client `UniqueTable` (shared with
   clones and collecting clients), a Rust port of the scripts' decisions: duplicates `None`,
   `Start` released before `perform`, `Success`/`Start` released at success and at failure (no

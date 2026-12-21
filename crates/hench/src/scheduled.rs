@@ -49,8 +49,8 @@ use ::redis::Script;
 use futures::FutureExt;
 
 use crate::api::{
-    MOVE_OUT, MOVE_TO_MORGUE, cleanup_processes, live_process_count, lock_to_extend,
-    rescore_holding,
+    MOVE_OUT, MOVE_TO_MORGUE, cleanup_processes, hold_postponed, live_process_count,
+    lock_to_extend, rescore_holding,
 };
 use crate::batch::api::{Removal, after_removal, before_removal};
 use crate::client::Stored;
@@ -489,6 +489,9 @@ async fn move_out(
                 .await
         })
         .await?;
+    if let Some(Stored::Scheduled { at, json }) = stored {
+        hold_postponed(redis, *at, json).await;
+    }
     Ok(match moved {
         0 => Moved::Gone,
         _ if stored.is_none() => Moved::Halted,

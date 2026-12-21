@@ -916,7 +916,8 @@ impl UniqueLocks {
   none in `retry`. A lapsed lock is not taken back (another push may already have been accepted) and
   another job's lock is left alone. The scheduler defers a due job whose push failed with the same
   script (round 3: both used to move the job past its lock's expiry, so a duplicate was accepted
-  while the job still waited; unique-5).
+  while the job still waited; unique-5), and a move that client middleware postpones (`at` set in the
+  future: the job goes to `schedule`) is followed by it, for the job's new member.
 
 ### 2.12 Testing modes
 
