@@ -344,6 +344,8 @@
     var labels = [];
     var axisLabels = [];
     var values = { processed: [], failed: [] };
+    // The counters of the refresh before; none after a pause (a hidden tab, failing refreshes):
+    // the jobs of all that time are not those of one refresh.
     var previous = null;
     var timer = null;
 
@@ -381,6 +383,7 @@
 
     function poll() {
       if (document.hidden) {
+        previous = null;
         schedule();
         return;
       }
@@ -440,6 +443,7 @@
           shared.setClock(Date.parse(data.server_time));
         })
         .catch(function () {
+          previous = null;
           figure.classList.add("is-stale");
           if (chart.note && !labels.length) {
             chart.note.textContent = errorText;
