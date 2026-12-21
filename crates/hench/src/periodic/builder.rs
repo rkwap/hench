@@ -467,7 +467,10 @@ impl Periodic {
         let mut job = JobPayload::new(self.class.clone(), args);
         self.options.apply_overrides(&mut job);
         if let Some(class_options) = &self.class_options {
-            class_options.apply_defaults(&mut job);
+            class_options
+                .clone()
+                .beneath(&self.options)
+                .apply_defaults(&mut job);
         }
         if let Some(UniqueOption::Enabled(unique)) = &mut job.unique
             && unique.key.is_none()
@@ -680,8 +683,15 @@ mod tests {
         // Not unique and not throttled: no key.
         let plain = Periodic::cron("rollup", "5 * * * *")
             .job::<Rollup>((3, "acme".to_owned()))
-            .options(&JobOptions::new().not_unique().no_throttle());
+            .options(
+                &JobOptions::new()
+                    .not_unique()
+                    .no_throttle()
+                    .tags(Vec::<String>::new()),
+            );
         let stored = template(&plain);
+        // Explicitly no tags: not the job type's.
+        assert!(stored.get("tags").is_none(), "{stored}");
         assert!(stored["unique"].get("key").is_none(), "{stored}");
         assert!(stored["throttle"].get("key").is_none(), "{stored}");
     }

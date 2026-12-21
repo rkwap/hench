@@ -917,7 +917,7 @@ impl<J: Job> JobSetter<J> {
         self
     }
 
-    /// Sets the tags.
+    /// Sets the tags; none (`[]`) clears the job type's.
     #[must_use]
     pub fn tags<I, S>(mut self, tags: I) -> Self
     where
@@ -1088,7 +1088,7 @@ impl<J: Job> JobSetter<J> {
         let values = args_to_values(J::NAME, &args)?;
         let mut payload = self.payload(values, now_secs_f64())?;
         self.typed_keys(client, &args).apply(&mut payload);
-        client.push_typed(payload, &J::options()).await
+        client.push_typed(payload, &self.type_options()).await
     }
 
     /// Pushes the job like [`perform_async`](Self::perform_async) and says what happened: pushed,
@@ -1100,7 +1100,9 @@ impl<J: Job> JobSetter<J> {
         let values = args_to_values(J::NAME, &args)?;
         let mut payload = self.payload(values, now_secs_f64())?;
         self.typed_keys(client, &args).apply(&mut payload);
-        client.push_typed_outcome(payload, &J::options()).await
+        client
+            .push_typed_outcome(payload, &self.type_options())
+            .await
     }
 
     /// Pushes one job per element of `args` like [`perform_bulk`](Self::perform_bulk), with
@@ -1111,7 +1113,9 @@ impl<J: Job> JobSetter<J> {
         args: Vec<J::Args>,
     ) -> Result<Vec<PushOutcome>> {
         let bulk = self.bulk(client, &args)?;
-        client.push_bulk_typed_outcomes(bulk, &J::options()).await
+        client
+            .push_bulk_typed_outcomes(bulk, &self.type_options())
+            .await
     }
 
     /// The keys [`Job::unique_key`] and [`Job::throttle_key`] give `args`, when the merged
@@ -1188,7 +1192,7 @@ impl<J: Job> JobSetter<J> {
         args: Vec<J::Args>,
     ) -> Result<Vec<Option<String>>> {
         let bulk = self.bulk(client, &args)?;
-        client.push_bulk_typed(bulk, &J::options()).await
+        client.push_bulk_typed(bulk, &self.type_options()).await
     }
 
     /// Pushes one job per `(args, time)` pair, each scheduled at its own time (a time that is
@@ -1226,7 +1230,7 @@ impl<J: Job> JobSetter<J> {
         if keys.iter().any(|keys| !keys.is_empty()) {
             bulk.keys = keys;
         }
-        client.push_bulk_typed(bulk, &J::options()).await
+        client.push_bulk_typed(bulk, &self.type_options()).await
     }
 
     /// Runs `job` in this process, see [`JobExt::perform_inline`]. The payload the job sees
@@ -1235,7 +1239,7 @@ impl<J: Job> JobSetter<J> {
         let client = Client::fake();
         let values = args_to_values(J::NAME, &args)?;
         let payload = self.payload(values, now_secs_f64())?;
-        let payload = client.normalize(payload, Some(&J::options()))?;
+        let payload = client.normalize(payload, Some(&self.type_options()))?;
         let payload = JobPayload::from_json(&payload.to_json()?)?;
         let args = payload.args.clone();
         let ctx = JobContext::new(payload, client);
@@ -1250,6 +1254,11 @@ impl<J: Job> JobSetter<J> {
             )),
             result => result,
         }
+    }
+
+    /// The job type's options, for what this setter leaves unset.
+    fn type_options(&self) -> JobOptions {
+        J::options().beneath(&self.options)
     }
 
     /// Builds the payload for a push made at `now` (explicit options only; the client adds
