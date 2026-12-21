@@ -171,7 +171,8 @@ async fn render_queue(ctx: &Ctx, name: &str) -> WebResult<Response> {
 }
 
 /// `POST /queues/{name}`: `pause`, `unpause` or `delete` (the whole queue). Pausing and
-/// resuming go back to the page the form was on (`return_to=queue`: the queue's page),
+/// resuming go back to the page the form was on (`return_to=queue`: the queue's page, with its
+/// order and filter),
 /// deleting to the queue list.
 pub(crate) async fn action(
     ctx: Ctx,
@@ -185,9 +186,8 @@ pub(crate) async fn action(
 async fn act(ctx: &Ctx, name: &str, form: &PostForm) -> WebResult<Response> {
     let name = checked_name(name)?;
     let queue = ctx.web.api().queue(name);
-    let queue_page = ctx.url(&format!("/queues/{}", segment(name)));
     let back = if form.get("return_to") == Some("queue") {
-        queue_page
+        ctx.back_to(&format!("/queues/{}", segment(name)))
     } else {
         ctx.url("/queues")
     };
