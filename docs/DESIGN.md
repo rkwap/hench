@@ -1411,8 +1411,9 @@ and the message), so a `retry: false` batch member's failure summary names its e
   microseconds, an absurd retry delay) show their relative wording with `Unix time N` as the
   absolute time and no `datetime` attribute, instead of failing the page. List pages have a
   "Live" switch (remembered) that re-fetches the page every poll interval and swaps the
-  content, skipped while the viewer has a selection, an open detail or the keyboard focus on
-  anything in the content (a field, a link, a button: the swap would destroy it).
+  content (wide tables stay scrolled where they were), skipped while the viewer has ticked rows,
+  selected text, an open detail or the keyboard focus on anything in the content (a field, a
+  link, a button: the swap would destroy it).
 - **Metrics pages** (`hench::metrics::Query`). `/metrics`: the period selector (segmented
   links) and the class filter (case-insensitive substring) in one row; a summary (`N job
   classes ran in the last hour.`); a line chart of the execution time (seconds) of each class

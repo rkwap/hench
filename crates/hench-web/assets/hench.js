@@ -226,16 +226,31 @@
     return isFinite(fallback) && fallback >= 1000 ? fallback : 5000;
   }
 
-  // Refreshing would throw away what the viewer is doing: a selection, an open detail, or
-  // the keyboard focus on anything in the content (a field, a link, a button), which the swap
+  // Refreshing would throw away what the viewer is doing: ticked rows, an open detail, text
+  // being selected (to copy a jid), or the keyboard focus on anything in the content (a field, a link, a button), which the swap
   // would destroy, sending the focus back to the top of the page. (The content itself takes
   // the focus on a click outside its controls: that does not count.)
   function viewerIsBusy(main) {
     if (main.querySelector("[data-check-item]:checked, details[open]")) {
       return true;
     }
+    var selection = window.getSelection();
+    if (selection && !selection.isCollapsed && main.contains(selection.anchorNode)) {
+      return true;
+    }
     var active = document.activeElement;
     return !!(active && active !== main && main.contains(active));
+  }
+
+  // Replaces the children of `main`; wide tables stay scrolled sideways where they were.
+  function swap(main, nodes) {
+    var scrolled = Array.prototype.map.call(main.querySelectorAll(".table-wrap"), function (wrap) {
+      return wrap.scrollLeft;
+    });
+    main.replaceChildren.apply(main, nodes);
+    Array.prototype.forEach.call(main.querySelectorAll(".table-wrap"), function (wrap, index) {
+      wrap.scrollLeft = scrolled[index] || 0;
+    });
   }
 
   function setupLive() {
@@ -276,7 +291,7 @@
           var nodes = Array.prototype.map.call(content.childNodes, function (node) {
             return document.importNode(node, true);
           });
-          main.replaceChildren.apply(main, nodes);
+          swap(main, nodes);
           if (fresh.title) {
             document.title = fresh.title;
           }
