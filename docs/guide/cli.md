@@ -55,8 +55,8 @@ read-only server refuses every change. Requests are read strictly (an unknown fi
 body or in `unique`, or an unknown
 `unique.until` is a `422`), and every error is JSON, `{"error": "..."}`, missing credentials
 (`401`), unknown routes (`404`) and methods (`405`) included; only the `403` for a host name the
-server does not answer for (below) is plain text. `GET /healthz` answers `ok` while Redis does (`503` within a
-second otherwise). The
+server does not answer for (below) is plain text. `GET /healthz` answers `ok` while Redis does
+(`503` within a second otherwise). The
 server refuses to expose the API on a public address without credentials. Without
 credentials it also answers only requests addressed to `localhost` or an IP address: a web
 page on another site could otherwise point its own host name at your machine (DNS rebinding)
