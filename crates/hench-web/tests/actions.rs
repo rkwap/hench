@@ -96,6 +96,19 @@ async fn queues_can_be_deleted_paused_and_resumed() {
         .await;
     assert_eq!(res.location(), "/queues/foo");
     assert!(!app.api.queue("foo").is_paused().await.unwrap());
+    // As the viewer had it: order, page size and filter.
+    let request = post_request(
+        "/queues/foo",
+        &[("unpause", "1"), ("return_to", "queue")],
+        TOKEN,
+        TOKEN,
+    );
+    let page = "http://localhost/queues/foo?direction=asc&count=50&substr=x";
+    let request = from_page(request, page);
+    assert_eq!(
+        app.send(request).await.location(),
+        "/queues/foo?count=50&direction=asc&substr=x"
+    );
 
     let res = app
         .post("/queues/foo", &[("delete", "1"), ("return_to", "queue")])
