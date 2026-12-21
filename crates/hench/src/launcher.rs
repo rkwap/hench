@@ -606,10 +606,9 @@ impl Hench {
         if let Some(notifier) = engine.notifier.clone()
             && let Some(interval) = notifier.keep_alive_interval()
         {
-            background.spawn(
-                &engine,
-                keep_watchdog_alive(engine.background.clone(), notifier, interval),
-            );
+            // Not one of the background tasks, which stop before the last steps of the shutdown.
+            let keep_alive = keep_watchdog_alive(engine.done.clone(), notifier, interval);
+            engine.track(tokio::spawn(keep_alive).abort_handle());
         }
         if config.fetch == FetchStrategy::Reliable {
             background.spawn(&engine, recover_orphans(engine.clone(), fetcher.clone()));
@@ -1233,15 +1232,15 @@ async fn refresh_liveness(
 }
 
 /// Sends systemd watchdog keep-alives every `interval` (half the watchdog timeout) until the
-/// end of the shutdown, whatever the heartbeat is doing: a beat can wait on Redis or on
-/// lifecycle callbacks, but as long as the runtime runs tasks the process is alive, and if it
-/// stops running them systemd restarts the process.
-async fn keep_watchdog_alive(stop: CancellationToken, notifier: Notifier, interval: Duration) {
+/// end of the shutdown (`done`: the `exit` callbacks included), whatever the heartbeat is
+/// doing: a beat can wait on Redis or on lifecycle callbacks, but as long as the runtime runs
+/// tasks the process is alive, and if it stops running them systemd restarts the process.
+async fn keep_watchdog_alive(done: CancellationToken, notifier: Notifier, interval: Duration) {
     let mut ticker = tokio::time::interval_at(later(interval), interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            () = stop.cancelled() => return,
+            () = done.cancelled() => return,
             _ = ticker.tick() => notifier.send_quietly("WATCHDOG=1"),
         }
     }

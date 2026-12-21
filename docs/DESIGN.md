@@ -1843,8 +1843,9 @@ headings below and its STATUS lines under its section.
   `sidekiq` binary too. Notifications: `READY=1` + `STATUS=processing jobs: B of C busy` once
   the process is registered and everything is spawned; `STATUS` on every beat (`quiet: …` /
   `stopping: …` variants) and on quiet; `STOPPING=1` + `STATUS=stopping: waiting up to Ns …`
-  when the shutdown starts. Under a watchdog a background task of its own sends `WATCHDOG=1`
-  every half watchdog timeout until the end of the shutdown, whatever the heartbeat is doing
+  when the shutdown starts. Under a watchdog a task of its own sends `WATCHDOG=1` every half
+  watchdog timeout until the end of the shutdown (after the last Redis cleanups and the `exit`
+  callbacks, which run once the background tasks have stopped), whatever the heartbeat is doing
   (a beat waits up to the Redis timeouts for each of its commands, and for the `beat`
   callbacks): keep-alives reflect that the runtime runs tasks, not that Redis answers; beats
   add `WATCHDOG=1` to their `STATUS`. Send failures are logged at debug level, never fatal.
