@@ -229,21 +229,10 @@ fn captured_as_scheduled(client: &Client, class: &str, jid: &str) -> bool {
 }
 
 /// Removes the captured job `jid` of `class` from a fake client (the holder a debounce push
-/// replaced). The fake store has no removal by jid, so the other captured jobs of the class are
-/// captured again, in their order (non-scheduled ones get a fresh `enqueued_at`).
+/// replaced).
 fn remove_captured(client: &Client, class: &str, jid: &str) {
-    let ClientMode::Fake(store) = client.mode() else {
-        return;
-    };
-    let kept: Vec<JobPayload> = client
-        .jobs_for(class)
-        .into_iter()
-        .filter(|job| job.jid != jid)
-        .collect();
-    client.clear_for(class);
-    // `fake_push` never waits: it completes on its first poll.
-    if let Err(error) = futures::executor::block_on(crate::testing::fake_push(store, kept)) {
-        tracing::warn!(%error, class, "could not keep the jobs captured beside a replaced job");
+    if let ClientMode::Fake(store) = client.mode() {
+        store.remove(class, jid);
     }
 }
 
