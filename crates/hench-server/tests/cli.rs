@@ -176,6 +176,17 @@ fn web_arguments_are_parsed_and_validated() {
         panic!("not web")
     };
     assert!(ServerConfig::from_args(&half).is_err());
+    // A user name with a colon could never log in; a password may have some.
+    let Command::Web(colon) = parse(&["web", "--username", "a:b", "--password", "c"])
+        .unwrap()
+        .command
+    else {
+        panic!("not web")
+    };
+    let error = ServerConfig::from_args(&colon).unwrap_err().to_string();
+    assert!(error.contains("--username must not contain"), "{error}");
+    let colon = config_of(&["web", "--username", "a", "--password", "b:c"]);
+    assert!(colon.credentials.is_some());
     // Defaults.
     let Command::Web(defaults) = parse(&["web"]).unwrap().command else {
         panic!("not web")

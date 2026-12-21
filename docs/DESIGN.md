@@ -1556,7 +1556,8 @@ and the message), so a `retry: false` batch member's failure summary names its e
   `WWW-Authenticate` challenge): credentials are reduced to 128-bit keyed (SipHash, random keys
   per process) digests and compared in constant time, never stored in the clear. The server
   refuses to start with `--api` on a non-loopback address without credentials, and warns when
-  the dashboard alone is exposed that way; a username needs a password. **Host names** (DNS
+  the dashboard alone is exposed that way; a username needs a password and holds no `:` (Basic
+  authentication could not carry it). **Host names** (DNS
   rebinding: a page on a host name its author re-points at `127.0.0.1` passes every same-origin
   check, since its `Origin` is the `Host` it sends): without credentials the dashboard and the
   API answer only requests whose `Host` (else the URI's authority; none: HTTP/1.0, served) is

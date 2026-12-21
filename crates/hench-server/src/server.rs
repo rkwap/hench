@@ -56,12 +56,12 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// Validates the command-line arguments: a user name needs a password (and the other
-    /// way around), the JSON API, which can push jobs, is only served without credentials on
-    /// a loopback address, and the prefix is a path other than the health check's. Without
-    /// credentials only `localhost`, IP addresses and the `--allowed-host` names are served
-    /// (DNS rebinding); with credentials, every name unless `--allowed-host` lists some. The
-    /// limits are the defaults ([`Limits::DEFAULT`]) with `--max-connections`.
+    /// Validates the command-line arguments: a user name (without `:`) needs a password (and
+    /// the other way around), the JSON API, which can push jobs, is only served without
+    /// credentials on a loopback address, and the prefix is a path other than the health
+    /// check's. Without credentials only `localhost`, IP addresses and the `--allowed-host`
+    /// names are served (DNS rebinding); with credentials, every name unless `--allowed-host`
+    /// lists some. The limits are the defaults ([`Limits::DEFAULT`]) with `--max-connections`.
     pub fn from_args(args: &WebArgs) -> anyhow::Result<Self> {
         // Checked again for arguments built in code rather than parsed.
         let prefix = cli::parse_prefix(&args.prefix).map_err(anyhow::Error::msg)?;
@@ -69,6 +69,10 @@ impl ServerConfig {
             (Some(username), Some(password)) => {
                 if username.is_empty() || password.is_empty() {
                     bail!("--username and --password must not be empty");
+                }
+                // Basic authentication sends `username:password`, split at the first colon.
+                if username.contains(':') {
+                    bail!("--username must not contain `:` (no browser or client could log in)");
                 }
                 Some(Credentials::new(username, password))
             }
