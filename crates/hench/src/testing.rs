@@ -94,6 +94,7 @@ use crate::payload::{JobPayload, now_millis, now_secs_f64};
 use crate::pro::{Classified, Fetched, Gate};
 use crate::redis::RedisPool;
 use crate::retry::Verdict;
+use crate::unique::engine::continuation;
 
 /// Configuration of the testing clients: which jobs they can run, the server middleware
 /// and data jobs see, and the client middleware and default options of pushes.
@@ -563,7 +564,8 @@ impl Executor {
             }
             let ctx = JobContext::new(job.clone(), client.clone())
                 .with_data(Arc::clone(&self.data))
-                .with_max_iteration_runtime(self.max_iteration_runtime);
+                .with_max_iteration_runtime(self.max_iteration_runtime)
+                .with_early_release(state.early_release.clone());
             let span = job_span(&job);
             // The workers' execution path: server middleware, then the job, panics caught.
             let result = execute_job(&self.server_middleware, &ctx, &mut job, Some(erased))
@@ -607,18 +609,19 @@ impl Executor {
                 return Err(Error::Job(error));
             }
             outcome(client, &state, &Classified::Interrupted);
-            if !client.is_inline() {
-                // Boxed: `push` can lead back here (through an inline delivery), so the
-                // future's type is recursive.
-                let pushed = Box::pin(client.push(fetched.clone())).await;
-                return pushed_back(client, &state, &fetched, pushed).map(|_| Ran::Done);
-            }
-            // What the push would deliver (`None`: client middleware stopped it), run by the
-            // next turn of the loop as freshly enqueued.
+            // What the push back delivers (`None`: client middleware stopped it).
+            let fetched = continuation(&state, fetched);
             let pushed = client.prepare_repush(fetched.clone()).await;
             let Some(pushed) = pushed_back(client, &state, &fetched, pushed)? else {
                 return Ok(Ran::Done);
             };
+            if !client.is_inline() {
+                // Boxed: `raw_push` can lead back here (through an inline delivery), so the
+                // future's type is recursive.
+                let captured = Box::pin(client.raw_push(vec![pushed])).await;
+                return captured.map(|_| Ran::Done);
+            }
+            // Run by the next turn of the loop as freshly enqueued.
             job = round_trip(&pushed)?;
             job.enqueued_at = None;
             erased = self.job(&job.class)?;
@@ -664,8 +667,9 @@ impl Executor {
         budget: Option<u32>,
         throttled: bool,
     ) -> Result<Ran> {
+        let copy = continuation(state, fetched.clone());
         let parked =
-            crate::limit::memory::park(fetched, &reschedule, budget, now_secs_f64(), now_millis());
+            crate::limit::memory::park(&copy, &reschedule, budget, now_secs_f64(), now_millis());
         match parked {
             Parked::Again(job) => {
                 let classified = if throttled {

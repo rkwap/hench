@@ -187,8 +187,10 @@ fn admit_one(
     state.forget_expired(&lock.digest, now);
     if state.pushing_back.remove(&lock.jid) {
         // An interrupted job pushed back: written whatever the lock, which it holds or takes
-        // back if free (PUSH_BACK_UNIQUE).
-        state.hold(&lock, ttl, scheduled_at, now);
+        // back if free (PUSH_BACK_UNIQUE; an `expired` lock is left as it is).
+        if lock.follows_the_job() {
+            state.hold(&lock, ttl, scheduled_at, now);
+        }
         return PushResult::Pushed;
     }
     let holder = match state.locks.get(&lock.digest) {
@@ -241,27 +243,33 @@ fn remove_captured(client: &Client, class: &str, jid: &str) {
 
 /// Releases or keeps the in-memory lock of a job the testing executor ran (the job as fetched),
 /// after the batch table's accounting (the processor's order). Testing clients do not retry: a
-/// failed job is gone, and so is its lock.
+/// failed job is gone, and so is its lock. A job that gave its lock up does no lock work.
 pub(crate) fn after(client: &Client, fetched: &Fetched, classified: &Classified) {
     let Some(lock) = &fetched.lock else {
         return;
     };
-    if !lock.follows_the_job() {
+    if fetched.early_release.released() {
         return;
     }
     let table = &client.tables().unique;
+    if client.is_fake() {
+        // A fake client captures an interrupted job again through a push: let it in.
+        let mut state = table.state();
+        if matches!(classified, Classified::Interrupted) {
+            state.pushing_back.insert(lock.jid.clone());
+        } else {
+            state.pushing_back.remove(&lock.jid);
+        }
+    }
+    if !lock.follows_the_job() {
+        return;
+    }
     match classified {
         Classified::Success | Classified::Skipped | Classified::Failure(_) => {
             table.release(lock);
         }
         Classified::Interrupted => {
-            let now = Instant::now();
-            let mut state = table.state();
-            state.hold(lock, lock.ttl, None, now);
-            if client.is_fake() {
-                // A fake client captures it again through a push: let it in.
-                state.pushing_back.insert(lock.jid.clone());
-            }
+            table.state().hold(lock, lock.ttl, None, Instant::now());
         }
         Classified::OverLimit(reschedule) | Classified::Throttled(reschedule) => {
             // Kept captured, parked until its slot: the lock stays, like PUSH_BACK_UNIQUE.
