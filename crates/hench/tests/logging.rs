@@ -595,3 +595,85 @@ fn worker_settings_and_their_warnings_are_logged() {
         "{warning}"
     );
 }
+
+/// Client middleware that fails while it is broken.
+#[cfg(feature = "periodic")]
+struct Breakable(Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(feature = "periodic")]
+#[async_trait]
+impl ClientMiddleware for Breakable {
+    async fn call(
+        &self,
+        job: JobPayload,
+        _redis: &RedisPool,
+        next: ClientNext<'_>,
+    ) -> hench::Result<Option<JobPayload>> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::Job(JobError::msg("middleware down")));
+        }
+        next.run(job).await
+    }
+}
+
+/// A periodic schedule that client middleware keeps failing is one episode: the polls between
+/// its tries, which find nothing due, do not log that enqueueing works again.
+#[cfg(feature = "periodic")]
+#[tokio::test]
+async fn a_failing_periodic_schedule_is_not_said_to_work_again_between_its_tries() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, SystemTime};
+
+    use hench::periodic::ManualClock;
+
+    const RECOVERED: &str = "enqueueing periodic jobs works again";
+    logs();
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let clock = ManualClock::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_793_613_630));
+    let broken = Arc::new(AtomicBool::new(true));
+    let errors = Errors::default();
+    let hench = redis
+        .builder()
+        .await
+        .queues(["nothing-here"])
+        .data(clock.clone())
+        // Nothing but a success ends the episode during the test.
+        .periodic_lease(Duration::from_secs(600))
+        .periodic(
+            Periodic::every("breakable", Duration::from_secs(60))
+                .class("Report", vec![])
+                .queue("out"),
+        )
+        .client_middleware(Breakable(broken.clone()))
+        .error_handler(errors.handler())
+        .build()
+        .await
+        .unwrap();
+    let launcher = hench.start().await.unwrap();
+    let key = hench::keys::periodic("breakable");
+    wait_for("registered", WAIT, || async {
+        hgetall(&pool, &key).await.contains_key("next")
+    })
+    .await;
+    clock.advance(Duration::from_secs(60));
+    wait_for("the failure reported", WAIT, || async {
+        !errors
+            .with_context("could not enqueue periodic jobs")
+            .is_empty()
+    })
+    .await;
+    // Several polls (one every 100 ms).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let output = logs();
+    assert!(!output.contains(RECOVERED), "{output}");
+    // Repaired: the try after the lease enqueues the tick, and that ends the episode.
+    broken.store(false, Ordering::SeqCst);
+    clock.advance(Duration::from_secs(601));
+    wait_for("the recovery logged", WAIT, || async {
+        logs().contains(RECOVERED)
+    })
+    .await;
+    assert_eq!(queue_size(&pool, "out").await, 1);
+    launcher.stop().await.unwrap();
+}
