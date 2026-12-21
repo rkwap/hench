@@ -550,6 +550,30 @@ async fn the_api_pushes_jobs() {
     assert_eq!(api.queue("default").size().await.unwrap(), 0);
 }
 
+/// JSON nested past serde_json's depth limit inside its private `RawValue` key, which
+/// serde_json below 1.0.157 parses however deep it is, until the stack overflows
+/// (RUSTSEC-2026-0650).
+#[tokio::test]
+async fn a_body_that_hides_its_nesting_is_refused() {
+    let (_redis, api, router) = server(&["--api"]).await;
+    // Two layers of 100 arrays: past the limit of 128, far from overflowing the stack.
+    let arrays = |inner: &str| format!("{}{inner}{}", "[".repeat(100), "]".repeat(100));
+    let hidden = |json: String| {
+        let text = json.replace('"', "\\u0022");
+        format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#)
+    };
+    let nested = hidden(arrays(&hidden(arrays("1"))));
+    let body = format!(r#"{{"class":"X","args":[{nested}]}}"#);
+    let request = Request::post("/api/v1/jobs")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let res = send(&router, request).await;
+    assert!(res.status.is_client_error(), "{}: {}", res.status, res.body);
+    assert!(res.json()["error"].is_string(), "{}", res.body);
+    assert_eq!(api.queue("default").size().await.unwrap(), 0);
+}
+
 #[tokio::test]
 async fn read_only_servers_refuse_to_push() {
     let (_redis, api, router) = server(&["--api", "--read-only"]).await;
