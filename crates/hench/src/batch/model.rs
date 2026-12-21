@@ -10,6 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use futures::FutureExt;
+
 use crate::batch::account::{Reason, failure, summary};
 use crate::batch::scripts::{Accounted, CommitBatch, CommitMode, Outcome, Template};
 use crate::batch::{BatchError, BatchEvent};
@@ -651,8 +653,9 @@ pub(crate) fn capture_callbacks(client: &Client) {
     if jobs.is_empty() {
         return;
     }
-    // `fake_push` never waits: it completes on its first poll.
-    if let Err(error) = futures::executor::block_on(crate::testing::fake_push(store, jobs)) {
+    // `fake_push` never waits: it completes on its first poll (`block_on` would panic inside
+    // another `futures` executor).
+    if let Some(Err(error)) = crate::testing::fake_push(store, jobs).now_or_never() {
         tracing::warn!(%error, "could not capture the callbacks of a batch");
     }
 }

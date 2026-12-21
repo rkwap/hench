@@ -382,6 +382,21 @@ async fn workflow_complete_waits_for_the_last_stage() {
     }
 }
 
+/// A fake client captures the callbacks of a batch under any executor, `futures`' own included
+/// (entering that one a second time panics).
+#[test]
+fn fake_clients_capture_callbacks_under_a_futures_executor() {
+    futures::executor::block_on(async {
+        let client = Client::fake();
+        Batch::new(&client)
+            .on_success::<Callback>(named("done"))
+            .commit()
+            .await
+            .unwrap();
+        assert_eq!(client.jobs::<Callback>().len(), 1);
+    });
+}
+
 /// An interrupted member that client middleware stops from being pushed back is dropped, and its
 /// batch counts it dead, as in a worker.
 #[tokio::test]
