@@ -330,6 +330,7 @@ stale copy, a duplicate or a repeated report changes nothing.
 | fails with `JobError::batch_cancelled()` and its batch is cancelled | skipped |
 | fails with `JobError::batch_cancelled()` but its batch is not cancelled | treated as an ordinary failure |
 | interrupted (iterable job pushed back to its queue) | none |
+| interrupted, but client middleware stops the push back: the job is dropped | dead (`discarded`) |
 | `hench::Shutdown` while stopping, requeued; hard-shutdown requeue | none |
 | rate limiter reschedules it (contract, §2.18) | none |
 | unparseable JSON (to the morgue by the processor) | none: no bid can be read |

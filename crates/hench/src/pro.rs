@@ -97,6 +97,17 @@ pub(crate) enum Classified {
     Failure(Box<Verdict>),
 }
 
+impl Classified {
+    /// The end of an interrupted `job` that client middleware stopped from being pushed back: it
+    /// is dropped, so its batch counts it dead and its unique lock is released.
+    pub(crate) fn not_pushed_back(job: &JobPayload) -> Self {
+        let mut job = job.clone();
+        job.error_message =
+            Some("client middleware stopped pushing the interrupted job back".to_owned());
+        Self::Failure(Box::new(Verdict::Discard { job }))
+    }
+}
+
 /// The heartbeat's feature work, after the work state: the renewals of the unique locks of
 /// running jobs (`UNIQUE_RENEW`) and of the throttle permits the engine holds
 /// (`LIMIT_RENEW`), sent in one pipeline: one round trip per beat whatever the features in use,

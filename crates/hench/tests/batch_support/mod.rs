@@ -3,7 +3,7 @@
 //! of what ran, and readers of a batch's status and keys.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -100,7 +100,9 @@ impl Log {
 /// - `gate`, `gate-fail`: wait for the test's [`Gate`], then succeed or fail;
 /// - `shutdown-once`: its first run waits for the process's shutdown and stops with
 ///   `hench::Shutdown`, later runs succeed; `hang-once`: its first run never returns
-///   (interrupted by a hard shutdown), later runs succeed.
+///   (interrupted by a hard shutdown), later runs succeed;
+/// - `interrupted`: asks to be pushed back to its queue, as an iterable job that saved its
+///   progress does.
 #[derive(Default)]
 pub struct Work;
 
@@ -149,6 +151,7 @@ impl Job for Work {
                 Ok(())
             }
             "hang-once" => Ok(()),
+            "interrupted" => Err(JobError::interrupted()),
             other => Err(JobError::msg(format!("unknown mode {other}"))),
         }
     }
@@ -182,6 +185,27 @@ impl Job for Callback {
         }
         log.record(format!("{name}:{}", callback.event()));
         Ok(())
+    }
+}
+
+/// Client middleware that lets each job through once: it stops the push of a jid seen before, so
+/// an interrupted job is not pushed back.
+#[derive(Default)]
+pub struct Once(Mutex<HashSet<String>>);
+
+#[async_trait]
+impl ClientMiddleware for Once {
+    async fn call(
+        &self,
+        job: JobPayload,
+        _redis: &RedisPool,
+        next: ClientNext<'_>,
+    ) -> hench::Result<Option<JobPayload>> {
+        if self.0.lock().unwrap().insert(job.jid.clone()) {
+            next.run(job).await
+        } else {
+            Ok(None)
+        }
     }
 }
 

@@ -610,11 +610,13 @@ impl Executor {
             if !client.is_inline() {
                 // Boxed: `push` can lead back here (through an inline delivery), so the
                 // future's type is recursive.
-                return Box::pin(client.push(fetched)).await.map(|_| Ran::Done);
+                let pushed = Box::pin(client.push(fetched.clone())).await;
+                return pushed_back(client, &state, &fetched, pushed).map(|_| Ran::Done);
             }
             // What the push would deliver (`None`: client middleware stopped it), run by the
             // next turn of the loop as freshly enqueued.
-            let Some(pushed) = client.prepare_push(fetched).await? else {
+            let pushed = client.prepare_push(fetched.clone()).await;
+            let Some(pushed) = pushed_back(client, &state, &fetched, pushed)? else {
                 return Ok(Ran::Done);
             };
             job = round_trip(&pushed)?;
@@ -705,6 +707,25 @@ fn outcome(client: &Client, state: &Fetched, classified: &Classified) {
     crate::batch::model::account(client, state, classified);
     crate::unique::fake::after(client, state, classified);
     crate::limit::memory::after(client, state, classified);
+}
+
+/// The result of pushing an interrupted job back. One that is not pushed (client middleware
+/// stopped it, or failed) is gone: its batch counts it dead and its lock is released, as in a
+/// worker (its throttle permit was released by the interruption).
+fn pushed_back<T>(
+    client: &Client,
+    state: &Fetched,
+    fetched: &JobPayload,
+    pushed: Result<Option<T>>,
+) -> Result<Option<T>> {
+    let classified = match &pushed {
+        Ok(Some(_)) => return pushed,
+        Ok(None) => Classified::not_pushed_back(fetched),
+        Err(error) => no_retry(fetched, &JobError::msg(error.to_string())),
+    };
+    crate::batch::model::account(client, state, &classified);
+    crate::unique::fake::after(client, state, &classified);
+    pushed
 }
 
 /// The failure of a job the testing clients do not retry: it is dropped as fetched, with its
