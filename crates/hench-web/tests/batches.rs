@@ -511,6 +511,21 @@ async fn actions_cancel_skip_dispatch_and_delete_with_a_notice() {
             .unwrap()
             .starts_with("hench_flash=b-skipped.0.1")
     );
+    let cookie = again.cookie("hench_flash").unwrap();
+    let shown = app
+        .send(
+            http::Request::get(again.location())
+                .header("cookie", cookie.split(';').next().unwrap())
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(
+        shown.texts(".notice-warning"),
+        [format!(
+            "Job “{jid}” was not skipped: it is no longer pending in this batch."
+        )]
+    );
     app.post(&format!("/batches/{other}"), &[("skip", "1")])
         .await
         .assert_status(StatusCode::BAD_REQUEST);

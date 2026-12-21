@@ -1774,7 +1774,7 @@ mod tests {
             .await;
         let notice = app.follow(&res).await.texts(NOTICE).concat();
         assert!(notice.starts_with("Deleted 1 schedule."), "{notice}");
-        assert!(notice.contains("1 job could not be changed"), "{notice}");
+        assert!(notice.contains(" 1 could not be changed"), "{notice}");
         assert!(app.api.periodic().get("cleanup").await.unwrap().is_none());
         assert!(app.api.periodic().get("nightly").await.unwrap().is_some());
     }
@@ -1835,14 +1835,14 @@ mod tests {
             notice.starts_with("Enqueued the jobs of 2 schedules now."),
             "{notice}"
         );
-        assert!(notice.contains("1 job could not be changed"), "{notice}");
+        assert!(notice.contains(" 1 could not be changed"), "{notice}");
         assert_eq!(app.queue_size("reports").await, 1);
         assert_eq!(app.queue_size("default").await, 1);
         // Nothing selected; too many.
         let res = app.post("/periodic", &[("action", "pause")]).await;
         assert_eq!(
             app.follow(&res).await.texts(NOTICE),
-            ["Select at least one job first."]
+            ["Select at least one row first."]
         );
         let names: Vec<String> = (0..=MAX_NAMES).map(|index| format!("n{index}")).collect();
         let mut fields = vec![("action", "pause")];
