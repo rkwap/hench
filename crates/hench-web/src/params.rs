@@ -17,7 +17,15 @@ pub(crate) const MAX_COUNT: usize = 999;
 pub(crate) const MAX_FILTER_CHARS: usize = 256;
 
 /// Parameters kept when a link or redirect carries the current list position along.
-pub(crate) const SAFE_PARAMS: [&str; 6] = ["page", "count", "direction", "substr", "only", "sort"];
+pub(crate) const SAFE_PARAMS: [&str; 7] = [
+    "page",
+    "count",
+    "direction",
+    "substr",
+    "only",
+    "sort",
+    "state",
+];
 
 /// A parsed query string (repeated keys are kept in order).
 #[derive(Debug, Default, Clone)]
@@ -230,6 +238,12 @@ pub(crate) fn filter_fields(raw: &str) -> Vec<(&'static str, String)> {
         .collect()
 }
 
+/// The link that clears the filter of the list at `list_url`: what [`filter_fields`] keeps of a
+/// raw query string.
+pub(crate) fn clear_href(list_url: &str, raw: &str) -> String {
+    format!("{list_url}{}", carry(raw, &[("substr", ""), ("page", "")]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,5 +360,10 @@ mod tests {
         );
         assert_eq!(filter_fields("sort=name"), [("sort", "name".to_owned())]);
         assert!(filter_fields("").is_empty());
+        assert_eq!(
+            clear_href("/batches", "page=3&substr=x&state=dead&count=50&jid=abc"),
+            "/batches?count=50&state=dead"
+        );
+        assert_eq!(clear_href("/locks", "substr=x"), "/locks");
     }
 }

@@ -357,10 +357,7 @@ async fn render_list(ctx: &Ctx) -> WebResult<Response> {
         filter_action: list_url.clone(),
         filter_value: filter.clone().unwrap_or_default(),
         filter_fields: params::filter_fields(&ctx.query),
-        clear_href: format!(
-            "{list_url}{}",
-            params::carry(&ctx.query, &[("substr", ""), ("page", "")])
-        ),
+        clear_href: params::clear_href(&list_url, &ctx.query),
         list_url,
         sorts,
         empty_text: if filter.is_some() {

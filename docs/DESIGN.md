@@ -1454,10 +1454,11 @@ and the message), so a `retry: false` batch member's failure summary names its e
   the list's order. The summary says what was searched: `3 jobs matching “x”.`, `Showing the
   first 500 jobs matching “x”.`, or `N jobs matching “x” in the first 50,000 of 120,000 jobs;
   the others were not searched.` (with `None of the jobs searched match this filter.` instead
-  of `No jobs match this filter.`).
+  of `No jobs match this filter.`). On every list the filter form and its Clear link keep the
+  order, the page size and the Batches tab's state.
 - **Actions** answer `303 See Other` back to the list (with the referring page's `page`,
-  `count`, `direction`, `substr`, `only` and `sort`, encoded again, when its path is that same
-  list's; nothing else from the referer is used: its host is not compared, as a proxy may have
+  `count`, `direction`, `substr`, `only`, `sort` and `state`, encoded again, when its path is that
+  same list's; nothing else from the referer is used: its host is not compared, as a proxy may have
   rewritten `Host`) and leave a one-shot notice: the
   `hench_flash` cookie (60 s, `HttpOnly`, `SameSite=Strict`) holds a code
   (`kind.count.failed.subject`, never free text); the next page shows it and clears it. Bulk

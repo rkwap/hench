@@ -20,8 +20,9 @@
     <form role="search" method="get" action="{{ list_url }}" class="filter-form">
       <label for="filter-input">{{ s.filter }}</label>
       <input id="filter-input" type="search" name="substr" value="{{ filter_value }}" placeholder="{{ t.filter_placeholder }}" maxlength="256" autocomplete="off" spellcheck="false">
+      {% for field in filter_fields %}<input type="hidden" name="{{ field.0 }}" value="{{ field.1 }}">{% endfor %}
       <button type="submit" class="btn btn-sm">{{ s.apply_filter }}</button>
-      {% if !filter_value.is_empty() %}<a class="btn btn-sm btn-ghost" href="{{ list_url }}">{{ s.clear_filter }}</a>{% endif %}
+      {% if !filter_value.is_empty() %}<a class="btn btn-sm btn-ghost" href="{{ clear_href }}">{{ s.clear_filter }}</a>{% endif %}
     </form>
   </div>
   {% if let Some(summary) = filter_summary %}<p class="filter-summary">{{ summary }}</p>{% endif %}
