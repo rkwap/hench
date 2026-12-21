@@ -21,6 +21,22 @@ local function hl_flag(flags, letter)
   return string.find(flags or '', letter, 1, true) ~= nil
 end
 
+-- The level of a leaky bucket (the time it takes to drain) in whole microseconds, the
+-- precision its arrival time is stored with; the room it has; and what `cost` units add.
+-- What a call adds is rounded up, so that rounding never admits a unit too many; the room
+-- includes what rounding up may have added to a full burst (at most `limit` calls, each by less
+-- than a microsecond), but never a whole unit.
+local function hl_level(state, now)
+  local tat = tonumber(redis.call('GET', state) or now) or now
+  return math.max(0, math.floor((tat - now) * 1000 + 0.5))
+end
+local function hl_room(limit, period)
+  return period * 1000 + math.min(limit, period * 1000 / limit)
+end
+local function hl_drain(limit, period, cost)
+  return math.ceil(cost * period * 1000 / limit)
+end
+
 -- Read-only check of one limit for `cost` units at `now`. Returns ok, wait (ms until the
 -- limit could grant: exact for rate kinds, 0 for concurrency, which the caller estimates; -1
 -- when `cost` can never be granted), and what the grant needs (the units used in the bucket,
@@ -51,12 +67,10 @@ local function hl_check(kind, state, limit, period, cost, token, now)
     return false, (bucket + 1) * period - now, used
   elseif kind == 'g' then
     if cost > limit then return false, -1, nil end
-    local interval = period / limit
-    local tat = tonumber(redis.call('GET', state) or now) or now
-    if tat < now then tat = now end
-    local new_tat = tat + cost * interval
-    if new_tat - now <= period then return true, 0, new_tat end
-    return false, math.ceil(new_tat - period - now), new_tat
+    local level = hl_level(state, now) + hl_drain(limit, period, cost)
+    local new_tat = now + level / 1000
+    if level < hl_room(limit, period) then return true, 0, new_tat end
+    return false, math.ceil(level / 1000 - period), new_tat
   end
   return error('unknown limit kind ' .. tostring(kind))
 end

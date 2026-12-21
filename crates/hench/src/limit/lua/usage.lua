@@ -54,15 +54,13 @@ for i = 1, n do
       used = tostring(count)
       if count >= limit then free_in = (bucket + 1) * period - now else free_in = 0 end
     elseif kind == 'g' then
-      local interval = period / limit
-      local tat = tonumber(redis.call('GET', state) or now) or now
-      if tat < now then tat = now end
-      used = string.format('%.3f', (tat - now) / interval)
-      local next_tat = tat + interval
-      if next_tat - now <= period then
+      local level = hl_level(state, now)
+      used = string.format('%.3f', level * limit / (period * 1000))
+      level = level + hl_drain(limit, period, 1)
+      if level < hl_room(limit, period) then
         free_in = 0
       else
-        free_in = math.ceil(next_tat - period - now)
+        free_in = math.ceil(level / 1000 - period)
       end
     end
   end

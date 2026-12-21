@@ -117,11 +117,27 @@ fn round3(value: f64) -> f64 {
     format!("{value:.3}").parse().unwrap_or(value)
 }
 
+/// The room of a leaky bucket (µs), as the scripts' `hl_room` computes it.
+fn room(limit: f64, period: f64) -> f64 {
+    period * 1_000.0 + limit.min(period * 1_000.0 / limit)
+}
+
+/// What `cost` units add to a leaky bucket (µs, rounded up), as the scripts' `hl_drain`.
+fn drain(limit: f64, period: f64, cost: f64) -> f64 {
+    (cost * period * 1_000.0 / limit).ceil()
+}
+
 fn as_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 impl TableState {
+    /// The level of a leaky bucket at `now` (µs), as the scripts' `hl_level`.
+    fn level(&self, state: &str, now: i64) -> f64 {
+        let tat = self.levels.get(state).copied().unwrap_or(now as f64);
+        ((tat - now as f64) * 1_000.0 + 0.5).floor().max(0.0)
+    }
+
     fn check(&self, rule: &Rule, args: &AcquireArgs<'_>, now: i64) -> Check {
         let limit = i64::from(rule.limit.capacity());
         let period = as_i64(period_of(&rule.limit, args.lease));
@@ -196,18 +212,12 @@ impl TableState {
                 if cost > limit {
                     return refused(-1.0);
                 }
-                let interval = period as f64 / limit as f64;
-                let tat = self
-                    .levels
-                    .get(&rule.state)
-                    .copied()
-                    .unwrap_or(now as f64)
-                    .max(now as f64);
-                let new_tat = tat + cost as f64 * interval;
-                if new_tat - now as f64 <= period as f64 {
-                    granted(new_tat, false)
+                let (limit, period) = (limit as f64, period as f64);
+                let level = self.level(&rule.state, now) + drain(limit, period, cost as f64);
+                if level < room(limit, period) {
+                    granted(now as f64 + level / 1_000.0, false)
                 } else {
-                    refused((new_tat - period as f64 - now as f64).ceil())
+                    refused((level / 1_000.0 - period).ceil())
                 }
             }
         }
@@ -509,19 +519,13 @@ impl TableState {
     fn adjust(&mut self, rule: &Rule, delta: i64, now: i64) -> f64 {
         let capacity = f64::from(rule.limit.capacity());
         let refill = period_of(&rule.limit, Duration::ZERO) as f64;
-        let interval = refill / capacity;
-        let tat = self
-            .levels
-            .get(&rule.state)
-            .copied()
-            .unwrap_or(now as f64)
-            .max(now as f64);
-        let mut new_tat = tat + delta as f64 * interval;
-        if new_tat <= now as f64 {
+        let level = self.level(&rule.state, now) + drain(capacity, refill, delta as f64);
+        let level = level.max(0.0);
+        if level == 0.0 {
             self.levels.remove(&rule.state);
-            new_tat = now as f64;
         } else {
-            self.levels.insert(rule.state.clone(), round3(new_tat));
+            let tat = round3(now as f64 + level / 1_000.0);
+            self.levels.insert(rule.state.clone(), tat);
         }
         if delta != 0 {
             self.stats
@@ -529,7 +533,7 @@ impl TableState {
                 .or_default()
                 .count("adj", 1);
         }
-        round3((new_tat - now as f64) / interval)
+        round3(level * capacity / (refill * 1_000.0))
     }
 
     fn usage(&self, read: &UsageArgs, now: i64) -> UsageReply {
@@ -592,20 +596,16 @@ impl TableState {
                 (Some(used as f64), Some(free_in))
             }
             (_, Some((limit, period))) => {
-                let interval = period as f64 / f64::from(limit);
-                let tat = self
-                    .levels
-                    .get(&read.state)
-                    .copied()
-                    .unwrap_or(now as f64)
-                    .max(now as f64);
-                let next = tat + interval;
-                let free_in = if next - now as f64 <= period as f64 {
+                let (limit, period) = (f64::from(limit), period as f64);
+                let level = self.level(&read.state, now);
+                let next = level + drain(limit, period, 1.0);
+                let free_in = if next < room(limit, period) {
                     0
                 } else {
-                    (next - period as f64 - now as f64).ceil() as i64
+                    (next / 1_000.0 - period).ceil() as i64
                 };
-                (Some(round3((tat - now as f64) / interval)), Some(free_in))
+                let used = round3(level * limit / (period * 1_000.0));
+                (Some(used), Some(free_in))
             }
         };
         UsageReply {

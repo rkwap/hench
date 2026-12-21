@@ -2546,7 +2546,9 @@ over 128 bytes, empty or holding NUL stored as `#` + 22 characters of SHA-256, s
 computed from a job's arguments never fails its push; a throttle's
 second limit of one kind and scope is `<name>~2`, queue limits `@<queue>`). State
 `limit:<identity>` (ZSET token → lease end; LIST of grant times, newest first, at most `limit`
-entries; HASH `b`, `n`; STRING theoretical arrival time `%.3f`), counters
+entries; HASH `b`, `n`; STRING theoretical arrival time `%.3f`, costs rounded up to it, and the
+rounding of a full burst tolerated: a burst is never more than the bucket, and the whole of it
+unless its units are only a few µs apart), counters
 `limit-stats:<identity>` (HASH: `g` granted, `r` refused, `w`/`wms` grants that waited and
 their wait, `h`/`hms` releases and hold time, `hold` the decaying average hold time (each
 release weighs a fifth), `rc` reclaimed, `ov` overages, `restored`, `adj` cost corrections, `p`
