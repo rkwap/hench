@@ -76,7 +76,7 @@
         <tr>
           <th scope="row">
             <span class="series-toggle">
-              <input type="checkbox" data-series-toggle value="{{ loop.index0 }}" aria-label="{{ row.toggle_label }}"{% if row.charted %} checked{% endif %} hidden>
+              <input type="checkbox" data-series-toggle autocomplete="off" value="{{ loop.index0 }}" aria-label="{{ row.toggle_label }}"{% if row.charted %} checked{% endif %} hidden>
               <span class="swatch" data-series-swatch aria-hidden="true"></span>
               <a class="job-class" href="{{ row.href }}">{{ row.class }}</a>
             </span>
