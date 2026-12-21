@@ -275,19 +275,25 @@ pub(crate) fn mount_prefix(original: &str, inner: &str) -> String {
     prefix
 }
 
-/// The `name=value` pairs of the `Cookie` headers, in order.
+/// The `name=value` pairs of the `Cookie` headers, in order. The host application's cookies
+/// come in the same header and may hold any bytes (`document.cookie = "user=José"` sends
+/// UTF-8): bytes that are not UTF-8 become U+FFFD, which no value of the dashboard's cookies
+/// holds, instead of hiding the whole header.
 pub(crate) fn cookies(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .get_all(COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| {
-            let (name, value) = pair.trim().split_once('=')?;
-            Some((
-                name.trim().to_owned(),
-                value.trim().trim_matches('"').to_owned(),
-            ))
+        .flat_map(|header| {
+            String::from_utf8_lossy(header.as_bytes())
+                .split(';')
+                .filter_map(|pair| {
+                    let (name, value) = pair.trim().split_once('=')?;
+                    Some((
+                        name.trim().to_owned(),
+                        value.trim().trim_matches('"').to_owned(),
+                    ))
+                })
+                .collect::<Vec<_>>()
         })
         .collect()
 }
