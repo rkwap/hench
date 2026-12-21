@@ -86,6 +86,8 @@ pub struct Workflow {
     batch: Batch,
     stages: Vec<Stage>,
     callback_queue: Option<String>,
+    ttl: Option<Duration>,
+    linger: Option<Duration>,
 }
 
 /// One stage of a [`Workflow`]: jobs that run in parallel.
@@ -105,6 +107,13 @@ struct Stored {
     /// job of the stage that succeeded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     queue: Option<String>,
+    /// The workflow's `expires_in`, in seconds, for the batch of each stage (`None`: the default
+    /// of the client that starts the stage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ttl: Option<u64>,
+    /// The workflow's `linger`, in seconds, for the batch of each stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linger: Option<u64>,
     /// Stages 2 to N.
     stages: Vec<StoredStage>,
 }
@@ -122,10 +131,16 @@ impl Workflow {
     /// A workflow pushing to `client`'s Redis (or testing store); on a collecting client it is
     /// a child of that definition's batch.
     pub fn new(client: &Client) -> Self {
+        Self::of(Batch::new(client))
+    }
+
+    fn of(batch: Batch) -> Self {
         Self {
-            batch: Batch::new(client),
+            batch,
             stages: Vec::new(),
             callback_queue: None,
+            ttl: None,
+            linger: None,
         }
     }
 
@@ -153,11 +168,7 @@ impl Workflow {
     /// }
     /// ```
     pub fn with_bid(client: &Client, bid: impl Into<String>) -> Result<Self> {
-        Ok(Self {
-            batch: Batch::with_bid(client, bid)?,
-            stages: Vec::new(),
-            callback_queue: None,
-        })
+        Ok(Self::of(Batch::with_bid(client, bid)?))
     }
 
     /// The id of the workflow's overall batch.
@@ -216,14 +227,18 @@ impl Workflow {
         self
     }
 
-    /// Expiry of the unfinished workflow after its last activity (see [`Batch::expires_in`]).
+    /// Expiry of the unfinished workflow, and of the batch of each stage, after its last activity
+    /// (see [`Batch::expires_in`]).
     pub fn expires_in(mut self, ttl: Duration) -> Self {
+        self.ttl = Some(ttl);
         self.batch = self.batch.expires_in(ttl);
         self
     }
 
-    /// How long the data stays once the workflow finished (see [`Batch::linger`]).
+    /// How long the data stays once the workflow finished, and that of each stage's batch once
+    /// the stage did (see [`Batch::linger`]).
     pub fn linger(mut self, linger: Duration) -> Self {
+        self.linger = Some(linger);
         self.batch = self.batch.linger(linger);
         self
     }
@@ -250,6 +265,8 @@ impl Workflow {
             batch,
             stages,
             callback_queue,
+            ttl,
+            linger,
         } = self;
         if !(1..=MAX_STAGES).contains(&stages.len()) {
             return Err(Error::InvalidJob(format!(
@@ -282,6 +299,8 @@ impl Workflow {
         let stored = Stored {
             n: count,
             queue: callback_queue,
+            ttl: ttl.map(|ttl| ttl.as_secs()),
+            linger: linger.map(|linger| linger.as_secs()),
             stages: prepared.collect(),
         };
         let wf = serde_json::to_string(&stored)?;
@@ -292,7 +311,6 @@ impl Workflow {
             )));
         }
         let bid = batch.bid().to_owned();
-        let queue = stored.queue;
         let mut batch = batch.extra_field("wf", wf);
         if count > 1 {
             // Held open until the last stage is defined (released by its WorkflowNext).
@@ -300,7 +318,7 @@ impl Workflow {
         }
         batch
             .jobs(|jobs| async move {
-                stage_batch(&jobs, &bid, first, 1, count, queue.as_deref()).await?;
+                stage_batch(&jobs, &bid, &stored, first, 1).await?;
                 Ok::<_, Error>(())
             })
             .await
@@ -399,21 +417,28 @@ async fn prepare(
     Ok(StoredStage { desc, jobs })
 }
 
-/// Defines the batch of stage `number` of `count` of workflow `workflow` on `jobs` (the
-/// workflow's collecting client), with its jobs and, unless it is the last stage, the
-/// `hench::WorkflowNext` callback that starts the next one, in `queue` (the `callback_queue`),
+/// Defines the batch of stage `number` of workflow `workflow` (its settings in `stored`) on
+/// `jobs` (the workflow's collecting client), with its jobs and, unless it is the last stage, the
+/// `hench::WorkflowNext` callback that starts the next one, in the workflow's `callback_queue`,
 /// else in the queue of the stage's first job.
 async fn stage_batch(
     jobs: &Client,
     workflow: &str,
+    stored: &Stored,
     stage: StoredStage,
     number: usize,
-    count: usize,
-    queue: Option<&str>,
 ) -> Result<()> {
     let mut batch = Batch::new(jobs).description(stage.desc);
-    if number < count {
-        let queue = queue
+    if let Some(ttl) = stored.ttl {
+        batch = batch.expires_in(Duration::from_secs(ttl));
+    }
+    if let Some(linger) = stored.linger {
+        batch = batch.linger(Duration::from_secs(linger));
+    }
+    if number < stored.n {
+        let queue = stored
+            .queue
+            .as_deref()
             .or_else(|| stage.jobs.first().map(|job| job.queue.as_str()))
             .unwrap_or(DEFAULT_QUEUE);
         batch = batch.on(
@@ -468,16 +493,14 @@ impl Job for WorkflowNext {
             return Ok(());
         };
         let stage = stored.stages.swap_remove(index);
-        let (count, queue) = (stored.n, stored.queue);
+        let count = stored.n;
         let mut reopen = Batch::open(ctx.client(), &workflow)?.commit_id(format!("wf-{number}"));
         if number == count {
             // The last stage: the workflow may complete once it did.
             reopen = reopen.extra_field(HOLD, "0".to_owned());
         }
         let opened = reopen
-            .jobs(|jobs| async move {
-                stage_batch(&jobs, &workflow, stage, number, count, queue.as_deref()).await
-            })
+            .jobs(|jobs| async move { stage_batch(&jobs, &workflow, &stored, stage, number).await })
             .await;
         match opened {
             Ok(committed) => {
@@ -530,4 +553,19 @@ async fn stored_stages(client: &Client, workflow: &str) -> Result<Option<String>
 /// The job registered under [`WORKFLOW_NEXT`] in every process.
 pub(crate) fn job() -> Arc<dyn ErasedJob> {
     Arc::new(WorkflowNext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Workflows stored without the settings of their stages (hench 0.1.1 and before) go on, and
+    /// one that sets none is stored as before.
+    #[test]
+    fn stored_stages_without_settings_are_read() {
+        let before = r#"{"n":2,"stages":[{"desc":"stage 2 of 2","jobs":[]}]}"#;
+        let stored: Stored = serde_json::from_str(before).unwrap();
+        assert_eq!((stored.ttl, stored.linger), (None, None));
+        assert_eq!(serde_json::to_string(&stored).unwrap(), before);
+    }
 }
