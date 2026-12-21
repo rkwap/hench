@@ -2590,8 +2590,9 @@ only when a new place is given.
 `usage`, `reset` on any `LimitTarget` (`RedisPool`, `Client`, `Hench`, `JobContext`, the
 in-memory `limit::testing::MemoryTarget`). Waits sleep to the slot (rate kinds: exactly with a
 line, each waiter has its own slot; without one a jitter of up to a tenth spreads callers told
-the same wait) or poll with local wake-ups (concurrency, 25-400 ms), end at `max_wait` or when
-the job is stopping. A refusal names the caller's place (`OverLimit::retry_after` leads there).
+the same wait) or poll with local wake-ups (concurrency, 25-400 ms whatever the slot, an
+estimate), end at `max_wait` or when the job is stopping. A refusal names the caller's place
+(`OverLimit::retry_after` leads there).
 `Permit`: concurrency leases renewed every third of the lease by a task, given back on
 `release` or drop (spawned), `lost()` after a lease without renewal; `points_used` corrects a
 points cost.

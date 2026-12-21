@@ -10,6 +10,7 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
@@ -663,7 +664,13 @@ pub(crate) async fn obtain(
     let started = tokio::time::Instant::now();
     let mut ticket = request.ticket;
     let mut poll = POLL_MIN;
+    // The concurrency limit this caller waits for, and its releases in this process.
+    let mut waiting: Option<(usize, Arc<Notify>)> = None;
     loop {
+        // Listened to from before the call, so that a release between its reply and the pause
+        // is not missed (the first call has no listener; only a short poll follows it).
+        let listening = waiting.clone();
+        let mut woken = listening.as_ref().map(|(_, notify)| notify.notified());
         let place_within =
             (!request.comes_back).then(|| request.max_wait.saturating_sub(started.elapsed()));
         let args = AcquireArgs {
@@ -738,10 +745,11 @@ pub(crate) async fn obtain(
         let slot_at = tokio::time::Instant::now() + wait;
         let rule = &request.rules[limiting];
         let pause = if rule.is_concurrency() {
-            // Poll before the slot: a holder may finish early (here or in another process).
+            // Whatever the slot, an estimate: a holder may finish early (here or in another
+            // process) or much later.
             let pause = poll
                 .mul_f64(0.5 + fastrand::f64() * 0.5)
-                .min(wait.max(MIN_SLEEP));
+                .min(remaining.max(MIN_SLEEP));
             poll = (poll * 2).min(POLL_MAX);
             pause
         } else if request.line {
@@ -755,10 +763,15 @@ pub(crate) async fn obtain(
                 .min(remaining.saturating_sub(wait));
             (wait + jitter).max(MIN_SLEEP)
         };
-        let woken = rule.is_concurrency().then(|| wakeups::listen(&rule.state));
+        if waiting.as_ref().map(|(index, _)| *index) != Some(limiting) {
+            waiting = rule
+                .is_concurrency()
+                .then(|| (limiting, wakeups::listen(&rule.state)));
+            woken = waiting.as_ref().map(|(_, notify)| notify.notified());
+        }
         let notified = async {
-            match &woken {
-                Some(notify) => notify.notified().await,
+            match woken {
+                Some(woken) => woken.await,
                 None => std::future::pending().await,
             }
         };
