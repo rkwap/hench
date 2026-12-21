@@ -1551,9 +1551,10 @@ and the message), so a `retry: false` batch member's failure summary names its e
   512]` (env `HENCH_WEB_BIND`, `HENCH_WEB_USERNAME`, `HENCH_WEB_PASSWORD`,
   `HENCH_WEB_READ_ONLY`, `HENCH_WEB_PREFIX`, `HENCH_WEB_API`, `HENCH_WEB_ALLOWED_HOSTS`
   comma-separated, blank entries left out, `HENCH_WEB_MAX_CONNECTIONS`; the switches take
-  `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`/nothing, any other word is an error): the dashboard at the prefix (mounted with
-  `nest_service`, so `<prefix>/` is the home page too; `/` redirects to it; `/healthz` and paths
-  with a `.` or `..` segment, which browsers resolve, are refused as a prefix), the JSON API at `<prefix>/api/v1` with `--api`, `GET /healthz` (also
+  `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`/nothing, any other word is an error): the
+  dashboard at the prefix (mounted with `nest_service`, so `<prefix>/` is the home page too; `/`
+  redirects to it; `/healthz` and paths with a `.` or `..` segment, which browsers resolve, are
+  refused as a prefix), the JSON API at `<prefix>/api/v1` with `--api`, `GET /healthz` (also
   `<prefix>/healthz`; unauthenticated, whatever the host name; `PING` within 1 s: 200 `ok`,
   else 503). Basic authentication covers the dashboard and the API (401 with a
   `WWW-Authenticate` challenge): credentials are reduced to 128-bit keyed (SipHash, random keys
@@ -1614,8 +1615,8 @@ and the message), so a `retry: false` batch member's failure summary names its e
   `Allow`), all in JSON (the API is mounted with `nest_service` and has its own fallbacks,
   so no path under `/api/v1` reaches the dashboard's HTML pages), and so are the refusals that
   come before the API's router: 401 without the credentials, 408 and 413 for the body, 400 for
-  one that cannot be read. Only the 403 for a foreign host name is plain text. The server knows no job
-  types: without `queue` a job goes to `default` with the default options, whatever its job
+  one that cannot be read. Only the 403 for a foreign host name is plain text. The server knows
+  no job types: without `queue` a job goes to `default` with the default options, whatever its job
   type declares (Sidekiq's raw `Client.push`).
 - `hench stats [all|version|overview|processes|queues|metrics|periodic|batches|limits|locks]
   [--json]` (the features' sections below), `hench processes [--json]`,
@@ -1630,8 +1631,8 @@ and the message), so a `retry: false` batch member's failure summary names its e
   execution time, `CLASS EXECUTIONS FAILED TIME (S) AVG (MS)`, or `No job ran in the last
   hour.`). `--json` prints the same data (`periodic`, `batches`, `limits` and `locks`, for the
   features that have data: what their own sections print; `metrics`: `[{class, executions,
-  failed, seconds, average_ms}]`; `processes`: the objects of the JSON API's `GET /processes`, whose `queues`
-  are names: the text's per-capsule groups exist only in the text). Names from Redis (queues,
+  failed, seconds, average_ms}]`; `processes`: the objects of the JSON API's `GET /processes`,
+  whose `queues` are names: the text's per-capsule groups exist only in the text). Names from Redis (queues,
   classes, identities, tags, labels, versions) are
   printed with their control characters spelled out (`\n`, `\u{1b}`), so that no job can send
   escape sequences or extra lines to the operator's terminal; process times the calendar
