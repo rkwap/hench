@@ -157,7 +157,6 @@ impl Counts {
         self.over_limit
             .checked_add(self.skipped)
             .and_then(|untimed| succeeded.checked_sub(untimed))
-            .filter(|timed| *timed > 0)
             .unwrap_or(succeeded)
     }
 
@@ -504,6 +503,21 @@ mod tests {
         );
         assert_eq!(counts.timed(), 6);
         assert_eq!(counts.average_ms(), 1_000.0);
+
+        // Every execution went over a limit: none was timed.
+        let counts = Counts {
+            processed: 5,
+            over_limit: 5,
+            ..Counts::default()
+        };
+        assert_eq!(counts.timed(), 0);
+        assert_eq!(counts.average_ms(), 0.0);
+        // More untimed executions than successes: the counters come from different sources.
+        let counts = Counts {
+            over_limit: 6,
+            ..counts
+        };
+        assert_eq!(counts.timed(), 5);
     }
     use chrono::TimeZone;
 
