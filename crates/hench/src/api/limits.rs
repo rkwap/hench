@@ -17,6 +17,7 @@ use chrono::Utc;
 use futures::stream::Stream;
 
 use crate::api::events::{self, EventKind};
+use crate::api::page::bounds;
 use crate::api::{Api, JobRecord, Page, SortedEntry, batched};
 use crate::error::Result;
 use crate::keys;
@@ -300,10 +301,9 @@ impl Limits {
         let offset = (number - 1).saturating_mul(size);
         let (members, total) = if order == LimitOrder::LastUsed && filter.is_empty() {
             let total = self.size().await?;
-            let members = if size == 0 {
-                Vec::new()
-            } else {
-                self.recent(offset, size).await?
+            let members = match bounds(number, size) {
+                Some(_) => self.recent(offset, size).await?,
+                None => Vec::new(),
             };
             (members, total)
         } else {

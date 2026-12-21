@@ -188,6 +188,22 @@ async fn expired_locks_are_not_released_by_removals() {
     assert_eq!(holder(&pool, 1).await, Some(jid));
 }
 
+/// A page number no index has is an empty page, not a Redis error, however large.
+#[tokio::test]
+async fn lock_pages_past_the_end_are_empty() {
+    let redis = TestRedis::start().await;
+    let client = redis.client().await;
+    let locks = Api::from_client(client.clone()).unique_locks();
+    scheduled(&client, 1).await;
+    for order in [SortOrder::Ascending, SortOrder::Descending] {
+        for number in [2, i64::MAX as usize, usize::MAX] {
+            let page = locks.page(number, 25, order).await.unwrap();
+            assert!(page.items.is_empty());
+            assert_eq!((page.number, page.total), (number, 1));
+        }
+    }
+}
+
 #[tokio::test]
 async fn unique_locks_lists_finds_and_releases_locks() {
     // A4.

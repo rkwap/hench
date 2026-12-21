@@ -450,6 +450,20 @@ async fn wait_accepts_any_timeout() {
     assert!(status.is_complete());
 }
 
+/// A page number no index has is an empty page, not a Redis error, however large.
+#[tokio::test]
+async fn pages_past_the_end_are_empty() {
+    let redis = TestRedis::start().await;
+    let client = redis.client().await;
+    let api = batches(&client);
+    parked(&client, "only one", 1).await;
+    for number in [2, i64::MAX as usize, usize::MAX] {
+        let page = api.page(&BatchFilter::All, number, 25).await.unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!((page.number, page.total), (number, 1));
+    }
+}
+
 /// Child batches one commit of the trees below defines: a child counts as 10 jobs toward
 /// `batch_max_commit_jobs` (10 000 by default), so wide trees are built over several commits,
 /// the first creating the root and the next ones reopening it, as an application adds
