@@ -591,11 +591,12 @@ fn cancel_call(bid: &str, now: DateTime<Utc>) -> ScriptCall {
 
 /// The reply of [`BATCH_CANCEL`].
 fn parse_cancelled(reply: Value) -> Result<Cancelled> {
-    let items = array(reply, "BATCH_CANCEL")?;
+    let mut items = array(reply, "BATCH_CANCEL")?.into_iter();
+    let mut next = || items.next().unwrap_or(Value::Nil);
     Ok(Cancelled {
-        first: int(items.first().unwrap_or(&Value::Nil))? == 1,
-        dispatch: int(items.get(1).unwrap_or(&Value::Nil))? == 1,
-        children: items.iter().skip(2).map(text).collect::<Result<Vec<_>>>()?,
+        first: int(&next())? == 1,
+        dispatch: int(&next())? == 1,
+        children: strings(next(), "BATCH_CANCEL")?,
     })
 }
 
