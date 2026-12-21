@@ -119,6 +119,40 @@ async fn the_list_shows_every_identity_in_use() {
 }
 
 #[tokio::test]
+async fn the_order_is_kept_by_pages_and_filters() {
+    let app = App::new().await;
+    for name in ["a", "b", "c"] {
+        let _permit = window(name, 5).acquire(&app.pool).await.unwrap();
+    }
+    // By name: page 2 continues page 1 (it used to be page 2 of the last used ones).
+    let first = app.get("/limits?sort=name&count=2").await;
+    assert_eq!(first.texts(".limit-name"), ["w:a", "w:b"]);
+    let next = first.attrs(".pager a[rel=next]", "href").remove(0);
+    let second = app.get(&next).await;
+    assert_eq!(second.texts(".limit-name"), ["w:c"], "{next}");
+    assert_eq!(second.texts(".limits-sort a[aria-current]"), ["Name"]);
+
+    // The filter form sends the order and the page size along, not the page.
+    let fields = |res: &common::Res| {
+        let names = res.attrs(".filter-form input[type=hidden]", "name");
+        let values = res.attrs(".filter-form input[type=hidden]", "value");
+        names.into_iter().zip(values).collect::<Vec<_>>()
+    };
+    let kept = [
+        ("count".to_owned(), "2".to_owned()),
+        ("sort".to_owned(), "name".to_owned()),
+    ];
+    assert_eq!(fields(&second), kept);
+    let filtered = app.get("/limits?substr=a&count=2&sort=name").await;
+    assert_eq!(fields(&filtered), kept);
+    // Clearing the filter keeps them too.
+    assert_eq!(
+        filtered.attrs(".filter-form a", "href"),
+        ["/limits?count=2&sort=name"]
+    );
+}
+
+#[tokio::test]
 async fn names_and_keys_are_escaped_and_control_characters_spelled_out() {
     let app = App::new().await;
     let hostile = window("x", 5).key("<script>alert(1)</script>\n\u{1b}[31m");
@@ -312,17 +346,20 @@ async fn reset_and_clear_line_act_with_a_notice() {
             .unwrap()
             .starts_with("hench_flash=none.")
     );
-    let res = app
-        .post(
-            "/limits",
-            &[
-                ("reset", "1"),
-                ("sort", "refused"),
-                ("identity", "w:api:acme"),
-                ("identity", "junk"),
-            ],
-        )
-        .await;
+    let mut request = post_request(
+        "/limits",
+        &[
+            ("reset", "1"),
+            ("identity", "w:api:acme"),
+            ("identity", "junk"),
+        ],
+        TOKEN,
+        TOKEN,
+    );
+    request
+        .headers_mut()
+        .insert("referer", "/limits?sort=refused".parse().unwrap());
+    let res = app.send(request).await;
     res.assert_status(StatusCode::SEE_OTHER);
     assert_eq!(res.location(), "/limits?sort=refused");
     assert!(
