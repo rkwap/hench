@@ -2158,7 +2158,8 @@ Redis and fire the same way, from a leaderless poller in every worker.
   DST rules — or it was edited by hand) stands for the nearest tick within three hours: enqueued
   in that tick's place (the next one after it follows), not at all when that tick was handled
   already (`last_tick`; a `skipped` history entry), as a tick of its own when no tick is that
-  close; warned about once per definition.
+  close; warned about once per definition. An `All` backlog that starts at one starts at the tick
+  it stands for instead when that tick is due too (or at the next one when it was handled).
 - **Definitions** (`periodic/definition.rs`): `spec` (`{"v": 1, ...}`, versioned), `timing`
   key, `policy`, the canonical template JSON and a **digest**, SHA-256 base64url of the
   canonical `{"v", "spec", "policy", "job", "description"}`; a crontab's digest is SHA-256 of its
