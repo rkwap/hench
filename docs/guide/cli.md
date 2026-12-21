@@ -8,10 +8,10 @@ password, a Redis URL with a password) through the environment: command-line arg
 visible to every user of the machine (`ps`).
 
 ```sh
-# The dashboard on port 7420, with Basic authentication and the JSON API; the password is
-# read from HENCH_WEB_PASSWORD.
-export HENCH_WEB_PASSWORD='a long random password'
-hench web --bind 0.0.0.0:7420 --username admin --api
+# The dashboard on port 7420, with Basic authentication (the user name and the password are
+# read from the environment) and the JSON API.
+export HENCH_WEB_USERNAME=admin HENCH_WEB_PASSWORD='a long random password'
+hench web --bind 0.0.0.0:7420 --api
 # Read-only, under /jobs, behind a proxy that forwards its own host name.
 hench web --read-only --prefix /jobs --allowed-host jobs.example.com
 
