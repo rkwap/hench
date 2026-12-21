@@ -773,9 +773,25 @@ async fn signatures_report_a_second_definition() {
     ));
     let reply = acquire(&pool, &args(&second, "", 1, T0)).await;
     assert!(
-        matches!(&reply, Acquired::Granted { mismatch: Some(previous), .. } if previous == "w|5|1000"),
+        matches!(&reply, Acquired::Granted { mismatch: Some((0, previous)), .. } if previous == "w|5|1000"),
         "{reply:?}"
     );
+    // Among several limits, the report names the one that changed: on a grant and on a refusal.
+    let before = [rule("c=25", "several"), rule("w=2/1s", "several:42")];
+    let after = [rule("c=25", "several"), rule("w=1/1s", "several:42")];
+    let changed = Some((1, "w|2|1000".to_owned()));
+    let table = LimitTable::default();
+    for (at, second) in [(0, T0 + 1_000), (2_000, T0 + 2_000)] {
+        let first = args(&before, "a", 1, T0 + at);
+        assert!(granted(&acquire(&pool, &first).await));
+        table.acquire(&first);
+        let call = args(&after, "b", 1, second);
+        let reply = acquire(&pool, &call).await;
+        let (Acquired::Granted { mismatch, .. } | Acquired::Refused { mismatch, .. }) = &reply;
+        assert_eq!(*mismatch, changed, "{reply:?}");
+        assert_eq!(granted(&reply), at == 0);
+        assert_eq!(table.acquire(&call), reply);
+    }
 }
 
 #[tokio::test]

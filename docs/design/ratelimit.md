@@ -839,7 +839,7 @@ periods with `Error::Config`).
 - Steps: checks (§2.3 table); all granted → grants in order (first write = first grant), then per limit
   `HINCRBY g`, `HSET p last`, `PEXPIRE stats`, minute counter, `ZADD limits` (all `pcall`), `w`/`wms` if
   waited, `rc` += reclaimed; index trim (10 expired members) last; return
-  `{1, reclaimed, held, previous signature if it differs else ''}`. Refused → spacing per failing limit
+  `{1, reclaimed, held, {i, previous signature} of the first limit whose signature differs else {}}`. Refused → spacing per failing limit
   (`c`: measured `hms / h / limit`, else the default; others `period × cost / limit`), `own_wait` (`c`:
   one spacing), the latest start among failing limits; with `L`: a ticket at or after the start returns
   `ticket − now` without touching the line; otherwise `start = max(start, line_i)` over failing limits and

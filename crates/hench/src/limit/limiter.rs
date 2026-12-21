@@ -691,9 +691,7 @@ pub(crate) async fn obtain(
             Acquired::Granted {
                 now_ms, mismatch, ..
             } => {
-                if let Some(previous) = mismatch {
-                    warn_mismatch(request.rules, &previous);
-                }
+                warn_mismatch(request.rules, mismatch);
                 let waited = started.elapsed();
                 if !ticket.is_none() {
                     tracing::debug!(
@@ -716,9 +714,7 @@ pub(crate) async fn obtain(
                 mismatch,
                 ..
             } => {
-                if let Some(previous) = mismatch {
-                    warn_mismatch(request.rules, &previous);
-                }
+                warn_mismatch(request.rules, mismatch);
                 // A new place replaces the ticket; a kept one leaves it as it was (its slot is
                 // still the caller's place, however often the caller is told to wait more).
                 match place {
@@ -807,10 +803,14 @@ fn give_back_after_timeout(store: &Store, request: &Request<'_>, error: &Error) 
     }
 }
 
-/// Logs that a limit is used with another definition than the one its state was last used
-/// with: once per process for each limit name (whatever the key) and pair of definitions.
-fn warn_mismatch(rules: &[Rule], previous: &str) {
-    let Some(rule) = rules.iter().find(|rule| rule.signature() != previous) else {
+/// Logs that a limit (`mismatch`: its index in `rules`) is used with another definition than the
+/// one its state was last used with (its signature): once per process for each limit name
+/// (whatever the key) and pair of definitions.
+fn warn_mismatch(rules: &[Rule], mismatch: Option<(usize, String)>) {
+    let Some((index, previous)) = mismatch else {
+        return;
+    };
+    let Some(rule) = rules.get(index) else {
         return;
     };
     // `<kind>:<name>` without the key: the id's name ends at its first `:`.
@@ -829,7 +829,7 @@ fn warn_mismatch(rules: &[Rule], previous: &str) {
     if first {
         tracing::warn!(
             limit = %rule.member,
-            stored = previous,
+            stored = %previous,
             used = %rule.signature(),
             "a limit is used with another definition than the one its state was last used with \
              (normal while a deploy changes it; other identities of the same limiter, such as \
@@ -963,9 +963,16 @@ mod tests {
             "mismatch-test".to_owned(),
             "mismatch-test".to_owned(),
         );
+        let other = Rule::new(
+            Limit::Concurrency { limit: 2 },
+            "agreeing-test".to_owned(),
+            "agreeing-test".to_owned(),
+        );
         let logs = warnings(|| {
-            warn_mismatch(std::slice::from_ref(&rule), "w|10|1000");
-            warn_mismatch(std::slice::from_ref(&rule), "w|10|1000");
+            for _ in 0..2 {
+                let rules = [other.clone(), rule.clone()];
+                warn_mismatch(&rules, Some((1, "w|10|1000".to_owned())));
+            }
         });
         assert_eq!(logs.matches("another definition").count(), 1, "{logs}");
         assert!(
@@ -974,13 +981,8 @@ mod tests {
                 && logs.contains("w|5|1000"),
             "{logs}"
         );
-        // A definition that agrees with the stored one says nothing.
-        let other = Rule::new(
-            Limit::Concurrency { limit: 2 },
-            "agreeing-test".to_owned(),
-            "agreeing-test".to_owned(),
-        );
-        let logs = warnings(|| warn_mismatch(std::slice::from_ref(&other), "c|2"));
+        // Definitions that agree with the stored ones say nothing.
+        let logs = warnings(|| warn_mismatch(std::slice::from_ref(&other), None));
         assert!(logs.is_empty(), "{logs}");
         // A keyed limiter whose definition changed: one warning, not one per key.
         let logs = warnings(|| {
@@ -993,7 +995,7 @@ mod tests {
                     format!("keyed-test:{key}"),
                     "keyed-test".to_owned(),
                 );
-                warn_mismatch(std::slice::from_ref(&keyed), "w|5|1000");
+                warn_mismatch(&[keyed], Some((0, "w|5|1000".to_owned())));
             }
         });
         assert_eq!(logs.matches("another definition").count(), 1, "{logs}");
