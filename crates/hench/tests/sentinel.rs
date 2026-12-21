@@ -7,11 +7,14 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use hench::prelude::*;
+use hench::test_util::TestRedis;
 use hench::{Error, Hench, RedisConfig, redis_rs};
 use support::*;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 /// How long a sentinel may take to see a replica or to fail over.
 const SENTINEL_WAIT: Duration = Duration::from_secs(30);
@@ -98,6 +101,108 @@ async fn named_primary(port: u16) -> Option<u16> {
     .await
     .ok()?;
     addr.get(1)?.parse().ok()
+}
+
+/// A sentinel reduced to what the pool asks: it names the server at `127.0.0.1:primary` as the
+/// primary of any service, or answers nothing while that is 0.
+struct FakeSentinel {
+    port: u16,
+    primary: Arc<AtomicU16>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl FakeSentinel {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let primary = Arc::new(AtomicU16::new(0));
+        let named = primary.clone();
+        let accept = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let named = named.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(reader).lines();
+                    // Each command: `*<arguments>`, then a length and a value per argument.
+                    while let Ok(Some(head)) = lines.next_line().await {
+                        let count: usize = head[1..].parse().unwrap();
+                        let mut command = String::new();
+                        for index in 0..count * 2 {
+                            let line = lines.next_line().await.unwrap().unwrap();
+                            if index == 1 {
+                                command = line.to_uppercase();
+                            }
+                        }
+                        let port = named.load(Ordering::SeqCst).to_string();
+                        let reply = match (port.as_str(), command.as_str()) {
+                            ("0", _) => continue,
+                            (_, "SENTINEL") => {
+                                format!("*2\r\n$9\r\n127.0.0.1\r\n${}\r\n{port}\r\n", port.len())
+                            }
+                            _ => "+OK\r\n".to_owned(),
+                        };
+                        if writer.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            port,
+            primary,
+            accept,
+        }
+    }
+
+    /// Names the server behind `proxy`.
+    fn name(&self, proxy: &Proxy) {
+        let port = proxy.url().rsplit(':').next().unwrap().parse().unwrap();
+        self.primary.store(port, Ordering::SeqCst);
+    }
+
+    /// A pool of this sentinel's service, with short timeouts.
+    fn config(&self) -> RedisConfig {
+        RedisConfig::new(format!("redis+sentinel://127.0.0.1:{}/mymaster", self.port))
+            .connection_timeout(Duration::from_millis(200))
+            .response_timeout(Duration::from_millis(200))
+            .reconnect_retries(0)
+    }
+}
+
+impl Drop for FakeSentinel {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+/// The primary's host dies (nothing answers, and no connection is closed): a process that only
+/// pushes follows the sentinel to the new primary.
+#[tokio::test]
+async fn clients_follow_the_primary_when_the_old_one_goes_silent() {
+    let (old, new) = (TestRedis::start().await, TestRedis::start().await);
+    let old_proxy = Proxy::start(old.socket_path()).await;
+    let new_proxy = Proxy::start(new.socket_path()).await;
+    let sentinel = FakeSentinel::start().await;
+    sentinel.name(&old_proxy);
+    let pool = RedisPool::lazy(sentinel.config()).unwrap();
+    let client = Client::new(pool);
+    wait_for("a push to the old primary", WAIT, || async {
+        Echo::perform_async(&client, ("before".into(),))
+            .await
+            .is_ok()
+    })
+    .await;
+    old_proxy.set_partitioned(true);
+    old_proxy.silence_open_connections();
+    sentinel.name(&new_proxy);
+    wait_for("a push to the new primary", WAIT, || async {
+        Echo::perform_async(&client, ("after".into(),))
+            .await
+            .is_ok()
+    })
+    .await;
+    assert!(queue_size(&new.pool().await, "default").await >= 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -7,7 +7,7 @@ mod batch_support;
 mod support;
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use batch_support::*;
 use hench::batch::{BatchDefaults, BatchError, BatchEvent, Committed, Stage, Workflow};
@@ -491,7 +491,7 @@ async fn an_unconfirmed_commit_is_settled_by_its_commit_id() {
     let mut defaults = BatchDefaults::default();
     defaults.commit_timeout = Duration::from_secs(1);
     let client = Client::new(impatient).with_batch_defaults(defaults);
-    // Loads the script (a later EVALSHA runs once the pause ends).
+    // Loads the script (a later EVALSHA runs once the stall ends).
     Batch::new(&client).commit().await.unwrap();
     let bid = "0000000000000000000c0de1";
     let define = |client: &Client| {
@@ -508,18 +508,16 @@ async fn an_unconfirmed_commit_is_settled_by_its_commit_id() {
                 Ok::<_, hench::Error>(())
             })
     };
-    let pause = Duration::from_millis(2_500);
-    let paused_at = Instant::now();
-    cmd::<()>(
-        &direct,
-        &redis_cmd!("CLIENT", "PAUSE", pause.as_millis() as u64, "ALL"),
-    )
-    .await;
+    allow_long_scripts(&direct).await;
+    let patient = RedisPool::from_config(redis.config().response_timeout(Duration::from_secs(30)))
+        .await
+        .unwrap();
+    let stall = tokio::spawn(async move {
+        cmd::<i64>(&patient, &redis_cmd!("EVAL", BUSY_LOOP, 0, 2_500)).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let unconfirmed = define(&client).await.unwrap_err();
-    assert!(
-        paused_at.elapsed() < pause,
-        "it gave up before the pause ended"
-    );
+    assert!(!stall.is_finished(), "it gave up before the stall ended");
     assert_eq!(
         batch_error(unconfirmed),
         BatchError::Unconfirmed {
@@ -527,15 +525,28 @@ async fn an_unconfirmed_commit_is_settled_by_its_commit_id() {
             commit_id: "import-9".to_owned()
         }
     );
-    tokio::time::sleep(pause.saturating_sub(paused_at.elapsed()) + Duration::from_millis(200))
-        .await;
-    let settled = define(&Client::new(direct.clone())).await.unwrap();
-    assert!(
-        settled.already_applied,
-        "a send held by the pause applied it"
-    );
+    stall.await.unwrap();
+    // Redis now runs what it received during the stall: that send, or this one, applies it.
+    define(&Client::new(direct.clone())).await.unwrap();
     assert_eq!(queue_size(&direct, "default").await, 3);
     assert_eq!(status_of(&Client::new(direct), bid).await.total, 3);
+}
+
+/// A commit sent on a connection that went silent times out; the resends go through a new
+/// connection.
+#[tokio::test]
+async fn a_commit_is_sent_again_on_a_new_connection_after_a_timeout() {
+    let redis = TestRedis::start().await;
+    let proxy = Proxy::start(redis.socket_path()).await;
+    let config = RedisConfig::new(proxy.url()).response_timeout(Duration::from_millis(200));
+    let mut defaults = BatchDefaults::default();
+    defaults.commit_timeout = Duration::from_secs(10);
+    let client =
+        Client::new(RedisPool::from_config(config).await.unwrap()).with_batch_defaults(defaults);
+    Batch::new(&client).commit().await.unwrap();
+    proxy.silence_open_connections();
+    let committed = Batch::new(&client).commit().await.unwrap();
+    assert_eq!(status_of(&client, &committed.bid).await.total, 0);
 }
 
 /// D10: more pushes than `batch_max_commit_jobs` fail at the push; nothing is written.

@@ -3,8 +3,8 @@
 //!
 //! The sentinels are asked for the primary (`SENTINEL GET-MASTER-ADDR-BY-NAME`, in the order
 //! the URL lists them) when a connection to it is opened, and again after a failover (a
-//! `READONLY` reply, or a dropped or refused connection): the server they name is checked
-//! (`ROLE`) before it is used.
+//! `READONLY` reply, a timeout, or a dropped or refused connection): the server they name is
+//! checked (`ROLE`) before it is used.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;

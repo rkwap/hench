@@ -442,7 +442,8 @@ Implementation notes (spine):
 - Failover retry lives in `RedisPool::with_retry`: `READONLY`/`NOREPLICAS`/`UNBLOCKED` are
   detected structurally (also inside an aborted `MULTI`), replace the shared connection and
   retry once; dropped/refused connections retry once on the auto-reconnecting connection;
-  timeouts are never retried (the command may have run).
+  timeouts are never retried (the command may have run), but replace the shared connection
+  too (§5).
 - Raw `push` applies only `default_job_options` (as Sidekiq does for string classes); typed
   pushes apply `Job::options()` too. `default_job_options(opts)` (builder, `Testing`,
   `Client::with_default_job_options`) merges `opts` over the current defaults, like Sidekiq's
@@ -557,10 +558,18 @@ Spine details:
   `blocking_conn(block)` opens a dedicated `ConnectionManager` whose response timeout is
   `block + max(response_timeout, 1 s)`; `reconnect()`; `with_retry(..)`; `ping()`;
   `RedisPool::detached()` backs fake/inline clients (every connection request fails).
+  An error that would last on the shared connection replaces it: a failover, a timeout (the
+  other end may be gone without a word, or hung, and redis-rs keeps the connection for as long
+  as the kernel does; Sidekiq closes its socket too) and a refused password (which redis-rs
+  never tries again). Connections carry a generation, so operations that fail together replace
+  them once. This lives in the crate-internal `run_once(..)`, which `with_retry` and everything
+  sent only once go through; the pool does not see the errors of commands sent on `conn()`.
   `RedisConfig` defaults: connection and response timeouts 3 s (Sidekiq's), 6 reconnection
   attempts with 100 ms–2 s exponential backoff. Every TCP connection (to a server, a sentinel
   or the primary a sentinel names) has `TCP_NODELAY` on: redis-rs leaves it off, and Nagle's
-  algorithm on a shared multiplexed connection holds commands back by up to a round trip. `from_config` (and so `build`) logs the URL
+  algorithm on a shared multiplexed connection holds commands back by up to a round trip; and
+  TCP keep-alive probes after 60 s without traffic, so that NATs and load balancers do not
+  forget idle connections. `from_config` (and so `build`) logs the URL
   (redacted) and where it came from (`REDIS_URL`, the variable `REDIS_PROVIDER` names, or the
   default) at info level, like Sidekiq, then connects with attempts of its own: retried while
   Redis is unreachable or not ready (`LOADING`, ...), but failing at once on errors no retry
@@ -583,7 +592,7 @@ Spine details:
   (`SENTINEL GET-MASTER-ADDR-BY-NAME`, with the configured timeouts) until one names a server
   whose `ROLE` is `master`, and remembers it. Shared connections are opened to the known
   primary; `reconnect()` (after `READONLY`, ...) forgets it, and behind Sentinel `with_retry`
-  also asks again after a dropped or refused connection; every dedicated connection
+  also asks again after a timeout or a dropped or refused connection; every dedicated connection
   (`blocking_conn`: fetchers, the liveness thread) asks afresh, since one is opened after an
   error. A lookup that finds a new address drops the shared connections. Lookups run one at a
   time and callers waiting for one take its result. No sentinel knowing the service fails at
@@ -898,8 +907,7 @@ Spine details:
 - **Counter flushes** (`flush.rs`, crate-internal, shared by the stats and the metrics
   tracker): counts added to Redis by a heartbeat must be counted once although a reply that
   timed out does not mean the write was dropped (Redis runs the requests it received; a
-  stalled server — a long script, a fork, a paused VM — runs them when it continues; redis-rs
-  keeps the connection after a timeout). Each `Flusher` (one per `Stats`, one per metrics
+  stalled server — a long script, a fork, a paused VM — runs them when it continues). Each `Flusher` (one per `Stats`, one per metrics
   `Tracker`) numbers its batches (1, 2, ...) and keeps the batch being written until Redis
   confirms it; the next flush sends it again, unchanged (same keys, so metrics stay in the
   minute of their first attempt), before taking new counts, which accumulate meanwhile. A

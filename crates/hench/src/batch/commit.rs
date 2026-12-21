@@ -367,47 +367,53 @@ async fn send(
     bid: &str,
     commit_id: &str,
 ) -> Result<(CommitReply, bool)> {
+    let unconfirmed = || {
+        Error::Batch(BatchError::Unconfirmed {
+            bid: bid.to_owned(),
+            commit_id: commit_id.to_owned(),
+        })
+    };
     // `None`: beyond what the clock can tell (`Duration::MAX`), so never.
     let deadline = Instant::now().checked_add(timeout);
+    let left = || {
+        deadline.map_or(Duration::MAX, |at| {
+            at.saturating_duration_since(Instant::now())
+        })
+    };
     let mut pause = MIN_RESEND_PAUSE;
     let mut maybe_applied = false;
     loop {
-        let error = match redis.conn().await {
-            Ok(mut conn) => match scripts::commit_once(&mut conn, keys, argv).await {
-                Ok(reply) => return Ok((scripts::parse_commit(reply)?, maybe_applied)),
-                Err(error) => {
-                    if let Some(refusal) = commit_refusal(&error, jobs) {
-                        return Err(refusal);
-                    }
-                    match sent(&error) {
-                        // A server not ready to run this send (loading its data, busy) says
-                        // nothing about an earlier one, which it may have applied.
-                        Sent::Definite if maybe_applied && is_transient(&error) => {}
-                        Sent::Definite => return Err(Error::Redis(error)),
-                        Sent::Unknown => maybe_applied = true,
-                        Sent::Failover => redis.reconnect(),
-                        Sent::Never if !maybe_applied => return Err(Error::Redis(error)),
-                        Sent::Never => {}
-                    }
-                    Error::Redis(error)
+        let attempt = redis
+            .run_once(|mut conn| async move { scripts::commit_once(&mut conn, keys, argv).await });
+        // Opening a new connection after a timeout can take longer than what is left.
+        let Ok(attempt) = tokio::time::timeout(left(), attempt).await else {
+            return Err(unconfirmed());
+        };
+        let error = match attempt {
+            Ok(Ok(reply)) => return Ok((scripts::parse_commit(reply)?, maybe_applied)),
+            Ok(Err(error)) => {
+                if let Some(refusal) = commit_refusal(&error, jobs) {
+                    return Err(refusal);
                 }
-            },
+                match sent(&error) {
+                    // A server not ready to run this send (loading its data, busy) says nothing
+                    // about an earlier one, which it may have applied.
+                    Sent::Definite if maybe_applied && is_transient(&error) => {}
+                    Sent::Definite => return Err(Error::Redis(error)),
+                    Sent::Unknown => maybe_applied = true,
+                    Sent::Never if !maybe_applied => return Err(Error::Redis(error)),
+                    // `run_once` replaced the connection after a failover.
+                    Sent::Failover | Sent::Never => {}
+                }
+                Error::Redis(error)
+            }
             // No connection: nothing was sent this time.
             Err(error) if !maybe_applied => return Err(error),
             Err(error) => error,
         };
-        let left = deadline.map_or(Duration::MAX, |at| {
-            at.saturating_duration_since(Instant::now())
-        });
+        let left = left();
         if left.is_zero() {
-            return Err(if maybe_applied {
-                Error::Batch(BatchError::Unconfirmed {
-                    bid: bid.to_owned(),
-                    commit_id: commit_id.to_owned(),
-                })
-            } else {
-                error
-            });
+            return Err(if maybe_applied { unconfirmed() } else { error });
         }
         tracing::warn!(
             %error,

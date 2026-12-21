@@ -268,13 +268,17 @@ impl JobRecord {
         }
         let (key, value) = (&key, &self.value);
         let attempt: Result<u64> = async {
-            let mut conn = self.api.redis().conn().await?;
-            Ok(::redis::cmd("LREM")
-                .arg(key)
-                .arg(1)
-                .arg(value)
-                .query_async(&mut conn)
-                .await?)
+            let redis = self.api.redis();
+            Ok(redis
+                .run_once(|mut conn| async move {
+                    ::redis::cmd("LREM")
+                        .arg(key)
+                        .arg(1)
+                        .arg(value)
+                        .query_async(&mut conn)
+                        .await
+                })
+                .await??)
         }
         .await;
         let error = match attempt {

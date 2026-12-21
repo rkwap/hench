@@ -248,8 +248,10 @@ impl Flusher {
             invocation.arg(write);
         }
         // Sent once: a lost reply is resolved by sending the batch again later.
-        let mut conn = redis.conn().await?;
-        let failed: i64 = invocation.invoke_async(&mut conn).await?;
+        let invocation = &invocation;
+        let failed: i64 = redis
+            .run_once(|mut conn| async move { invocation.invoke_async(&mut conn).await })
+            .await??;
         match failed {
             -1 => tracing::debug!(
                 batch = unconfirmed.number,

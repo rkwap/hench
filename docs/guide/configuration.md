@@ -71,7 +71,7 @@ With Redis Sentinel, give the sentinels and the name they monitor the primary un
 `redis+sentinel://:password@sentinel-1:26379,sentinel-2:26379/mymaster` (the password and an
 optional `/db` after the name are the primary's; `?sentinel_password=...` is the sentinels').
 Clients and workers ask the sentinels for the primary, and ask again after a failover (a
-`READONLY` reply or a lost connection), so they follow it. TLS through Sentinel is not
+`READONLY` reply, a timeout or a lost connection), so they follow it. TLS through Sentinel is not
 supported yet (see the [roadmap](../ROADMAP.md)).
 
 ## Command line and configuration file
