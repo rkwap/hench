@@ -398,9 +398,11 @@ impl Tab {
         &self.path
     }
 
-    /// `true` when the link is relative to the dashboard.
+    /// `true` when the link is relative to the dashboard: no leading `/`, and no scheme (a query
+    /// may hold a URL).
     pub(crate) fn is_relative(&self) -> bool {
-        !self.path.starts_with('/') && !self.path.contains("://")
+        let head = self.path.split(['/', '?', '#']).next().unwrap_or_default();
+        !self.path.starts_with('/') && !head.contains(':')
     }
 
     /// The `href` of the tab for a dashboard mounted at `prefix`.
@@ -412,12 +414,14 @@ impl Tab {
         }
     }
 
-    /// `true` when the dashboard path `path` (e.g. `/reports/7`) belongs to this tab.
+    /// `true` when the dashboard path `path` (e.g. `/reports/7`) belongs to this tab, whatever
+    /// the query of its link.
     pub(crate) fn is_active(&self, path: &str) -> bool {
         if !self.is_relative() {
             return false;
         }
-        let own = self.path.trim_start_matches("./").trim_end_matches('/');
+        let own = self.path.split(['?', '#']).next().unwrap_or_default();
+        let own = own.trim_start_matches("./").trim_end_matches('/');
         let path = path.trim_start_matches('/');
         !own.is_empty()
             && (path == own
@@ -535,5 +539,31 @@ mod tests {
         };
         assert_eq!(absolute.href("/hench"), "/admin");
         assert!(!absolute.is_active("/admin"));
+        let url = Tab {
+            name: "Wiki".into(),
+            path: "https://wiki.example/?a=b".into(),
+        };
+        assert_eq!(url.href("/hench"), "https://wiki.example/?a=b");
+        assert!(!url.is_active("/wiki"));
+    }
+
+    #[test]
+    fn tabs_may_have_a_query() {
+        for path in [
+            "reports?day=1",
+            "./reports/?from=https://app.example/",
+            "reports#a://b",
+        ] {
+            assert!(is_safe_link(path), "{path}");
+            let tab = Tab {
+                name: "Reports".into(),
+                path: path.into(),
+            };
+            let shown = path.trim_start_matches("./");
+            assert_eq!(tab.href("/hench"), format!("/hench/{shown}"));
+            assert!(tab.is_active("/reports"), "{path}");
+            assert!(tab.is_active("/reports/7"), "{path}");
+            assert!(!tab.is_active("/reportsx"), "{path}");
+        }
     }
 }
