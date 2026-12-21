@@ -82,6 +82,11 @@ fi
 
 # run <name>: one run against a fresh redis-server; its line goes to $work/line.
 run() {
+  # A server already there would answer the ping below for this one, which could not start.
+  if redis-cli -p "$port" ping >/dev/null 2>&1; then
+    echo "throughput: a Redis server already listens on port $port (choose another with --port)" >&2
+    exit 1
+  fi
   redis-server --port "$port" --bind 127.0.0.1 --save '' --appendonly no --dir "$work" \
     --logfile "$work/redis.log" &
   redis_pid=$!
