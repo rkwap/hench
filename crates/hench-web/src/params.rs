@@ -17,7 +17,7 @@ pub(crate) const MAX_COUNT: usize = 999;
 pub(crate) const MAX_FILTER_CHARS: usize = 256;
 
 /// Parameters kept when a link or redirect carries the current list position along.
-pub(crate) const SAFE_PARAMS: [&str; 5] = ["page", "count", "direction", "substr", "only"];
+pub(crate) const SAFE_PARAMS: [&str; 6] = ["page", "count", "direction", "substr", "only", "sort"];
 
 /// A parsed query string (repeated keys are kept in order).
 #[derive(Debug, Default, Clone)]
@@ -218,6 +218,18 @@ pub(crate) fn carry(raw: &str, overrides: &[(&str, &str)]) -> String {
     query_string(&pairs)
 }
 
+/// What a list's filter form sends along with its text, as hidden fields: the [`SAFE_PARAMS`]
+/// of a raw query string but the filter itself and the page (matches start on the first).
+pub(crate) fn filter_fields(raw: &str) -> Vec<(&'static str, String)> {
+    let query = Query::parse(raw);
+    SAFE_PARAMS
+        .into_iter()
+        .filter(|name| !matches!(*name, "substr" | "page"))
+        .filter_map(|name| Some((name, query.get(name)?.to_owned())))
+        .filter(|(_, value)| !value.is_empty())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +334,17 @@ mod tests {
             "?page=2&direction=asc&only=jobs"
         );
         assert_eq!(carry("page=2&substr=x", &[("page", "")]), "?substr=x");
+        assert_eq!(carry("sort=name&page=2", &[]), "?page=2&sort=name");
         assert_eq!(carry("", &[]), "");
+    }
+
+    #[test]
+    fn filter_forms_keep_the_order_and_the_page_size() {
+        assert_eq!(
+            filter_fields("page=3&substr=x&direction=asc&count=50&jid=abc&sort="),
+            [("count", "50".to_owned()), ("direction", "asc".to_owned())]
+        );
+        assert_eq!(filter_fields("sort=name"), [("sort", "name".to_owned())]);
+        assert!(filter_fields("").is_empty());
     }
 }

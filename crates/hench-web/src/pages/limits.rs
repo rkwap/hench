@@ -26,7 +26,7 @@ use crate::extension::JobInfoRow;
 use crate::flash::{Notice, NoticeKind};
 use crate::form::{self, PostForm};
 use crate::format::{self, TimeView};
-use crate::params::{Query, query_string};
+use crate::params::{self, Query, query_string};
 use crate::strings::limits::{self as texts, Texts};
 use crate::strings::{EN, Strings, errors};
 use crate::templates::Layout;
@@ -123,9 +123,10 @@ pub(crate) struct LimitsPage {
     pub(crate) list_url: String,
     pub(crate) filter_action: String,
     pub(crate) filter_value: String,
+    /// The order and the page size, which filtering keeps.
+    pub(crate) filter_fields: Vec<(&'static str, String)>,
+    pub(crate) clear_href: String,
     pub(crate) sorts: Vec<SortLink>,
-    /// The `sort` parameter of the page, carried by the bulk form.
-    pub(crate) sort: &'static str,
     pub(crate) empty_text: &'static str,
 }
 
@@ -354,10 +355,14 @@ async fn render_list(ctx: &Ctx) -> WebResult<Response> {
         rows,
         pager,
         filter_action: list_url.clone(),
-        list_url,
         filter_value: filter.clone().unwrap_or_default(),
+        filter_fields: params::filter_fields(&ctx.query),
+        clear_href: format!(
+            "{list_url}{}",
+            params::carry(&ctx.query, &[("substr", ""), ("page", "")])
+        ),
+        list_url,
         sorts,
-        sort,
         empty_text: if filter.is_some() {
             texts::EN.no_matches
         } else {
@@ -414,16 +419,7 @@ pub(crate) async fn bulk(ctx: Ctx, form: PostForm) -> Response {
 }
 
 async fn reset_selected(ctx: &Ctx, form: &PostForm) -> WebResult<Response> {
-    // Back to the list as it was: `back_to` carries the page, size and filter, the form its sort.
-    let mut back = ctx.back_to("/limits");
-    if let Some(sort) = form
-        .get("sort")
-        .filter(|sort| matches!(*sort, "name" | "refused"))
-    {
-        back.push(if back.contains('?') { '&' } else { '?' });
-        back.push_str("sort=");
-        back.push_str(sort);
-    }
+    let back = ctx.back_to("/limits");
     if !form.has("reset") {
         return Err(WebError::BadRequest(errors::NO_ACTION.to_owned()));
     }
