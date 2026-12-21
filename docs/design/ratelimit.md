@@ -772,7 +772,7 @@ All keys come from `hench::keys` helpers; un-namespaced like every hench key. Th
 Identity rules: `name` is 1 to 100 characters of `[A-Za-z0-9_.-]`, not `.` or `..` (dot segments in the
 dashboard's and the JSON API's URLs, round 3) (`~` and `@` are reserved for generated
 names: duplicate limits inside a throttle get `~2`, `~3`; queue limits use `@<queue>`); `key` is any UTF-8
-text without NUL of at most 128 bytes, else `#` + 22 base64url characters of its SHA-256 (crate-wide helper). `id` = `name` or `name:key`
+text of at most 128 bytes, not empty and without NUL, else (from data: never refused) `#` + 22 base64url characters of its SHA-256 (crate-wide helper). `id` = `name` or `name:key`
 (the first `:` separates them: names have none).
 
 Memory (measured, Redis 7.0.15, Appendix A): window state about 10 bytes per unit (1 160 B at 100, 10.4 KB

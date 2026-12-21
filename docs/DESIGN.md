@@ -2582,7 +2582,7 @@ cost / limit for the rate kinds; for concurrency the decaying average hold `hold
 the 24-hour average, else the caller's expected hold (a throttle's: this process's average for
 the throttle, else 25 ms doubled by each earlier parking of the job), at least 1 ms. The reply
 says whether the refusal gave a new place, kept the caller's or gave none. Refusals are counted
-only when a new place is given.
+unless the caller kept its place.
 
 **Limiters.** `Limiter::{concurrent, window, bucket, leaky, points, all, unlimited}`, `.key`,
 `.max_wait` (5 s), `.lease` (30 s), `.reschedules`, `.max_delay`, `.backoff`, `.spread`,
