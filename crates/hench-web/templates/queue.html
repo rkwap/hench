@@ -24,7 +24,7 @@
   </header>
 
   <div class="toolbar">
-    <nav class="segmented" aria-label="{{ s.position }}">
+    <nav class="segmented" aria-label="{{ s.order }}">
       <a href="{{ newest_href }}"{% if !ascending %} aria-current="true"{% endif %}>{{ s.newest_first }}</a>
       <a href="{{ oldest_href }}"{% if ascending %} aria-current="true"{% endif %}>{{ s.oldest_first }}</a>
     </nav>
