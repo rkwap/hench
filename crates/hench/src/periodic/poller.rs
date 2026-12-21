@@ -68,7 +68,7 @@ mod running {
     use crate::config::ErrorContext;
     use crate::error::{Error, JobError, Result};
     use crate::keys;
-    use crate::launcher::Engine;
+    use crate::launcher::{Engine, later};
     use crate::payload::{JobPayload, generate_jid, now_millis, now_secs_f64};
     use crate::periodic::PeriodicMeta;
     use crate::periodic::clock::Clock;
@@ -191,7 +191,7 @@ mod running {
         poller.register_or_report().await;
         let config = engine.config.clone();
         let check_every = config.periodic_check_interval;
-        let mut next_check = Instant::now() + check_every;
+        let mut next_check = later(check_every).into_std();
         let mut next_register = Instant::now() + REGISTER_RETRY.min(check_every);
         while !engine.stopping.is_cancelled() {
             let pause = if config.periodic_poller {
@@ -234,7 +234,7 @@ mod running {
             }
             if Instant::now() >= next_check {
                 poller.check_registration().await;
-                next_check = Instant::now() + check_every;
+                next_check = later(check_every).into_std();
             }
             let until_check = next_check.saturating_duration_since(Instant::now());
             let jitter = JITTER

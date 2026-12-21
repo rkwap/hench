@@ -56,7 +56,7 @@ use crate::client::Stored;
 use crate::config::{Config, ErrorContext};
 use crate::error::{Error, JobError, Result};
 use crate::keys;
-use crate::launcher::{Engine, lock};
+use crate::launcher::{Engine, later, lock};
 use crate::payload::{JobPayload, now_millis, now_secs_f64};
 use crate::processor::is_unavailable;
 use crate::redis::RedisPool;
@@ -118,7 +118,7 @@ impl Wakeups {
 
     /// Asks for a poll when a job parked for `delay` comes due.
     pub(crate) fn after(&self, delay: Duration) {
-        self.at(tokio::time::Instant::now() + delay + Self::MARGIN);
+        self.at(later(delay.saturating_add(Self::MARGIN)));
     }
 
     /// Asks for a poll at `at`.
@@ -166,7 +166,7 @@ impl Wakeups {
 /// Sleeps `pause`, or until the earliest wake-up before its end (see [`Wakeups`]). `false`
 /// once the process is quiet.
 async fn sleep_until_poll(engine: &Engine, pause: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + pause;
+    let deadline = later(pause);
     loop {
         // Registered before the wake-ups are read, so that one added meanwhile is noticed.
         let earlier = engine.wakeups.earlier.notified();
@@ -698,6 +698,15 @@ mod tests {
             wakeups.next(),
             Some(now + Duration::from_secs(1) + Wakeups::MARGIN)
         );
+    }
+
+    /// A delay beyond what the clock can count (a `Duration::MAX` maximum) is far, not a panic.
+    #[tokio::test]
+    async fn wakeups_accept_any_delay() {
+        let wakeups = Wakeups::default();
+        wakeups.after(Duration::MAX);
+        assert_eq!(wakeups.len(), 1);
+        assert!(wakeups.next() > Some(tokio::time::Instant::now() + Duration::from_secs(1 << 30)));
     }
 
     #[tokio::test(start_paused = true)]

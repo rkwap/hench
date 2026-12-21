@@ -582,6 +582,24 @@ async fn parked_jobs_come_back_at_their_slots_not_at_the_next_scheduler_poll() {
     started.launcher.stop().await.unwrap();
 }
 
+/// A poll interval beyond what the clock can count means "never", not a scheduler that dies: it
+/// still serves the wake-ups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parked_jobs_come_back_to_a_scheduler_that_never_polls() {
+    let redis = TestRedis::start().await;
+    let started = start(&redis, 2, Throttle::new("slow").concurrency(1), |builder| {
+        builder.poll_interval_average(Duration::MAX)
+    })
+    .await;
+    let client = started.hench.client().clone();
+    for index in 0..2 {
+        push(&client, &format!("k{index}"), 300, "").await;
+    }
+    wait_for("both jobs", WAIT, || async { started.log.finished() == 2 }).await;
+    assert_eq!(started.log.max_overlap(), 1);
+    started.launcher.stop().await.unwrap();
+}
+
 /// What the executions of [`Relay`] saw.
 #[derive(Default)]
 struct RelayProbe {

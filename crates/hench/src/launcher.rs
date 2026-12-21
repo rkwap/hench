@@ -367,7 +367,7 @@ impl Outage {
 }
 
 /// The instant `duration` from now, or a far future one if that overflows.
-fn later(duration: Duration) -> Instant {
+pub(crate) fn later(duration: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(duration)
         .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 60 * 60))

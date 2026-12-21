@@ -50,6 +50,7 @@ use crate::client::Stored;
 use crate::config::{CapsuleConfig, Config, FetchStrategy, QueueMode};
 use crate::error::{Error, Result};
 use crate::keys;
+use crate::launcher::later;
 use crate::payload::JobPayload;
 use crate::redis::{RedisConnection, RedisPool};
 use crate::retry::MorgueBounds;
@@ -1345,7 +1346,7 @@ impl<'a> RecoveryLock<'a> {
 
     /// Waits `time`, keeping the lock; `false` once another process holds it.
     async fn wait(&self, time: Duration) -> Result<bool> {
-        let until = tokio::time::Instant::now() + time;
+        let until = later(time);
         let step = (self.margin / 2).max(Duration::from_millis(1));
         loop {
             let left = until.saturating_duration_since(tokio::time::Instant::now());
@@ -1742,6 +1743,17 @@ mod redis_tests {
         assert!(pushed.enqueued_at.is_some());
         let queues: Vec<String> = query(&pool, ::redis::cmd("SMEMBERS").arg(keys::QUEUES)).await;
         assert_eq!(queues, ["default"]);
+    }
+
+    /// An orphan grace beyond what the clock can count waits; it used to panic.
+    #[tokio::test]
+    async fn the_recovery_lock_is_kept_for_any_grace() {
+        let redis = TestRedis::start().await;
+        let pool = redis.pool().await;
+        let lock = RecoveryLock::new(&pool, "host:1:abc", Duration::from_millis(100));
+        let waited =
+            tokio::time::timeout(Duration::from_millis(100), lock.wait(Duration::MAX)).await;
+        assert!(waited.is_err(), "{waited:?}");
     }
 
     #[tokio::test]
