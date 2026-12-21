@@ -526,8 +526,8 @@ impl CronTiming {
                 continue;
             }
             // The second pass of a repeated interval: a fixed-time tick ran in the first.
-            match self.second_pass_end(candidate)? {
-                Some(end) => from = end - 1,
+            match self.second_pass(candidate)? {
+                Some((_, end)) => from = end - 1,
                 None => return Ok(candidate),
             }
         }
@@ -599,9 +599,9 @@ impl CronTiming {
         Ok(None)
     }
 
-    /// When `t` lies in the second pass of a repeated interval (clocks moved back), the end of
-    /// that pass (the first instant whose wall clock time was not seen before).
-    fn second_pass_end(&self, t: i64) -> Result<Option<i64>, TimingError> {
+    /// When `t` lies in the second pass of a repeated interval (clocks moved back), the start
+    /// and the end of that pass (the first instant whose wall clock time was not seen before).
+    fn second_pass(&self, t: i64) -> Result<Option<(i64, i64)>, TimingError> {
         let Some(transition) = self.tz.preceding(timestamp(t + 1)?).next() else {
             return Ok(None);
         };
@@ -609,7 +609,7 @@ impl CronTiming {
         let before = self.tz.to_offset(timestamp(at - 1)?);
         let repeated = i64::from(before.seconds() - transition.offset().seconds());
         if repeated > 0 && t < at + repeated {
-            Ok(Some(at + repeated))
+            Ok(Some((at, at + repeated)))
         } else {
             Ok(None)
         }
@@ -667,6 +667,14 @@ impl CronTiming {
         let mut probe = t;
         for _ in 0..MAX_ROUNDS {
             let candidate = self.backward(probe)?;
+            // The second pass of a repeated interval holds no fixed-time tick: skip it at once
+            // (tick by tick, a dense list would use up the rounds).
+            if self.fixed
+                && let Some((start, _)) = self.second_pass(candidate)?
+            {
+                probe = start - 1;
+                continue;
+            }
             let first = self.next_after(candidate - 1)?;
             // With the fixed-time rules applied here, the forward sequence may also hold a tick
             // after the candidate (the end of a skipped interval): walk it.
@@ -1359,7 +1367,7 @@ mod tests {
     #[test]
     fn fixed_times_match_vixie_cron_minute_by_minute() {
         type Case = (&'static str, &'static str, &'static str, fn(&Zoned) -> bool);
-        let cases: [Case; 16] = [
+        let cases: [Case; 18] = [
             // Single values: in the gap, in the hour before it (once, not again after the gap)
             // and in the repeated hour.
             ("30 2 * * *", "Europe/Paris", "2026-03-28T00:00:00Z", |t| {
@@ -1449,6 +1457,23 @@ mod tests {
                 "2026-10-03T00:00:00Z",
                 |t| t.hour() == 2 && matches!(t.minute(), 10 | 50),
             ),
+            // Every minute of the repeated hour, and more than a dozen ticks of it.
+            (
+                "0-59 2 * * *",
+                "Europe/Paris",
+                "2026-10-24T00:00:00Z",
+                |t| t.hour() == 2,
+            ),
+            (
+                "10-50/2 1-2 * * *",
+                "America/New_York",
+                "2026-10-31T00:00:00Z",
+                |t| {
+                    matches!(t.hour(), 1 | 2)
+                        && (10..=50).contains(&t.minute())
+                        && t.minute() % 2 == 0
+                },
+            ),
         ];
         for (expression, zone, from, matches) in cases {
             let timing = cron(expression, zone);
@@ -1460,17 +1485,16 @@ mod tests {
                 expected,
                 "{expression} in {zone} from {from}"
             );
-            for &run in &expected {
-                assert_eq!(
-                    timing.latest_at_or_before(run).unwrap(),
-                    run,
-                    "{expression}"
-                );
-                assert_eq!(
-                    timing.latest_at_or_before(run + 59).unwrap(),
-                    run,
-                    "{expression}"
-                );
+            // Backwards too: from every run, and from every half hour.
+            let from_runs = expected.iter().flat_map(|&run| [run, run + 59]);
+            for t in from_runs.chain((start..=end).step_by(1_800)) {
+                if let Some(&latest) = expected.iter().rev().find(|&&run| run <= t) {
+                    assert_eq!(
+                        timing.latest_at_or_before(t).unwrap(),
+                        latest,
+                        "{expression} in {zone} at {t}"
+                    );
+                }
             }
         }
     }
