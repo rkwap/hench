@@ -240,6 +240,85 @@ async fn a_lease_taken_by_another_holder_is_lost() {
     other.release().await.unwrap();
 }
 
+/// Makes Redis answer nobody for `ms`: commands sent meanwhile run after it.
+async fn pause(pool: &RedisPool, ms: u64) {
+    let _: String = cmd(pool, &redis_cmd!("CLIENT", "PAUSE", ms, "ALL")).await;
+}
+
+#[tokio::test]
+async fn an_acquisition_dropped_before_its_reply_gives_its_slot_back() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let limiter = Limiter::concurrent("dropped-acquire", 1).max_wait(Duration::ZERO);
+    let (state, stats) = (
+        keys::limit_state('c', "dropped-acquire"),
+        keys::limit_stats('c', "dropped-acquire"),
+    );
+    // Once before, so that Redis knows the scripts: the next call is a single request.
+    limiter
+        .acquire(&pool)
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+    pause(&pool, 1_000).await;
+    let dropped = tokio::time::timeout(Duration::from_millis(50), limiter.acquire(&pool)).await;
+    assert!(dropped.is_err(), "answered during the pause");
+    // Redis grants it all the same, to nobody.
+    wait_for("the grant", WAIT, || async {
+        hgetall(&pool, &stats).await["g"] == "2"
+    })
+    .await;
+    wait_for("the slot given back", WAIT, || async {
+        zcard(&pool, &state).await == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_release_dropped_before_it_completes_is_done_in_the_background() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    // Once before, so that Redis knows the scripts: the next releases are single requests.
+    let warm = Limiter::concurrent("warm", 1).acquire(&pool).await.unwrap();
+    warm.release().await.unwrap();
+    // While a renewal is on its way (sent every third of a lease, answered after the pause):
+    // the release waits for it.
+    let renewed = Limiter::concurrent("dropped-release", 1).lease(Duration::from_secs(1));
+    let stats = keys::limit_stats('c', "dropped-release");
+    let permit = renewed.acquire(&pool).await.unwrap();
+    pause(&pool, 900).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let dropped = tokio::time::timeout(Duration::from_millis(50), permit.release()).await;
+    assert!(dropped.is_err(), "answered during the pause");
+    // A hold, or an overage if this machine stalled past the end of the lease: a release either
+    // way.
+    wait_for("the release", WAIT, || async {
+        let stats = hgetall(&pool, &stats).await;
+        stats.contains_key("h") || stats.contains_key("ov")
+    })
+    .await;
+    assert_eq!(
+        zcard(&pool, &keys::limit_state('c', "dropped-release")).await,
+        0
+    );
+    // Once sent, it is repeated without counting an overage.
+    let limiter = Limiter::concurrent("dropped-reply", 1);
+    let stats = keys::limit_stats('c', "dropped-reply");
+    let permit = limiter.acquire(&pool).await.unwrap();
+    pause(&pool, 500).await;
+    let dropped = tokio::time::timeout(Duration::from_millis(50), permit.release()).await;
+    assert!(dropped.is_err(), "answered during the pause");
+    wait_for("the release", WAIT, || async {
+        hgetall(&pool, &stats).await.contains_key("h")
+    })
+    .await;
+    let stats = hgetall(&pool, &stats).await;
+    assert_eq!(stats["h"], "1");
+    assert!(!stats.contains_key("ov"), "{stats:?}");
+}
+
 #[tokio::test]
 async fn a_lost_key_is_restored_when_a_slot_is_free() {
     let redis = TestRedis::start().await;

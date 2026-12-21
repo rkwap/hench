@@ -6,8 +6,8 @@
 //! correct its cost.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -39,7 +39,7 @@ pub struct Permit {
 struct Held {
     store: Store,
     /// The concurrency leases.
-    leases: Vec<LeaseRef>,
+    leases: Leases,
     /// The points limits and the cost charged to each.
     points: Vec<(Rule, u32)>,
     /// The counters' expiry (`None`: no bookkeeping).
@@ -49,6 +49,17 @@ struct Held {
     /// Held by a renewal in flight: a release waits for it, so that a renewal cannot take back a
     /// lease just released.
     turn: Arc<AsyncMutex<()>>,
+}
+
+/// The leases of a permit, shared with its renewal task, which takes out those that another
+/// holder has (their overage is counted: they are neither renewed nor released any more).
+#[derive(Clone)]
+struct Leases(Arc<Mutex<Vec<LeaseRef>>>);
+
+impl Leases {
+    fn lock(&self) -> MutexGuard<'_, Vec<LeaseRef>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Whether the leases were lost, and the waiters of [`Permit::lost`].
@@ -101,7 +112,9 @@ impl Permit {
             };
         }
         let turn = Arc::new(AsyncMutex::new(()));
-        let renewal = if leases.is_empty() {
+        let rate_only = leases.is_empty();
+        let leases = Leases(Arc::new(Mutex::new(leases)));
+        let renewal = if rate_only {
             None
         } else {
             spawn_renewal(
@@ -127,12 +140,16 @@ impl Permit {
     }
 
     /// Gives the concurrency slots back now, reporting Redis errors (the leases then end by
-    /// themselves). Permits of rate limits have nothing to give back.
+    /// themselves). Permits of rate limits have nothing to give back. If the returned future is
+    /// dropped before it completes, the slots are given back as if the permit had been dropped.
     pub async fn release(mut self) -> Result<()> {
-        match self.held.take() {
+        let released = match &self.held {
             Some(held) => held.release().await,
             None => Ok(()),
-        }
+        };
+        // Done: nothing is left for the drop.
+        self.held = None;
+        released
     }
 
     /// Points limits: replaces the cost charged (the estimate given to
@@ -183,20 +200,26 @@ impl Permit {
 
 impl Held {
     /// Stops the renewals, then gives the leases back.
-    async fn release(self) -> Result<()> {
+    async fn release(&self) -> Result<()> {
         if let Some(renewal) = &self.renewal {
             renewal.cancel();
         }
-        if self.leases.is_empty() {
+        let _turn = self.turn.lock().await;
+        let leases = self.leases.lock().clone();
+        if leases.is_empty() {
             return Ok(());
         }
-        let _turn = self.turn.lock().await;
-        let released = self.store.release(&self.leases).await;
-        for lease in &self.leases {
+        // Dropped before its reply, this release is done again by the permit's drop: without
+        // bookkeeping, or finding nothing would count an overage.
+        for lease in self.leases.lock().iter_mut() {
+            lease.stats_ttl_ms = None;
+        }
+        let released = self.store.release(&leases).await;
+        for lease in &leases {
             wakeups::notify(&lease.state);
         }
         let released = released?;
-        for (lease, outcome) in self.leases.iter().zip(released) {
+        for (lease, outcome) in leases.iter().zip(released) {
             if outcome != ReleaseOutcome::Released && warn_now(&format!("late:{}", lease.state)) {
                 tracing::warn!(
                     limit = %lease.state,
@@ -217,7 +240,7 @@ impl Drop for Permit {
         if let Some(renewal) = &held.renewal {
             renewal.cancel();
         }
-        if held.leases.is_empty() {
+        if held.leases.lock().is_empty() {
             return;
         }
         match tokio::runtime::Handle::try_current() {
@@ -240,11 +263,10 @@ impl Drop for Permit {
 
 impl fmt::Debug for Permit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let leases: Vec<&str> = self
-            .held
-            .iter()
-            .flat_map(|held| held.leases.iter().map(|lease| lease.state.as_str()))
-            .collect();
+        let leases: Vec<String> = self.held.as_ref().map_or_else(Vec::new, |held| {
+            let leases = held.leases.lock();
+            leases.iter().map(|lease| lease.state.clone()).collect()
+        });
         f.debug_struct("Permit")
             .field("leases", &leases)
             .field("waited", &self.waited)
@@ -258,7 +280,7 @@ impl fmt::Debug for Permit {
 /// a permit that could not reach Redis for a whole lease.
 fn spawn_renewal(
     store: Store,
-    leases: Vec<LeaseRef>,
+    leases: Leases,
     lease: Duration,
     lost: Arc<LostSignal>,
     turn: Arc<AsyncMutex<()>>,
@@ -268,7 +290,7 @@ fn spawn_renewal(
     let task_stop = stop.clone();
     handle.spawn(async move {
         let every = (lease / 3).max(Duration::from_millis(100));
-        let mut live = leases;
+        let mut live = leases.lock().clone();
         let mut renewed_at = tokio::time::Instant::now();
         loop {
             if task_stop

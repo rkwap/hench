@@ -680,13 +680,14 @@ pub(crate) async fn obtain(
             waited: started.elapsed(),
             now: None,
         };
-        let reply = match store.acquire(&args).await {
-            Ok(reply) => reply,
-            Err(error) => {
-                give_back_after_timeout(store, request, &error);
-                return Err(error);
-            }
-        };
+        // Until the reply arrives, a grant may exist that nobody would give back: the call timed
+        // out, or the caller dropped this future.
+        let unanswered = Unanswered { store, request };
+        let reply = store.acquire(&args).await;
+        if !matches!(&reply, Err(Error::Redis(error)) if error.is_timeout()) {
+            std::mem::forget(unanswered);
+        }
+        let reply = reply?;
         let (wait, limiting) = match reply {
             Acquired::Granted {
                 now_ms, mismatch, ..
@@ -778,26 +779,37 @@ pub(crate) async fn obtain(
     }
 }
 
-/// After a timeout (the request may have run without its reply), gives back the token's leases
-/// in the background, without bookkeeping: the lease ends anyway, sooner is better.
-fn give_back_after_timeout(store: &Store, request: &Request<'_>, error: &Error) {
-    let Error::Redis(redis) = error else {
-        return;
-    };
-    if !redis.is_timeout() || request.token.is_empty() {
-        return;
-    }
-    let leases: Vec<LeaseRef> = request
-        .rules
-        .iter()
-        .filter(|rule| rule.is_concurrency())
-        .map(|rule| LeaseRef::of(rule, request.token, request.lease, None, None))
-        .collect();
-    if let (Ok(handle), Store::Redis(pool)) = (tokio::runtime::Handle::try_current(), store) {
+/// An acquisition sent and not answered. Dropped, it gives back the token's leases in the
+/// background, without bookkeeping: the request may have run, and nobody holds what it granted
+/// (the leases end anyway, sooner is better).
+struct Unanswered<'a> {
+    store: &'a Store,
+    request: &'a Request<'a>,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        let request = self.request;
+        if request.token.is_empty() {
+            return;
+        }
+        let (Ok(handle), Store::Redis(pool)) = (tokio::runtime::Handle::try_current(), self.store)
+        else {
+            return;
+        };
+        let leases: Vec<LeaseRef> = request
+            .rules
+            .iter()
+            .filter(|rule| rule.is_concurrency())
+            .map(|rule| LeaseRef::of(rule, request.token, request.lease, None, None))
+            .collect();
         let pool = pool.clone();
         handle.spawn(async move {
             if let Err(error) = scripts::release(&pool, &leases, None).await {
-                tracing::debug!(%error, "could not give back the leases of a timed-out acquisition");
+                tracing::debug!(%error, "could not give back the leases of an unanswered acquisition");
+            }
+            for lease in &leases {
+                wakeups::notify(&lease.state);
             }
         });
     }
