@@ -252,7 +252,7 @@ fn parse_cron(expression: &str) -> Result<Cron, TimingError> {
         .alternative_weekdays(false)
         .sloppy_ranges(false)
         .build();
-    parser.parse(&source).map_err(|error| {
+    let cron = parser.parse(&source).map_err(|error| {
         let reason = match error {
             CronError::InvalidPattern(message)
             | CronError::IllegalCharacters(message)
@@ -260,7 +260,22 @@ fn parse_cron(expression: &str) -> Result<Cron, TimingError> {
             other => other.to_string(),
         };
         invalid(reason.trim_end_matches('.'))
-    })
+    })?;
+    // `croner` leaves out empty list items: of a lone comma nothing remains, and the search for
+    // a tick would walk the calendar for seconds before giving up. (An empty day field may leave
+    // the other one to tick; when none does, the check of the dates says so as fast.)
+    let pattern = &cron.pattern;
+    for (name, field) in [
+        ("seconds", &pattern.seconds),
+        ("minutes", &pattern.minutes),
+        ("hours", &pattern.hours),
+        ("month", &pattern.months),
+    ] {
+        if field.values().is_empty() {
+            return Err(invalid(&format!("its {name} field names no value")));
+        }
+    }
+    Ok(cron)
 }
 
 /// `t` as an instant, or an error when it is out of the supported range.
@@ -957,6 +972,29 @@ mod tests {
             ticks(&utc, "2026-11-02T00:00:00Z", 1),
             ["2028-02-29T00:00:00+00:00"]
         );
+    }
+
+    #[test]
+    fn a_field_without_a_value_is_refused_quickly() {
+        // `croner` leaves out empty list items, and searched for seconds for an expression whose
+        // minutes were a lone comma.
+        for (expression, reason) in [
+            (", * * * * *", "its seconds field names no value"),
+            (", * * * *", "its minutes field names no value"),
+            ("0 ,, * * *", "its hours field names no value"),
+            ("0 9 * , *", "its month field names no value"),
+            ("0 9 , * *", "matches its day and month fields"),
+            ("0 9 * * +", "matches its day and month fields"),
+        ] {
+            let started = std::time::Instant::now();
+            let error = refused(expression);
+            assert!(error.contains(reason), "{expression}: {error}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(250),
+                "{expression}: {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[test]
