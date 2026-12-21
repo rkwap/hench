@@ -88,8 +88,8 @@ clap.workspace = true
 name = "worker"
 required-features = ["cli"]
 
-# The four features in one program that checks itself, on a private `redis-server` (CI runs
-# it: `cargo run -p hench --example features --features test-util`).
+# The four features in one program that checks itself, on a private `redis-server` (a
+# step of the release gate: `cargo run -p hench --example features --features test-util`).
 [[example]]
 name = "features"
 required-features = ["test-util", "macros", "periodic"]

@@ -82,7 +82,7 @@ pub struct WebArgs {
     pub password: Option<String>,
 
     /// Hide every action and refuse every change.
-    #[arg(long, env = "HENCH_WEB_READ_ONLY")]
+    #[arg(long, env = "HENCH_WEB_READ_ONLY", value_parser = parse_switch)]
     pub read_only: bool,
 
     /// Serve everything under this path (for a reverse proxy that does not strip it),
@@ -93,7 +93,7 @@ pub struct WebArgs {
     /// Also serve the JSON API under PREFIX/api/v1: stats, queues, processes, POST /jobs to
     /// push jobs, and the periodic schedules, batches, limits and locks, which it can change too
     /// (unless --read-only). Needs credentials unless listening on a loopback address.
-    #[arg(long, env = "HENCH_WEB_API")]
+    #[arg(long, env = "HENCH_WEB_API", value_parser = parse_switch)]
     pub api: bool,
 
     /// Another host name to answer for (repeatable, or comma-separated): the name a proxy
@@ -105,7 +105,7 @@ pub struct WebArgs {
         long = "allowed-host",
         env = "HENCH_WEB_ALLOWED_HOSTS",
         value_delimiter = ',',
-        value_parser = crate::hosts::parse_allowed_host,
+        value_parser = parse_host_entry,
         value_name = "HOST"
     )]
     pub allowed_hosts: Vec<String>,
@@ -190,7 +190,7 @@ pub struct EnqueueArgs {
     pub class: String,
 
     /// The arguments, as a JSON array (a single other JSON value is one argument).
-    #[arg(long, default_value = "[]", value_parser = parse_args)]
+    #[arg(long, default_value = "[]", value_parser = parse_args, allow_negative_numbers = true)]
     pub args: JobArgs,
 
     /// The queue (default: "default"; the queue the job type declares is not known here).
@@ -207,7 +207,7 @@ pub struct EnqueueArgs {
 
     /// Retries: `true` (the workers' `max_retries`, 25 unless configured), `false` (none, and
     /// no dead set) or a number (default: true; the job type's own setting is not known here).
-    #[arg(long, value_parser = parse_retry)]
+    #[arg(long, value_parser = parse_retry, allow_negative_numbers = true)]
     pub retry: Option<Value>,
 
     /// Make the job unique for this long (e.g. 10m): a push while a job with the same class,
@@ -220,7 +220,13 @@ pub struct EnqueueArgs {
     pub unique_until: Option<String>,
 
     /// The value identifying duplicates instead of the arguments, as JSON.
-    #[arg(long, value_parser = parse_json, requires = "unique_for", value_name = "JSON")]
+    #[arg(
+        long,
+        value_parser = parse_json,
+        requires = "unique_for",
+        allow_negative_numbers = true,
+        value_name = "JSON"
+    )]
     pub unique_key: Option<Value>,
 
     /// Make the unique lock ignore the queue.
@@ -238,6 +244,27 @@ pub struct EnqueueArgs {
     /// Print JSON (`{"jid": ...}`) instead of the bare job id.
     #[arg(long)]
     pub json: bool,
+}
+
+/// Parses the environment variable of a switch (`HENCH_WEB_API=1`): `true`, `1`, `yes` or `on`;
+/// `false`, `0`, `no`, `off` or nothing, like a variable not set.
+pub fn parse_switch(text: &str) -> Result<bool, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" | "" => Ok(false),
+        _ => Err("expected true or false (or 1/0, yes/no, on/off)".to_owned()),
+    }
+}
+
+/// Parses an entry of `--allowed-host`. Blank entries (a trailing comma) name no host:
+/// [`ServerConfig::from_args`] leaves them out, and refuses a list of nothing else.
+///
+/// [`ServerConfig::from_args`]: crate::server::ServerConfig::from_args
+fn parse_host_entry(text: &str) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Ok(String::new());
+    }
+    crate::hosts::parse_allowed_host(text)
 }
 
 /// Parses a JSON value (`--unique-key`).
@@ -340,7 +367,8 @@ pub fn parse_retry(text: &str) -> Result<Value, String> {
 pub const HEALTH_PATH: &str = "/healthz";
 
 /// Parses `--prefix`: `""` or `/path` (a trailing slash is dropped; `/` means the root), but
-/// not the health check's path.
+/// not the health check's path, nor a path with a `.` or `..` segment, which browsers resolve
+/// before they send it.
 pub fn parse_prefix(text: &str) -> Result<String, String> {
     let trimmed = text.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -353,6 +381,9 @@ pub fn parse_prefix(text: &str) -> Result<String, String> {
     }
     let valid = trimmed.starts_with('/')
         && !trimmed.contains("//")
+        && !trimmed
+            .split('/')
+            .any(|segment| matches!(segment, "." | ".."))
         && trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~'));
@@ -360,7 +391,8 @@ pub fn parse_prefix(text: &str) -> Result<String, String> {
         Ok(trimmed.to_owned())
     } else {
         Err(format!(
-            "`{text}` is not a path prefix like /hench (letters, digits, -, _, ., ~ and /)"
+            "`{text}` is not a path prefix like /hench (letters, digits, -, _, ., ~ and /, \
+             without . or .. segments)"
         ))
     }
 }
@@ -388,6 +420,19 @@ mod tests {
     }
 
     #[test]
+    fn switches_take_the_usual_words() {
+        for yes in ["true", "1", "yes", "on", "TRUE", " Yes "] {
+            assert_eq!(parse_switch(yes), Ok(true), "{yes}");
+        }
+        for no in ["false", "0", "no", "off", "", " ", "Off"] {
+            assert_eq!(parse_switch(no), Ok(false), "{no}");
+        }
+        for unknown in ["2", "maybe", "tru", "enabled"] {
+            assert!(parse_switch(unknown).is_err(), "{unknown}");
+        }
+    }
+
+    #[test]
     fn other_values_are_parsed() {
         assert_eq!(
             parse_args("[1, \"a\"]").unwrap(),
@@ -409,7 +454,10 @@ mod tests {
         assert_eq!(parse_prefix("/").unwrap(), "");
         assert_eq!(parse_prefix("/hench/").unwrap(), "/hench");
         assert_eq!(parse_prefix("/a/b-c").unwrap(), "/a/b-c");
-        for bad in ["hench", "//x", "/a b", "/a?b", "/<x>"] {
+        assert_eq!(parse_prefix("/v1.2/..a").unwrap(), "/v1.2/..a");
+        for bad in [
+            "hench", "//x", "/a b", "/a?b", "/<x>", "/.", "/..", "/a/../b", "/a/./b", "/a/..",
+        ] {
             assert!(parse_prefix(bad).is_err(), "{bad}");
         }
         // The health check keeps its path (a dashboard nested there panicked the router).

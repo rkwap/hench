@@ -328,6 +328,64 @@ async fn x2_periodic_templates_carry_the_typed_keys() {
     assert_feature_keys_expire(&redis).await;
 }
 
+/// The typed keys also apply when only the client's default job options make the jobs unique and
+/// throttled: a tick and a typed push of the same key share their lock and throttle key.
+#[tokio::test]
+async fn periodic_templates_carry_the_typed_keys_the_default_options_call_for() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    init_logging();
+    let defaults = JobOptions::new()
+        .unique_for(Duration::from_secs(60))
+        .on_conflict(OnConflict::Error)
+        .throttle("x2");
+    let schedule =
+        |name: &str| Periodic::every(name, Duration::from_secs(1)).job::<Pro>(args("ok", "acme"));
+    let assert_typed = |job: &JobPayload| {
+        let unique = job.unique.as_ref().and_then(|unique| unique.settings());
+        assert_eq!(unique.and_then(|u| u.digest.clone()), Some(digest("acme")));
+        let throttle = job.throttle.as_ref().unwrap();
+        assert_eq!(
+            (throttle.name(), throttle.key()),
+            (Some("x2"), Some("acme"))
+        );
+    };
+    // A schedule of a worker.
+    let hench = redis
+        .builder()
+        .await
+        .queues(["elsewhere"])
+        .throttle(Throttle::new("x2").concurrency(1))
+        .default_job_options(defaults.clone())
+        .periodic(schedule("code"))
+        .build()
+        .await
+        .unwrap();
+    let launcher = hench.start().await.unwrap();
+    wait_for("a tick", WAIT, || async {
+        queue_size(&pool, "default").await == 1
+    })
+    .await;
+    launcher.stop().await.unwrap();
+    assert_typed(&queue_jobs(&pool, "default").await[0]);
+    // A schedule created through the API.
+    let client = redis
+        .client()
+        .await
+        .with_default_job_options(defaults.clone());
+    let api = hench::api::Api::from_client(client);
+    api.periodic().upsert(&schedule("dynamic")).await.unwrap();
+    let stored = hgetall(&pool, &keys::periodic("dynamic")).await;
+    let template: Value = serde_json::from_str(&stored["job"]).unwrap();
+    assert_eq!(template["unique"]["key"], json!(["acme"]));
+    assert_eq!(template["throttle"]["key"], json!("acme"));
+    // A tick pushed by hand to a testing client.
+    let fake = Client::fake().with_default_job_options(defaults);
+    let tick = std::time::SystemTime::now();
+    schedule("tested").enqueue(&fake, tick).await.unwrap();
+    assert_typed(&fake.jobs::<Pro>()[0]);
+}
+
 /// A periodic job that defines a batch per tick, idempotently: `Batch::with_bid` with its jid.
 #[derive(Default)]
 struct Nightly;
@@ -390,13 +448,9 @@ async fn x4_a_periodic_job_re_run_after_a_crash_creates_its_batch_once() {
     })
     .await;
     first.launcher.abandon();
-    // Another process recovers the job and runs it again (the dead one's heartbeat expires:
-    // shorten it).
-    let () = cmd(
-        &pool,
-        &redis_cmd!("DEL", &keys::process(first.launcher.identity())),
-    )
-    .await;
+    // Another process recovers the job and runs it again (the dead one's heartbeat
+    // expires).
+    expire_heartbeat(&pool, first.launcher.identity()).await;
     let second = worker_sharing(&redis, shared.clone(), |builder| {
         builder
             .register(Nightly)
@@ -832,11 +886,7 @@ async fn x11_a_recovered_unique_member_is_counted_once() {
     })
     .await;
     first.launcher.abandon();
-    let () = cmd(
-        &pool,
-        &redis_cmd!("DEL", &keys::process(first.launcher.identity())),
-    )
-    .await;
+    expire_heartbeat(&pool, first.launcher.identity()).await;
     shared.gate.open();
     let second = worker_sharing(&redis, shared.clone(), |builder| builder).await;
     wait_for("the batch succeeded", Duration::from_secs(20), || async {
@@ -896,6 +946,36 @@ async fn x13_unique_callbacks_take_no_lock() {
     assert_eq!(unique_count(&pool, "z").await, 0);
     assert!(!exists(&pool, &keys::unique_lock(&digest("callback"))).await);
     assert_feature_keys_expire(&redis).await;
+}
+
+/// Default job options making every job unique and throttled: a callback stays without
+/// uniqueness, and one that opted out of the throttle stays without it.
+#[tokio::test]
+async fn callback_templates_take_neither_uniqueness_nor_a_refused_throttle_from_the_defaults() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let client = redis.client().await.with_default_job_options(
+        JobOptions::new()
+            .unique_for(Duration::from_secs(60))
+            .throttle("api"),
+    );
+    let committed = Batch::new(&client)
+        .on(
+            hench::batch::BatchEvent::Success,
+            Pro::set().no_throttle(),
+            args("ok", "callback"),
+        )
+        .jobs(|jobs| async move {
+            Pro::perform_async(&jobs, args("ok", "member")).await?;
+            Ok::<_, hench::Error>(())
+        })
+        .await
+        .unwrap();
+    let stored = hgetall(&pool, &keys::batch(&committed.bid)).await;
+    let template = &stored["cb_success"];
+    assert!(template.contains(Pro::NAME), "{template}");
+    assert!(!template.contains("unique"), "{template}");
+    assert!(!template.contains("throttle"), "{template}");
 }
 
 /// X14: deleting and killing unique batch members through the API counts them dead and

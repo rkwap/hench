@@ -192,6 +192,9 @@ struct LocksPage {
     latest_href: String,
     list_url: String,
     filter_value: String,
+    /// The order and the page size, which filtering and clearing the filter keep.
+    filter_fields: Vec<(&'static str, String)>,
+    clear_href: String,
     filter_summary: Option<String>,
     /// What the page says when it has no rows.
     empty_text: &'static str,
@@ -256,6 +259,8 @@ async fn list_page(ctx: &Ctx) -> WebResult<Response> {
         rows: found.iter().map(|lock| LockRow::new(ctx, lock)).collect(),
         release_all: (filter.is_none() && total > 0).then(|| text::confirm_release_all(total)),
         filter_value: filter.unwrap_or_default(),
+        filter_fields: params::filter_fields(&ctx.query),
+        clear_href: params::clear_href(&list_url, &ctx.query),
         list_url,
         filter_summary,
         empty_text,
@@ -529,7 +534,8 @@ async fn lock_page(ctx: &Ctx, digest: &str) -> WebResult<Response> {
             .expires_at
             .and_then(|at| at.duration_since(ctx.now).ok())
             .map(text::span),
-        holder_runs: lock.scheduled_at.map(time),
+        // The lock keeps the time once it has passed (its holder waits in its queue, or ran).
+        holder_runs: lock.scheduled_at.filter(|at| *at > ctx.now).map(time),
     };
     let holder = HolderView::new(ctx, &lock, place);
     let page = LockPage {
@@ -574,7 +580,10 @@ async fn release_shown(ctx: &Ctx, digest: &str, form: &PostForm) -> WebResult<Re
             ..Notice::about(NoticeKind::LocksReleased, digest)
         }
     } else {
-        Notice::new(NoticeKind::Gone, 0, 0)
+        Notice {
+            failed: 1,
+            ..Notice::about(NoticeKind::LocksReleased, digest)
+        }
     };
     Ok(ctx.redirect(&back, Some(notice)))
 }
@@ -917,6 +926,17 @@ mod tests {
         assert_eq!(res.texts(".locks-table .job-class"), ["Report"]);
         let res = app.get("/locks?substr=default&direction=desc").await;
         assert_eq!(res.texts(".locks-table .job-class"), ["Report", "Sync"]);
+        // Filtering again and clearing the filter keep the order and the page size.
+        let res = app
+            .get("/locks?substr=default&direction=desc&count=50")
+            .await;
+        let hidden = ".filter-form input[type=hidden]";
+        assert_eq!(res.attrs(hidden, "name"), ["count", "direction"]);
+        assert_eq!(res.attrs(hidden, "value"), ["50", "desc"]);
+        assert_eq!(
+            res.attrs(".filter-form a", "href"),
+            ["/locks?count=50&direction=desc"]
+        );
         let res = app.get("/locks?substr=nothing").await;
         assert_eq!(res.texts(".empty"), [LOCKS.no_matches]);
         let long = "x".repeat(257);
@@ -957,7 +977,7 @@ mod tests {
         // Nothing selected.
         let res = app.post("/locks", &[("release", "1")]).await;
         let shown = app.follow(&res).await;
-        assert_eq!(shown.texts(".notice"), ["Select at least one job first."]);
+        assert_eq!(shown.texts(".notice"), ["Select at least one row first."]);
         // No action, too many locks.
         app.post("/locks", &[("key", "a.b")])
             .await
@@ -1111,6 +1131,17 @@ mod tests {
             "{href}"
         );
         assert!(res.texts(".kv th").contains(&LOCKS.holder_runs.to_owned()));
+        // The lock keeps that time once it has passed: no longer when its holder runs.
+        let () = app
+            .redis(
+                redis_rs::cmd("HSET")
+                    .arg(keys::unique_lock(&REPORT.digest()))
+                    .arg("at")
+                    .arg(now_secs() - 5.0),
+            )
+            .await;
+        let res = app.get(&path).await;
+        assert!(!res.texts(".kv th").contains(&LOCKS.holder_runs.to_owned()));
         for (from, to, text, list) in [
             (keys::SCHEDULE, keys::RETRY, text::RETRYING, "/retries/"),
             (keys::RETRY, keys::DEAD, text::DEAD, "/morgue/"),
@@ -1182,7 +1213,15 @@ mod tests {
         let holder = app.push(SYNC).await.unwrap();
         let res = app.post(&path, &[("jid", &jid), ("release", "1")]).await;
         let shown = app.follow(&res).await;
-        assert!(shown.texts(".notice")[0].starts_with("That job is gone"));
+        assert_eq!(shown.count(".notice-warning"), 1);
+        assert_eq!(
+            shown.texts(".notice"),
+            [format!(
+                "Lock “{}” was not released: the job shown no longer holds it (it expired, was \
+                 released or was taken again).",
+                SYNC.digest()
+            )]
+        );
         assert_eq!(app.lock_of(SYNC).await.jid, holder);
         // No holder named.
         app.post(&path, &[("release", "1")])

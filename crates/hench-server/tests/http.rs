@@ -12,7 +12,7 @@ use hench::api::Api;
 use hench::redis_rs;
 use hench::test_util::TestRedis;
 use hench_server::cli::{Cli, Command};
-use hench_server::server::{ServerConfig, app};
+use hench_server::server::{ServerConfig, app, manager};
 use http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ use tower::ServiceExt;
 /// The router of `hench web <args>` on a private Redis.
 async fn server(args: &[&str]) -> (TestRedis, Api, Router) {
     let redis = TestRedis::start().await;
-    let api = Api::new(redis.pool().await);
+    let api = manager(redis.pool().await);
     let mut argv = vec!["hench", "web"];
     argv.extend_from_slice(args);
     let cli = Cli::try_parse_from(argv).expect("valid arguments");
@@ -550,6 +550,30 @@ async fn the_api_pushes_jobs() {
     assert_eq!(api.queue("default").size().await.unwrap(), 0);
 }
 
+/// JSON nested past serde_json's depth limit inside its private `RawValue` key, which
+/// serde_json below 1.0.157 parses however deep it is, until the stack overflows
+/// (RUSTSEC-2026-0650).
+#[tokio::test]
+async fn a_body_that_hides_its_nesting_is_refused() {
+    let (_redis, api, router) = server(&["--api"]).await;
+    // Two layers of 100 arrays: past the limit of 128, far from overflowing the stack.
+    let arrays = |inner: &str| format!("{}{inner}{}", "[".repeat(100), "]".repeat(100));
+    let hidden = |json: String| {
+        let text = json.replace('"', "\\u0022");
+        format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#)
+    };
+    let nested = hidden(arrays(&hidden(arrays("1"))));
+    let body = format!(r#"{{"class":"X","args":[{nested}]}}"#);
+    let request = Request::post("/api/v1/jobs")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let res = send(&router, request).await;
+    assert!(res.status.is_client_error(), "{}: {}", res.status, res.body);
+    assert!(res.json()["error"].is_string(), "{}", res.body);
+    assert_eq!(api.queue("default").size().await.unwrap(), 0);
+}
+
 #[tokio::test]
 async fn read_only_servers_refuse_to_push() {
     let (_redis, api, router) = server(&["--api", "--read-only"]).await;
@@ -706,6 +730,36 @@ async fn api_errors_are_json_for_bad_paths_unknown_routes_and_methods() {
 }
 
 #[tokio::test]
+async fn requests_refused_before_the_api_get_json_errors_too() {
+    // Missing credentials and bodies that are too large are refused before the API's router.
+    for prefix in ["", "/hench"] {
+        let mut args = vec!["--api", "--username", "a", "--password", "b"];
+        if !prefix.is_empty() {
+            args.extend(["--prefix", prefix]);
+        }
+        let (_redis, _api, router) = server(&args).await;
+        for path in ["/api/v1/stats", "/api/v1/nope", "/api/v1"] {
+            let res = send(&router, get(&format!("{prefix}{path}"))).await;
+            assert_json_error(&res, StatusCode::UNAUTHORIZED, path);
+            assert!(res.headers.contains_key("www-authenticate"), "{path}");
+        }
+        let large = Request::post(format!("{prefix}/api/v1/jobs"))
+            .header("authorization", basic("a", "b"))
+            .header("content-type", "application/json")
+            .body(Body::from(vec![b' '; 3_000_000]))
+            .unwrap();
+        let res = send(&router, large).await;
+        assert_json_error(&res, StatusCode::PAYLOAD_TOO_LARGE, "a body of 3 MB");
+        // The dashboard's pages, and paths outside the prefix, answer in plain text.
+        for path in [format!("{prefix}/queues"), "/nowhere".to_owned()] {
+            let res = send(&router, get(&path)).await;
+            assert_eq!(res.status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(res.body, "Authentication required\n", "{path}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn the_api_is_only_served_when_asked() {
     let (_redis, _api, router) = server(&[]).await;
     assert_eq!(
@@ -723,6 +777,63 @@ async fn health_checks_report_redis_outages() {
         .await
         .expect("the health check answers");
     assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// Posts the form of the dashboard page `page` to `path`, with the token the page gave out.
+async fn post_form(router: &Router, page: &str, path: &str, fields: &str) -> Res {
+    let form = send(router, get(page)).await;
+    assert_eq!(form.status, StatusCode::OK, "{page}");
+    let cookie = form.headers["set-cookie"].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+    let (_, token) = form.body.split_once("name=\"_csrf\" value=\"").unwrap();
+    let token = token.split('"').next().unwrap();
+    let request = Request::post(path)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", cookie)
+        .body(Body::from(format!("_csrf={token}&{fields}")))
+        .unwrap();
+    send(router, request).await
+}
+
+#[tokio::test]
+async fn killing_jobs_leaves_the_dead_set_untrimmed() {
+    // The server does not know the workers' `dead_max_jobs` and `dead_timeout`: with the
+    // library's defaults (10,000 jobs, 180 days), one kill deleted the older dead jobs of
+    // workers configured to keep more.
+    let (_redis, api, router) = server(&[]).await;
+    let now = hench::now_secs_f64();
+    let year = 365.0 * 86_400.0;
+    let mut dead = redis_rs::cmd("ZADD");
+    dead.arg("dead");
+    for index in 0..10_050 {
+        dead.arg(now - year)
+            .arg(json!({"class": "Old", "args": [], "jid": format!("old{index}")}).to_string());
+    }
+    let mut retries = redis_rs::cmd("ZADD");
+    retries.arg("retry");
+    // A unique job is killed by a script of its own.
+    let unique = json!({"for": 600, "digest": "d"});
+    for job in [
+        json!({"class": "Plain", "args": [], "jid": "plain", "queue": "q"}),
+        json!({"class": "Unique", "args": [], "jid": "unique", "queue": "q", "unique": unique}),
+        json!({"class": "Rest", "args": [], "jid": "rest", "queue": "q"}),
+    ] {
+        retries.arg(1_700_000_000).arg(job.to_string());
+    }
+    let mut conn = api.redis().conn().await.unwrap();
+    for command in [dead, retries] {
+        let _: i64 = command.query_async(&mut conn).await.unwrap();
+    }
+
+    let selected = "key=1700000000-plain&key=1700000000-unique&kill=1";
+    let res = post_form(&router, "/retries", "/retries", selected).await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(api.retries().size().await.unwrap(), 1);
+    assert_eq!(api.dead().size().await.unwrap(), 10_052);
+    let res = post_form(&router, "/retries", "/retries/all/kill", "").await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(api.retries().size().await.unwrap(), 0);
+    assert_eq!(api.dead().size().await.unwrap(), 10_053);
 }
 
 /// A page on a hostname the attacker controls, rebound to 127.0.0.1 (DNS rebinding).

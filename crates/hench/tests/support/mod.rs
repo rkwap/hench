@@ -171,6 +171,28 @@ pub async fn del(pool: &RedisPool, key: &str) {
     let _: i64 = cmd(pool, &redis_cmd!("DEL", &key)).await;
 }
 
+/// Expires the heartbeat key of the process `identity`, just abandoned (`Launcher::abandon`). A
+/// beat it had already sent can reach Redis after a deletion of the key and would keep it for a
+/// minute more, so the key is deleted again and again until the test ends.
+pub async fn expire_heartbeat(pool: &RedisPool, identity: &str) {
+    let key = hench::keys::process(identity);
+    del(pool, &key).await;
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let Ok(mut conn) = pool.conn().await else {
+                return;
+            };
+            let deleted: redis_rs::RedisResult<i64> =
+                redis_cmd!("DEL", &key).query_async(&mut conn).await;
+            if deleted.is_err() {
+                return;
+            }
+        }
+    });
+}
+
 /// A payload for `class` with `args` in `queue`.
 pub fn payload(class: &str, args: Vec<Value>, queue: &str) -> JobPayload {
     let mut job = JobPayload::new(class, args);
@@ -421,6 +443,10 @@ pub fn init_logging() {
 pub struct Proxy {
     addr: std::net::SocketAddr,
     blackhole: Arc<std::sync::atomic::AtomicBool>,
+    /// Connections accepted so far.
+    accepted: Arc<AtomicUsize>,
+    /// How many of them, the oldest first, are silenced for good.
+    silenced: Arc<AtomicUsize>,
     accept: tokio::task::JoinHandle<()>,
 }
 
@@ -455,22 +481,30 @@ impl Proxy {
         let blackhole = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let target = target.to_owned();
         let flag = blackhole.clone();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let silenced = Arc::new(AtomicUsize::new(0));
+        let (count, silent) = (accepted.clone(), silenced.clone());
         let accept = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
+                let index = count.fetch_add(1, Ordering::SeqCst);
                 let Ok(server) = tokio::net::UnixStream::connect(&target).await else {
                     continue;
                 };
-                let flag = flag.clone();
+                let (flag, silent) = (flag.clone(), silent.clone());
+                let silent = move || index < silent.load(Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut buffer = vec![0_u8; 16 * 1024];
                     loop {
-                        while flag.load(Ordering::SeqCst) {
+                        while flag.load(Ordering::SeqCst) || silent() {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                         tokio::select! {
                             ready = client.readable() => {
                                 if ready.is_err() {
                                     return;
+                                }
+                                if silent() {
+                                    continue;
                                 }
                                 match client.try_read(&mut buffer) {
                                     Ok(0) => return,
@@ -486,6 +520,9 @@ impl Proxy {
                             ready = server.readable() => {
                                 if ready.is_err() {
                                     return;
+                                }
+                                if silent() {
+                                    continue;
                                 }
                                 match server.try_read(&mut buffer) {
                                     Ok(0) => return,
@@ -506,6 +543,8 @@ impl Proxy {
         Self {
             addr,
             blackhole,
+            accepted,
+            silenced,
             accept,
         }
     }
@@ -513,6 +552,13 @@ impl Proxy {
     /// The proxy's URL.
     pub fn url(&self) -> String {
         format!("redis://{}", self.addr)
+    }
+
+    /// Silences the connections open now for good, without closing them, as when a load balancer
+    /// forgets idle connections: nothing sent on them is answered, while new connections work.
+    pub fn silence_open_connections(&self) {
+        self.silenced
+            .store(self.accepted.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
     /// Starts (`true`) or heals (`false`) a partition.
@@ -535,6 +581,7 @@ pub struct ReplyDropper {
     addr: std::net::SocketAddr,
     armed: Arc<std::sync::atomic::AtomicBool>,
     dropped: Arc<AtomicUsize>,
+    refusal: Arc<Mutex<Option<&'static [u8]>>>,
     accept: tokio::task::JoinHandle<()>,
 }
 
@@ -546,13 +593,14 @@ impl ReplyDropper {
         let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let dropped = Arc::new(AtomicUsize::new(0));
         let target = target.to_owned();
-        let (flag, count) = (armed.clone(), dropped.clone());
+        let refusal = Arc::new(Mutex::new(None::<&'static [u8]>));
+        let (flag, count, refuse) = (armed.clone(), dropped.clone(), refusal.clone());
         let accept = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let Ok(server) = tokio::net::UnixStream::connect(&target).await else {
                     continue;
                 };
-                let (flag, count) = (flag.clone(), count.clone());
+                let (flag, count, refuse) = (flag.clone(), count.clone(), refuse.clone());
                 tokio::spawn(async move {
                     let mut buffer = vec![0_u8; 64 * 1024];
                     loop {
@@ -564,6 +612,18 @@ impl ReplyDropper {
                                 match client.try_read(&mut buffer) {
                                     Ok(0) => return,
                                     Ok(n) => {
+                                        let script = buffer[..n].windows(7).any(|w| w == b"EVALSHA");
+                                        let refusal = if script && !flag.load(Ordering::SeqCst) {
+                                            refuse.lock().unwrap().take()
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(refusal) = refusal {
+                                            if write_all!(client, refusal).is_err() {
+                                                return;
+                                            }
+                                            continue;
+                                        }
                                         if write_all!(server, &buffer[..n]).is_err() {
                                             return;
                                         }
@@ -604,8 +664,20 @@ impl ReplyDropper {
             addr,
             armed,
             dropped,
+            refusal,
             accept,
         }
+    }
+
+    /// Answers the first script call after the lost reply with `error` (`-CODE message\r\n`)
+    /// instead of passing it on, as a server that is restarting or busy does.
+    pub fn refuse_the_resend(&self, error: &'static [u8]) {
+        *self.refusal.lock().unwrap() = Some(error);
+    }
+
+    /// Whether the refusal of [`refuse_the_resend`](Self::refuse_the_resend) was sent.
+    pub fn refused(&self) -> bool {
+        self.refusal.lock().unwrap().is_none()
     }
 
     /// The proxy's URL.
@@ -625,6 +697,68 @@ impl ReplyDropper {
 }
 
 impl Drop for ReplyDropper {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+/// A TCP server that speaks just enough of the Redis protocol to answer each command with what
+/// a closure says, for replies a real server does not give on demand.
+pub struct FakeServer {
+    port: u16,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl FakeServer {
+    /// Starts a server that answers a command with `reply(connection, command)`: the number of
+    /// its connection (from 0) and its name in capitals. `None`: no answer.
+    pub async fn start<F>(reply: F) -> Self
+    where
+        F: Fn(usize, &str) -> Option<String> + Clone + Send + 'static,
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = tokio::spawn(async move {
+            for connection in 0.. {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(reader).lines();
+                    // Each command: `*<arguments>`, then a length and a value per argument.
+                    while let Ok(Some(head)) = lines.next_line().await {
+                        let count: usize = head[1..].parse().unwrap();
+                        let mut command = String::new();
+                        for index in 0..count * 2 {
+                            let Ok(Some(line)) = lines.next_line().await else {
+                                return;
+                            };
+                            if index == 1 {
+                                command = line.to_uppercase();
+                            }
+                        }
+                        if let Some(reply) = reply(connection, &command)
+                            && writer.write_all(reply.as_bytes()).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self { port, accept }
+    }
+
+    /// The port it listens on, on 127.0.0.1.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for FakeServer {
     fn drop(&mut self) {
         self.accept.abort();
     }

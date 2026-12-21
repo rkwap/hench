@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::api::events::{self, EventKind};
+use crate::api::page::bounds;
 use crate::api::{Api, JobRecord, Page};
 use crate::batch::dispatch::{dispatch_chain, settle};
 use crate::batch::model::{Model, ModelBatch};
@@ -397,17 +398,14 @@ impl Batches {
         page: usize,
         size: usize,
     ) -> Result<Page<BatchSummary>> {
-        let (state, text) = match filter {
-            BatchFilter::Text(text) => (BatchFilter::All, Some(text.as_str())),
-            other => (other.clone(), None),
-        };
-        Ok(self.search(&state, text, page, size).await?.page)
+        Ok(self.search(filter, None, page, size).await?.page)
     }
 
     /// One page (from 1) of the batches in state `state` whose bid or description contains
     /// `text` (`*` standing for any run of characters), most recently active first. Without a
     /// filter (`All`, no text) the index is paged directly; otherwise its 50 000 most recently
     /// active entries are searched and at most 500 matches kept ([`BatchSearch`] says so).
+    /// With [`BatchFilter::Text`] as `state`, both texts must match.
     pub async fn search(
         &self,
         state: &BatchFilter,
@@ -417,12 +415,23 @@ impl Batches {
     ) -> Result<BatchSearch> {
         let page = page.max(1);
         let size = size.clamp(1, MAX_PAGE_SIZE);
-        let text = text.filter(|text| !text.is_empty());
-        let filtered = text.is_some() || *state != BatchFilter::All;
+        let (state, filter) = match state {
+            BatchFilter::Text(filter) => (&BatchFilter::All, Some(filter.as_str())),
+            state => (state, None),
+        };
+        let patterns: Vec<Pattern> = [text, filter]
+            .into_iter()
+            .flatten()
+            .filter(|text| !text.is_empty())
+            .map(Pattern::new)
+            .collect();
+        let filtered = !patterns.is_empty() || *state != BatchFilter::All;
         if !filtered {
             let total = self.size().await?;
-            let start = (page - 1).saturating_mul(size);
-            let bids = self.index_slice(start, size).await?;
+            let bids = match bounds(page, size) {
+                Some(_) => self.index_slice((page - 1) * size, size).await?,
+                None => Vec::new(),
+            };
             let summaries = self.summaries(&bids).await?;
             return Ok(BatchSearch {
                 page: Page {
@@ -435,7 +444,6 @@ impl Batches {
                 truncated: false,
             });
         }
-        let pattern = text.map(Pattern::new);
         let mut matches = Vec::new();
         let mut searched = 0_u64;
         let mut truncated = false;
@@ -453,7 +461,7 @@ impl Batches {
                     continue;
                 };
                 if matches_state(state, &fields)
-                    && pattern.as_ref().is_none_or(|pattern| {
+                    && patterns.iter().all(|pattern| {
                         pattern.matches(&bid)
                             || fields.get("desc").is_some_and(|desc| pattern.matches(desc))
                     })
@@ -902,7 +910,8 @@ impl Batches {
     /// or `timeout` passed, and returns its status (Sidekiq Pro's `join`). A batch that does not
     /// exist, or disappears, is [`BatchError::NotFound`].
     pub async fn wait(&self, bid: &str, timeout: Duration) -> Result<BatchStatus> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        // `None`: beyond what the clock can count (`Duration::MAX`), no deadline.
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
         let mut pause = Duration::from_millis(50);
         loop {
             let Some(status) = self.fetch(bid).await? else {
@@ -910,11 +919,13 @@ impl Batches {
                     bid: bid.to_owned(),
                 }));
             };
-            let now = tokio::time::Instant::now();
-            if status.is_complete() || now >= deadline {
+            let left = deadline.map_or(Duration::MAX, |deadline| {
+                deadline.saturating_duration_since(tokio::time::Instant::now())
+            });
+            if status.is_complete() || left.is_zero() {
                 return Ok(status);
             }
-            tokio::time::sleep(pause.min(deadline - now)).await;
+            tokio::time::sleep(pause.min(left)).await;
             pause = (pause * 2).min(Duration::from_secs(1));
         }
     }

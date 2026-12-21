@@ -872,6 +872,8 @@
 
   // The metrics page: the chart shows the classes ticked in the table. `remembered` keeps the
   // viewer's choice across refreshes (class names), else the boxes ticked by the server win.
+  // `remembered`: the color slots of the classes charted before a refresh, by name (null when
+  // the page opens): each keeps its color, whatever its place in the refreshed table.
   function setupOverview(root, remembered) {
     var figure = root.querySelector("#metrics-chart");
     var data = figure && readData(figure);
@@ -883,8 +885,14 @@
     toggles.forEach(function (toggle) {
       var index = Number(toggle.value);
       var series = chart.series[index];
-      var wanted = remembered ? series && remembered.indexOf(series.name) >= 0 : toggle.checked;
-      toggle.checked = !!(wanted && series && chart.showSeries(index));
+      if (remembered) {
+        toggle.checked = !!series && Object.prototype.hasOwnProperty.call(remembered, series.name);
+        if (toggle.checked) {
+          chart.slots[index] = remembered[series.name];
+        }
+      } else {
+        toggle.checked = !!(toggle.checked && series && chart.showSeries(index));
+      }
     });
 
     function sync() {
@@ -921,10 +929,12 @@
     sync();
     chart.render();
     renderTable(table, chart);
-    chart.visibleNames = function () {
-      return chart.visible().map(function (index) {
-        return chart.series[index].name;
+    chart.slotsByName = function () {
+      var slots = Object.create(null);
+      chart.visible().forEach(function (index) {
+        slots[chart.series[index].name] = chart.slots[index];
       });
+      return slots;
     };
     return chart;
   }
@@ -972,26 +982,21 @@
   }
 
   // Pages showing the last hour refresh their content in place every minute (keeping the
-  // classes the viewer charted), unless the tab is hidden or the viewer is busy with the
-  // content: a table view open, or the keyboard focus on something in it (a field, a link, a
-  // chart being explored with the arrow keys), which swapping the content would destroy.
+  // classes the viewer charted and their colors), unless the tab is hidden or the viewer is busy
+  // with the content, as for the lists' Live refresh (hench.js): a table view open, text being
+  // selected, or the keyboard focus on something in it (a chart being explored with the arrow
+  // keys, too).
   function setupRefresh(root) {
     var seconds = Number(root.getAttribute("data-auto-refresh"));
-    if (!(seconds >= 10) || !window.fetch || !window.DOMParser) {
+    var shared = window.hench;
+    if (!(seconds >= 10) || !shared || !window.fetch || !window.DOMParser) {
       return;
-    }
-    function busy() {
-      if (root.querySelector("details[open]")) {
-        return true;
-      }
-      var active = document.activeElement;
-      return !!(active && active !== root && root.contains(active));
     }
     function schedule() {
       window.setTimeout(refresh, seconds * 1000);
     }
     function refresh() {
-      if (document.hidden || busy()) {
+      if (document.hidden || shared.viewerIsBusy(root)) {
         schedule();
         return;
       }
@@ -1001,7 +1006,7 @@
           return response.ok ? response.text() : null;
         })
         .then(function (html) {
-          if (html === null || busy()) {
+          if (html === null || shared.viewerIsBusy(root)) {
             return;
           }
           var fresh = new DOMParser().parseFromString(html, "text/html").getElementById("metrics-root");
@@ -1010,15 +1015,16 @@
           }
           var remembered = null;
           charts.forEach(function (chart) {
-            if (chart.visibleNames) {
-              remembered = chart.visibleNames();
+            if (chart.slotsByName) {
+              remembered = chart.slotsByName();
             }
           });
           var nodes = Array.prototype.map.call(fresh.childNodes, function (node) {
             return document.importNode(node, true);
           });
-          root.replaceChildren.apply(root, nodes);
-          init(root, remembered);
+          shared.swap(root, nodes, function () {
+            init(root, remembered);
+          });
         })
         .catch(function () {
           // Network hiccup: try again at the next tick.

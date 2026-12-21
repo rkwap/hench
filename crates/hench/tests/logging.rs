@@ -8,10 +8,11 @@ mod support;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use hench::prelude::*;
 use hench::test_util::TestRedis;
-use hench::{Error, redis_rs};
+use hench::{Error, RedisConfig, redis_rs};
 use serde_json::json;
 use support::*;
 
@@ -240,14 +241,14 @@ impl Job for GivesItsLockUp {
     type Args = (String,);
 
     fn options() -> JobOptions {
-        JobOptions::new().unique_for(std::time::Duration::from_secs(60))
+        JobOptions::new().unique_for(Duration::from_secs(60))
     }
 
     async fn perform(&self, ctx: &JobContext, (label,): Self::Args) -> Result<(), JobError> {
         let runs = ctx.data::<Runs>()?;
         let released = ctx.release_unique_lock().await?;
         runs.record(format!("{label}:released={released}"));
-        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
         runs.record(format!("{label}:done"));
         Ok(())
     }
@@ -303,6 +304,90 @@ async fn a_job_that_gave_its_lock_up_is_not_reported_as_a_lapse() {
         .filter(|line| line.contains(GivesItsLockUp::NAME) && line.contains("no longer held"))
         .collect();
     assert!(lapses.is_empty(), "{lapses:#?}");
+}
+
+/// A unique job that arms its proxy: the next acknowledgement's reply is lost.
+#[derive(Default)]
+struct LosesItsReply;
+
+impl Job for LosesItsReply {
+    const NAME: &'static str = "logging::LosesItsReply";
+    type Args = ();
+
+    fn options() -> JobOptions {
+        JobOptions::new().unique_for(Duration::from_secs(60))
+    }
+
+    async fn perform(&self, ctx: &JobContext, (): ()) -> Result<(), JobError> {
+        ctx.data::<ReplyDropper>()?.arm();
+        Ok(())
+    }
+}
+
+/// An acknowledgement sent again after its reply was lost finds the job gone, and its lock with
+/// it: that is no lapse, the first one released the lock.
+#[tokio::test]
+async fn a_repeated_acknowledgement_is_not_reported_as_a_lapse() {
+    logs();
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    // The reply of `ACK_UNIQUE`: `{1, 1}`.
+    let proxy = Arc::new(ReplyDropper::start(redis.socket_path(), b"*2\r\n:1\r\n:1\r\n").await);
+    let hench = redis
+        .builder()
+        .await
+        .redis_config(RedisConfig::new(proxy.url()))
+        .auto_register(false)
+        .register(LosesItsReply)
+        .data_arc(proxy.clone())
+        .build()
+        .await
+        .unwrap();
+    let launcher = hench.start().await.unwrap();
+    let before = proxy.dropped();
+    LosesItsReply::perform_async(&redis.client().await, ())
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for("the reply lost", WAIT, || async {
+        proxy.dropped() > before
+    })
+    .await;
+    launcher.stop().await.unwrap();
+    let locks: Vec<String> = cmd(&pool, &redis_cmd!("KEYS", "unique:*")).await;
+    assert!(locks.is_empty(), "{locks:?}");
+    let output = logs();
+    let lapses: Vec<&str> = output
+        .lines()
+        .filter(|line| line.contains(LosesItsReply::NAME) && line.contains("no longer held"))
+        .collect();
+    assert!(lapses.is_empty(), "{lapses:#?}");
+}
+
+/// A release of a permit whose future is dropped once it was sent is done again, and finds the
+/// slot given back already: no lease ended too early.
+#[tokio::test]
+async fn a_dropped_release_is_not_reported_as_an_overage() {
+    logs();
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let limiter = Limiter::concurrent("dropped-quietly", 1);
+    // Once before, so that Redis knows the scripts: the next release is a single request.
+    let warm = limiter.acquire(&pool).await.unwrap();
+    warm.release().await.unwrap();
+    let permit = limiter.acquire(&pool).await.unwrap();
+    cmd::<()>(&pool, &redis_cmd!("CLIENT", "PAUSE", 300, "ALL")).await;
+    let dropped = tokio::time::timeout(Duration::from_millis(50), permit.release()).await;
+    assert!(dropped.is_err(), "answered during the pause");
+    let stats = hench::keys::limit_stats('c', "dropped-quietly");
+    wait_for("the release", WAIT, || async {
+        let released: Option<u32> = cmd(&pool, &redis_cmd!("HGET", &stats, "h")).await;
+        released == Some(2)
+    })
+    .await;
+    // The second one was sent right after the first, on the same connection.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!logs().contains("limit:c:dropped-quietly"), "{}", logs());
 }
 
 /// A remote `TTIN` (`api::Process::dump`, Sidekiq's `dump_threads`) makes the process log what
@@ -536,4 +621,86 @@ fn worker_settings_and_their_warnings_are_logged() {
         warning.contains("WARN") && warning.contains("-e"),
         "{warning}"
     );
+}
+
+/// Client middleware that fails while it is broken.
+#[cfg(feature = "periodic")]
+struct Breakable(Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(feature = "periodic")]
+#[async_trait]
+impl ClientMiddleware for Breakable {
+    async fn call(
+        &self,
+        job: JobPayload,
+        _redis: &RedisPool,
+        next: ClientNext<'_>,
+    ) -> hench::Result<Option<JobPayload>> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::Job(JobError::msg("middleware down")));
+        }
+        next.run(job).await
+    }
+}
+
+/// A periodic schedule that client middleware keeps failing is one episode: the polls between
+/// its tries, which find nothing due, do not log that enqueueing works again.
+#[cfg(feature = "periodic")]
+#[tokio::test]
+async fn a_failing_periodic_schedule_is_not_said_to_work_again_between_its_tries() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, SystemTime};
+
+    use hench::periodic::ManualClock;
+
+    const RECOVERED: &str = "enqueueing periodic jobs works again";
+    logs();
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let clock = ManualClock::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_793_613_630));
+    let broken = Arc::new(AtomicBool::new(true));
+    let errors = Errors::default();
+    let hench = redis
+        .builder()
+        .await
+        .queues(["nothing-here"])
+        .data(clock.clone())
+        // Nothing but a success ends the episode during the test.
+        .periodic_lease(Duration::from_secs(600))
+        .periodic(
+            Periodic::every("breakable", Duration::from_secs(60))
+                .class("Report", vec![])
+                .queue("out"),
+        )
+        .client_middleware(Breakable(broken.clone()))
+        .error_handler(errors.handler())
+        .build()
+        .await
+        .unwrap();
+    let launcher = hench.start().await.unwrap();
+    let key = hench::keys::periodic("breakable");
+    wait_for("registered", WAIT, || async {
+        hgetall(&pool, &key).await.contains_key("next")
+    })
+    .await;
+    clock.advance(Duration::from_secs(60));
+    wait_for("the failure reported", WAIT, || async {
+        !errors
+            .with_context("could not enqueue periodic jobs")
+            .is_empty()
+    })
+    .await;
+    // Several polls (one every 100 ms).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let output = logs();
+    assert!(!output.contains(RECOVERED), "{output}");
+    // Repaired: the try after the lease enqueues the tick, and that ends the episode.
+    broken.store(false, Ordering::SeqCst);
+    clock.advance(Duration::from_secs(601));
+    wait_for("the recovery logged", WAIT, || async {
+        logs().contains(RECOVERED)
+    })
+    .await;
+    assert_eq!(queue_size(&pool, "out").await, 1);
+    launcher.stop().await.unwrap();
 }

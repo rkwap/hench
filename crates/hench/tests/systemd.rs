@@ -2,11 +2,13 @@
 //! notifier itself, in `src/systemd.rs`).
 #![cfg(unix)]
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use hench::systemd::Notifier;
 use hench::test_util::TestRedis;
 use tokio::net::UnixDatagram;
+use tokio::sync::Notify;
 
 /// A notification socket in a temporary directory.
 fn socket() -> (tempfile::TempDir, std::path::PathBuf, UnixDatagram) {
@@ -226,4 +228,46 @@ async fn watchdog_keep_alives_continue_while_redis_stalls() {
         longest < Duration::from_millis(900),
         "{longest:?} without a keep-alive (watchdog: 1 s)"
     );
+}
+
+/// Keep-alives go on until the shutdown has ended: a slow `exit` callback, the last step of it,
+/// does not make systemd take the process for a hung one.
+#[tokio::test]
+async fn watchdog_keep_alives_continue_until_the_shutdown_ends() {
+    let (_directory, path, socket) = socket();
+    let redis = TestRedis::start().await;
+    let (exiting, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let hench = redis
+        .builder()
+        .await
+        .systemd_notifier(Notifier::new(&path).with_watchdog(Duration::from_millis(60)))
+        .on_exit({
+            let (exiting, release) = (exiting.clone(), release.clone());
+            move || {
+                let (exiting, release) = (exiting.clone(), release.clone());
+                async move {
+                    exiting.notify_one();
+                    release.notified().await;
+                }
+            }
+        })
+        .build()
+        .await
+        .unwrap();
+    let launcher = hench.start().await.unwrap();
+    let stop = tokio::spawn(async move { launcher.stop().await });
+    exiting.notified().await;
+    // What was sent before the callback started is read up to this marker.
+    let marker = UnixDatagram::unbound().unwrap();
+    let (sent, _) = tokio::join!(
+        marker.send_to(b"MARKER", &path),
+        until(&socket, |message| message == "MARKER")
+    );
+    sent.unwrap();
+    for _ in 0..3 {
+        let message = next(&socket, Duration::from_secs(10)).await;
+        assert_eq!(message.as_deref(), Some("WATCHDOG=1"));
+    }
+    release.notify_one();
+    stop.await.unwrap().unwrap();
 }

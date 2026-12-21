@@ -6,12 +6,14 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::keys;
+use crate::limit::lua::LIB;
 use crate::limit::memory::LimitTable;
 use crate::limit::rule::Rule;
 use crate::limit::scripts::{
     self, AcquireArgs, Acquired, LeaseRef, Place, ReleaseOutcome, RenewOutcome, UsageArgs,
 };
 use crate::limit::{Interval, Limit};
+use crate::lua::{LuaScript, PRELUDE};
 use crate::redis::RedisPool;
 use crate::test_util::TestRedis;
 
@@ -235,6 +237,74 @@ async fn leaky_buckets_burst_then_drip() {
     // The state expires once the bucket is empty, plus a second.
     let ttl = pttl(&pool, &sidekiq[0].state).await;
     assert!(ttl > 60_000 && ttl <= 61_000, "{ttl}");
+}
+
+/// Takes single units of leaky buckets at one instant until each refuses: the units granted
+/// per limit (`KEYS[1]` a scratch state, `ARGV` the time, the period, then the limits).
+static BURSTS: LuaScript = LuaScript::new(
+    "BURSTS",
+    &[
+        PRELUDE,
+        LIB,
+        r"
+local state, now, period, out = KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2]), {}
+for i = 3, #ARGV do
+  local limit, units = tonumber(ARGV[i]), 0
+  redis.call('DEL', state)
+  while units <= 2 * limit do
+    local ok, _, level = hl_check('g', state, limit, period, 1, '', now)
+    if not ok then break end
+    hl_grant('g', state, limit, period, 1, '', now, level)
+    units = units + 1
+  end
+  out[#out + 1] = units
+end
+return out",
+    ],
+);
+
+#[tokio::test]
+async fn a_leaky_burst_is_the_whole_bucket_and_no_more() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let bursts = async |period: i64, limits: &[u32]| -> Vec<u32> {
+        let mut call = BURSTS.script().prepare_invoke();
+        call.key("scratch").arg(T0).arg(period).arg(limits);
+        let mut conn = pool.conn().await.unwrap();
+        call.invoke_async(&mut conn).await.unwrap()
+    };
+    // Periods that most limits do not divide.
+    let limits: Vec<u32> = (1..=200).collect();
+    for period in [100, 1_000, 60_000, 3_600_000] {
+        assert_eq!(bursts(period, &limits).await, limits, "in {period} ms");
+    }
+    assert_eq!(bursts(3_600_000, &[1_700, 7_000]).await, [1_700, 7_000]);
+    // Units less than a few microseconds apart: a slightly short burst, never a unit too many.
+    let limits = [15_000, 16_000, 30_000, 70_000];
+    for (limit, units) in limits.iter().zip(bursts(1_000, &limits).await) {
+        assert!(
+            units <= *limit && units >= limit / 10 * 9,
+            "{units} of {limit}"
+        );
+    }
+    // The refusal after the burst says when the next unit frees, and it does.
+    let rules = [rule("l=7/1s", "sevenths")];
+    let table = LimitTable::default();
+    for _ in 0..7 {
+        let call = args(&rules, "", 1, T0);
+        assert!(granted(&acquire(&pool, &call).await));
+        assert!(granted(&table.acquire(&call)));
+    }
+    let usage = scripts::usage(&pool, &[UsageArgs::of(&rules[0])], Some(T0))
+        .await
+        .unwrap();
+    assert_eq!(usage[0].free_in, Some(Duration::from_millis(143)));
+    for (at, free) in [(0, false), (142, false), (143, true), (143, false)] {
+        let call = args(&rules, "", 1, T0 + at);
+        let reply = acquire(&pool, &call).await;
+        assert_eq!(granted(&reply), free, "at {at} ms: {reply:?}");
+        assert_eq!(table.acquire(&call), reply);
+    }
 }
 
 #[tokio::test]
@@ -703,9 +773,25 @@ async fn signatures_report_a_second_definition() {
     ));
     let reply = acquire(&pool, &args(&second, "", 1, T0)).await;
     assert!(
-        matches!(&reply, Acquired::Granted { mismatch: Some(previous), .. } if previous == "w|5|1000"),
+        matches!(&reply, Acquired::Granted { mismatch: Some((0, previous)), .. } if previous == "w|5|1000"),
         "{reply:?}"
     );
+    // Among several limits, the report names the one that changed: on a grant and on a refusal.
+    let before = [rule("c=25", "several"), rule("w=2/1s", "several:42")];
+    let after = [rule("c=25", "several"), rule("w=1/1s", "several:42")];
+    let changed = Some((1, "w|2|1000".to_owned()));
+    let table = LimitTable::default();
+    for (at, second) in [(0, T0 + 1_000), (2_000, T0 + 2_000)] {
+        let first = args(&before, "a", 1, T0 + at);
+        assert!(granted(&acquire(&pool, &first).await));
+        table.acquire(&first);
+        let call = args(&after, "b", 1, second);
+        let reply = acquire(&pool, &call).await;
+        let (Acquired::Granted { mismatch, .. } | Acquired::Refused { mismatch, .. }) = &reply;
+        assert_eq!(*mismatch, changed, "{reply:?}");
+        assert_eq!(granted(&reply), at == 0);
+        assert_eq!(table.acquire(&call), reply);
+    }
 }
 
 #[tokio::test]
@@ -801,6 +887,49 @@ async fn usage_reads_every_kind() {
 }
 
 #[tokio::test]
+async fn usage_of_a_window_takes_a_few_lookups() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let lpush = async |key: &str, stamps: &[i64]| -> i64 {
+        command(&pool, ::redis::cmd("LPUSH").arg(key).arg(stamps)).await
+    };
+    // Every number of grants still in the window, among older ones and equal ones.
+    let window = rule("w=6/1s", "counted");
+    for recent in 0..=6_i64 {
+        command::<()>(&pool, ::redis::cmd("DEL").arg(&window.state)).await;
+        lpush(&window.state, &[T0 - 2_000, T0 - 1_000]).await;
+        let stamps: Vec<i64> = (0..recent).map(|at| T0 - 900 + at / 2).collect();
+        if !stamps.is_empty() {
+            lpush(&window.state, &stamps).await;
+        }
+        let usage = scripts::usage(&pool, &[UsageArgs::of(&window)], Some(T0))
+            .await
+            .unwrap();
+        assert_eq!(usage[0].used, Some(recent as f64));
+        let free_in = if recent == 6 { 100 } else { 0 };
+        assert_eq!(usage[0].free_in, Some(Duration::from_millis(free_in)));
+    }
+    // A large window is not read whole: Redis would serve nobody else meanwhile.
+    let large = rule("w=100000/1d", "large");
+    for _ in 0..50 {
+        lpush(&large.state, &[T0; 1_000]).await;
+    }
+    command::<()>(&pool, ::redis::cmd("CONFIG").arg("RESETSTAT")).await;
+    let usage = scripts::usage(&pool, &[UsageArgs::of(&large)], Some(T0 + 1))
+        .await
+        .unwrap();
+    assert_eq!(usage[0].used, Some(50_000.0));
+    let calls: String = command(&pool, ::redis::cmd("INFO").arg("commandstats")).await;
+    let lookups: u32 = calls
+        .lines()
+        .find_map(|line| line.strip_prefix("cmdstat_lindex:calls="))
+        .and_then(|rest| rest.split(',').next()?.parse().ok())
+        .unwrap_or(0);
+    assert!((1..=20).contains(&lookups), "{calls}");
+    assert!(!calls.contains("cmdstat_lrange"), "{calls}");
+}
+
+#[tokio::test]
 async fn redis_time_is_used_outside_tests() {
     let redis = TestRedis::start().await;
     let pool = redis.pool().await;
@@ -868,6 +997,41 @@ async fn under_oom_grants_are_refused_whole_and_refusals_still_answer() {
     assert!(granted(
         &acquire(&pool, &args(&rules[1..], "a", 1, T0)).await
     ));
+}
+
+#[tokio::test]
+async fn under_oom_the_leases_of_running_holders_are_renewed() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let held = rule("c=1", "oom-held");
+    let gone = rule("c=1", "oom-gone");
+    let rules = std::slice::from_ref(&held);
+    assert!(granted(&acquire(&pool, &args(rules, "a", 1, T0)).await));
+    // A longer expiry (of another holder's longer lease) is kept.
+    command::<()>(&pool, ::redis::cmd("PEXPIRE").arg(&held.state).arg(90_000)).await;
+    command::<()>(
+        &pool,
+        ::redis::cmd("CONFIG").arg("SET").arg("maxmemory").arg("1"),
+    )
+    .await;
+    for (at, leases, expected) in [
+        (20_000, [lease(&held, "a", T0)], RenewOutcome::Renewed),
+        // A lease that Redis lost is taken back, too.
+        (20_000, [lease(&gone, "b", T0)], RenewOutcome::Restored),
+    ] {
+        let renewed = scripts::renew(&pool, &leases, Some(T0 + at)).await.unwrap();
+        assert_eq!(renewed, [expected]);
+    }
+    let ttl = pttl(&pool, &held.state).await;
+    assert!(ttl > 30_000, "{ttl}");
+    command::<()>(
+        &pool,
+        ::redis::cmd("CONFIG").arg("SET").arg("maxmemory").arg("0"),
+    )
+    .await;
+    // The slot is still the holder's after its first lease.
+    let other = acquire(&pool, &args(rules, "c", 1, T0 + 40_000)).await;
+    assert!(!granted(&other), "{other:?}");
 }
 
 /// One step of a parity sequence.
@@ -1066,6 +1230,37 @@ async fn the_in_memory_table_answers_like_redis() {
             Adjust(400, 40),
             Acquire("", 10, 50, true),
             Acquire("", 10, 25_000, false),
+        ],
+    )
+    .await;
+    // Units whose spacing is no whole number of microseconds.
+    parity(
+        &[rule("l=6/1s", "pf"), rule("p=700/9s", "pfp")],
+        &[
+            Acquire("", 5, 0, true),
+            Acquire("", 1, 0, true),
+            Acquire("", 1, 0, true),
+            Acquire("", 1, 167, true),
+            Adjust(-5, 200),
+            Adjust(3, 210),
+            Acquire("", 4, 500, false),
+            Acquire("", 2, 650, false),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn holds_too_short_to_measure_keep_the_default_spacing() {
+    use Step::{Acquire, Lined, Release};
+    parity(
+        &[rule("c=1", "p0")],
+        &[
+            Acquire("a", 1, 0, true),
+            Release("a", 0, 0),
+            Acquire("b", 1, 0, true),
+            Lined("c", 0, None, None),
+            Lined("d", 0, None, None),
         ],
     )
     .await;

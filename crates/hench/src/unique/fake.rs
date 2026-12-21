@@ -29,6 +29,9 @@ use crate::payload::{JobPayload, now_secs_f64};
 use crate::pro::{Classified, Fetched};
 use crate::unique::{LockRef, OnConflict, UniqueOption};
 
+/// The longest an in-memory lock lives (a century): the clock cannot count any duration.
+const MAX_TTL: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
 /// The in-memory locks of a testing client, its clones and its collecting clients.
 #[derive(Debug, Default)]
 pub(crate) struct UniqueTable {
@@ -116,7 +119,7 @@ impl TableState {
             lock.digest.clone(),
             FakeLock {
                 jid: lock.jid.clone(),
-                expires_at: now + ttl,
+                expires_at: now + ttl.min(MAX_TTL),
                 scheduled_at,
             },
         );
@@ -128,7 +131,7 @@ impl TableState {
         self.forget_expired(&lock.digest, now);
         match self.locks.get_mut(&lock.digest) {
             Some(held) if held.jid == lock.jid => {
-                held.expires_at = held.expires_at.max(now + ttl);
+                held.expires_at = held.expires_at.max(now + ttl.min(MAX_TTL));
                 held.scheduled_at = scheduled_at;
             }
             Some(_) => {}
@@ -184,8 +187,10 @@ fn admit_one(
     state.forget_expired(&lock.digest, now);
     if state.pushing_back.remove(&lock.jid) {
         // An interrupted job pushed back: written whatever the lock, which it holds or takes
-        // back if free (PUSH_BACK_UNIQUE).
-        state.hold(&lock, ttl, scheduled_at, now);
+        // back if free (PUSH_BACK_UNIQUE; an `expired` lock is left as it is).
+        if lock.follows_the_job() {
+            state.hold(&lock, ttl, scheduled_at, now);
+        }
         return PushResult::Pushed;
     }
     let holder = match state.locks.get(&lock.digest) {
@@ -229,54 +234,48 @@ fn captured_as_scheduled(client: &Client, class: &str, jid: &str) -> bool {
 }
 
 /// Removes the captured job `jid` of `class` from a fake client (the holder a debounce push
-/// replaced). The fake store has no removal by jid, so the other captured jobs of the class are
-/// captured again, in their order (non-scheduled ones get a fresh `enqueued_at`).
+/// replaced).
 fn remove_captured(client: &Client, class: &str, jid: &str) {
-    let ClientMode::Fake(store) = client.mode() else {
-        return;
-    };
-    let kept: Vec<JobPayload> = client
-        .jobs_for(class)
-        .into_iter()
-        .filter(|job| job.jid != jid)
-        .collect();
-    client.clear_for(class);
-    // `fake_push` never waits: it completes on its first poll.
-    if let Err(error) = futures::executor::block_on(crate::testing::fake_push(store, kept)) {
-        tracing::warn!(%error, class, "could not keep the jobs captured beside a replaced job");
+    if let ClientMode::Fake(store) = client.mode() {
+        store.remove(class, jid);
     }
 }
 
 /// Releases or keeps the in-memory lock of a job the testing executor ran (the job as fetched),
 /// after the batch table's accounting (the processor's order). Testing clients do not retry: a
-/// failed job is gone, and so is its lock.
+/// failed job is gone, and so is its lock. A job that gave its lock up does no lock work.
 pub(crate) fn after(client: &Client, fetched: &Fetched, classified: &Classified) {
     let Some(lock) = &fetched.lock else {
         return;
     };
-    if !lock.follows_the_job() {
+    if fetched.early_release.released() {
         return;
     }
     let table = &client.tables().unique;
+    if client.is_fake() {
+        // A fake client captures an interrupted job again through a push: let it in.
+        let mut state = table.state();
+        if matches!(classified, Classified::Interrupted) {
+            state.pushing_back.insert(lock.jid.clone());
+        } else {
+            state.pushing_back.remove(&lock.jid);
+        }
+    }
+    if !lock.follows_the_job() {
+        return;
+    }
     match classified {
         Classified::Success | Classified::Skipped | Classified::Failure(_) => {
             table.release(lock);
         }
         Classified::Interrupted => {
-            let now = Instant::now();
-            let mut state = table.state();
-            state.hold(lock, lock.ttl, None, now);
-            if client.is_fake() {
-                // A fake client captures it again through a push: let it in.
-                state.pushing_back.insert(lock.jid.clone());
-            }
+            table.state().hold(lock, lock.ttl, None, Instant::now());
         }
         Classified::OverLimit(reschedule) | Classified::Throttled(reschedule) => {
             // Kept captured, parked until its slot: the lock stays, like PUSH_BACK_UNIQUE.
             let now = Instant::now();
-            table
-                .state()
-                .hold(lock, lock.ttl + reschedule.delay, None, now);
+            let ttl = lock.ttl.saturating_add(reschedule.delay);
+            table.state().hold(lock, ttl, None, now);
         }
     }
 }
@@ -340,6 +339,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limit::Reschedule;
     use crate::unique::{Unique, UniqueUntil};
     use serde_json::json;
 
@@ -393,6 +393,23 @@ mod tests {
         );
         client.clear_unique_locks();
         assert_eq!(table.holder("d1"), None);
+    }
+
+    /// A delay beyond what the clock can count (an `over_limit_max_delay` of `Duration::MAX`)
+    /// keeps the lock; it used to panic.
+    #[tokio::test]
+    async fn jobs_parked_for_any_delay_keep_their_lock() {
+        let client = Client::fake();
+        let parked = job("aaaaaaaaaaaaaaaaaaaaaaaa", UniqueUntil::Success);
+        admit(&client, std::slice::from_ref(&parked));
+        let reschedule = Reschedule::throttled(&parked, "api", Duration::MAX, None);
+        after(
+            &client,
+            &Fetched::from_payload(&parked),
+            &Classified::Throttled(reschedule),
+        );
+        let holder = client.tables().unique.holder("d1");
+        assert_eq!(holder.as_deref(), Some(parked.jid.as_str()));
     }
 
     #[tokio::test(start_paused = true)]

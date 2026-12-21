@@ -32,7 +32,7 @@ use crate::extension::JobInfoRow;
 use crate::flash::{Notice, NoticeKind};
 use crate::form::PostForm;
 use crate::format::{self, TimeView};
-use crate::params::Query;
+use crate::params::{self, Query};
 use crate::search::{self, Outcome, Pattern};
 use crate::strings::periodic::{self as text, PERIODIC, PeriodicStrings};
 use crate::strings::{self, EN, Strings, errors};
@@ -426,6 +426,9 @@ struct ListPage {
     banners: Vec<String>,
     list_url: String,
     filter_value: String,
+    /// The page size, which filtering and clearing the filter keep.
+    filter_fields: Vec<(&'static str, String)>,
+    clear_href: String,
     filter_summary: Option<String>,
     /// What the page says when it has no rows.
     empty_text: &'static str,
@@ -488,6 +491,8 @@ async fn list_page(ctx: &Ctx) -> WebResult<Response> {
             .map(|entry| ScheduleRow::new(ctx, entry, &fleet))
             .collect(),
         filter_value: filter.unwrap_or_default(),
+        filter_fields: params::filter_fields(&ctx.query),
+        clear_href: params::clear_href(&list_url, &ctx.query),
         list_url,
         filter_summary,
         empty_text,
@@ -1438,6 +1443,10 @@ mod tests {
         let res = app.get("/periodic?substr=nothing").await;
         assert_eq!(res.texts(".empty"), [PERIODIC.no_matches]);
         assert_eq!(res.attrs("#filter-input", "value"), ["nothing"]);
+        // Filtering again and clearing the filter keep the page size.
+        let res = app.get("/periodic?substr=Digest&count=50").await;
+        assert_eq!(res.attrs(".filter-form input[name=count]", "value"), ["50"]);
+        assert_eq!(res.attrs(".filter-form a", "href"), ["/periodic?count=50"]);
     }
 
     #[tokio::test]
@@ -1774,7 +1783,7 @@ mod tests {
             .await;
         let notice = app.follow(&res).await.texts(NOTICE).concat();
         assert!(notice.starts_with("Deleted 1 schedule."), "{notice}");
-        assert!(notice.contains("1 job could not be changed"), "{notice}");
+        assert!(notice.contains(" 1 could not be changed"), "{notice}");
         assert!(app.api.periodic().get("cleanup").await.unwrap().is_none());
         assert!(app.api.periodic().get("nightly").await.unwrap().is_some());
     }
@@ -1835,14 +1844,14 @@ mod tests {
             notice.starts_with("Enqueued the jobs of 2 schedules now."),
             "{notice}"
         );
-        assert!(notice.contains("1 job could not be changed"), "{notice}");
+        assert!(notice.contains(" 1 could not be changed"), "{notice}");
         assert_eq!(app.queue_size("reports").await, 1);
         assert_eq!(app.queue_size("default").await, 1);
         // Nothing selected; too many.
         let res = app.post("/periodic", &[("action", "pause")]).await;
         assert_eq!(
             app.follow(&res).await.texts(NOTICE),
-            ["Select at least one job first."]
+            ["Select at least one row first."]
         );
         let names: Vec<String> = (0..=MAX_NAMES).map(|index| format!("n{index}")).collect();
         let mut fields = vec![("action", "pause")];

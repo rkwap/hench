@@ -68,7 +68,7 @@ mod running {
     use crate::config::ErrorContext;
     use crate::error::{Error, JobError, Result};
     use crate::keys;
-    use crate::launcher::Engine;
+    use crate::launcher::{Engine, later};
     use crate::payload::{JobPayload, generate_jid, now_millis, now_secs_f64};
     use crate::periodic::PeriodicMeta;
     use crate::periodic::clock::Clock;
@@ -160,6 +160,10 @@ mod running {
         /// Schedules whose `next` was not a tick of their timetable, already warned about (name,
         /// digest).
         disagreed: HashSet<(String, String)>,
+        /// Schedules whose last tick could not be enqueued for a reason of their own (client
+        /// middleware failing, a key of the wrong type), since when: retried when their lease
+        /// ends.
+        failing: HashMap<String, Instant>,
         /// Consecutive failed polls.
         failures: u32,
     }
@@ -191,7 +195,7 @@ mod running {
         poller.register_or_report().await;
         let config = engine.config.clone();
         let check_every = config.periodic_check_interval;
-        let mut next_check = Instant::now() + check_every;
+        let mut next_check = later(check_every).into_std();
         let mut next_register = Instant::now() + REGISTER_RETRY.min(check_every);
         while !engine.stopping.is_cancelled() {
             let pause = if config.periodic_poller {
@@ -205,7 +209,9 @@ mod running {
                     None => break,
                     Some(Ok(Ok(idle))) => {
                         poller.failures = 0;
-                        engine.periodic_outage.succeeded();
+                        if !poller.has_failing() {
+                            engine.periodic_outage.succeeded();
+                        }
                         idle
                     }
                     Some(Ok(Err(error))) => {
@@ -234,13 +240,14 @@ mod running {
             }
             if Instant::now() >= next_check {
                 poller.check_registration().await;
-                next_check = Instant::now() + check_every;
+                next_check = later(check_every).into_std();
             }
-            let until_check = next_check.saturating_duration_since(Instant::now());
+            let register = poller.needs_registration().then_some(next_register);
+            let pause = pause_until(pause, Instant::now(), next_check, register);
             let jitter = JITTER
                 .min(config.periodic_poll_interval)
                 .mul_f64(fastrand::f64());
-            let pause = pause.min(until_check) + jitter;
+            let pause = pause + jitter;
             if engine
                 .stopping
                 .run_until_cancelled(tokio::time::sleep(pause))
@@ -253,6 +260,19 @@ mod running {
         tracing::debug!("periodic poller stopped");
     }
 
+    /// How long the loop sleeps when the poll may rest for `pause`: until the next registration
+    /// check at the latest, and until `next_register` while the crontab is still to be registered
+    /// (a process that does not poll would otherwise only try again at its next check).
+    fn pause_until(
+        pause: Duration,
+        now: Instant,
+        next_check: Instant,
+        next_register: Option<Instant>,
+    ) -> Duration {
+        let until = next_register.map_or(next_check, |register| register.min(next_check));
+        pause.min(until.saturating_duration_since(now))
+    }
+
     /// The outcome of one fire, for the poll's logs.
     enum Handled {
         /// A job was written.
@@ -261,6 +281,8 @@ mod running {
         Other,
         /// A definition this process cannot read (left to others, or parked).
         Unreadable,
+        /// The tick could not be enqueued (reported): tried again when the lease ends.
+        Failed,
     }
 
     impl Poller {
@@ -312,8 +334,21 @@ mod running {
                 skip: HashMap::new(),
                 warned: HashSet::new(),
                 disagreed: HashSet::new(),
+                failing: HashMap::new(),
                 failures: 0,
             }
+        }
+
+        /// Whether a schedule that failed waits for its next try: the episode of failures is not
+        /// over because a poll found nothing else to do. Another process may take that try, so a
+        /// failure counts until its lease and a poll have passed.
+        fn has_failing(&mut self) -> bool {
+            let config = &self.engine.config;
+            let retried = config
+                .periodic_lease
+                .saturating_add(config.periodic_poll_interval);
+            self.failing.retain(|_, since| since.elapsed() < retried);
+            !self.failing.is_empty()
         }
 
         fn needs_registration(&self) -> bool {
@@ -598,9 +633,14 @@ mod running {
                     // would hand it back at once.
                     unreadable += 1;
                 } else {
-                    match self.fire(&name, score, leased.now_ms).await? {
+                    let handled = self.fire(&name, score, leased.now_ms).await?;
+                    self.failing.remove(&name);
+                    match handled {
                         Handled::Enqueued => enqueued += 1,
                         Handled::Unreadable => unreadable += 1,
+                        Handled::Failed => {
+                            self.failing.insert(name, Instant::now());
+                        }
                         Handled::Other => {}
                     }
                 }
@@ -1020,7 +1060,7 @@ mod running {
                     engine
                         .periodic_outage
                         .failed_with_job(&engine.config, error, Some(&jobstr));
-                    return Ok(Some(Handled::Other));
+                    return Ok(Some(Handled::Failed));
                 }
             };
             let late_ms = now_ms - tick * 1_000;
@@ -1081,7 +1121,7 @@ mod running {
                     engine
                         .periodic_outage
                         .failed_with_job(&engine.config, error, Some(&jobstr));
-                    return Ok(Some(Handled::Other));
+                    return Ok(Some(Handled::Failed));
                 }
             };
             let quiet = compiled
@@ -1285,6 +1325,25 @@ mod running {
             assert!(cached.serves("d1", start + Duration::from_secs(299)));
             assert!(!cached.serves("d1", start + TZ_REFRESH));
             assert!(!cached.serves("d2", start), "another definition");
+        }
+
+        #[test]
+        fn a_crontab_still_to_register_shortens_the_pause() {
+            let now = Instant::now();
+            let secs = Duration::from_secs;
+            let next_check = now + secs(60);
+            // A process that does not poll rests until its next check...
+            assert_eq!(pause_until(secs(60), now, next_check, None), secs(60));
+            // ...but tries a failed registration again after its shorter delay.
+            let register = Some(now + REGISTER_RETRY);
+            assert_eq!(pause_until(secs(60), now, next_check, register), secs(5));
+            assert_eq!(pause_until(secs(1), now, next_check, register), secs(1));
+            // An attempt overdue, or a check sooner than the attempt.
+            assert_eq!(
+                pause_until(secs(60), now + secs(6), next_check, register),
+                Duration::ZERO
+            );
+            assert_eq!(pause_until(secs(60), now, now + secs(2), register), secs(2));
         }
     }
 }

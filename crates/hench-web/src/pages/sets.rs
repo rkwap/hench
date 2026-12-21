@@ -16,7 +16,7 @@ use crate::error::{WebError, WebResult};
 use crate::flash::{Notice, NoticeKind};
 use crate::form::PostForm;
 use crate::format;
-use crate::params::Query;
+use crate::params::{self, Query};
 use crate::search::{self, Pattern};
 use crate::strings::{self, EN, errors};
 use crate::templates::{AllActions, EntryPage, SetPage};
@@ -264,6 +264,8 @@ async fn list(ctx: &Ctx, kind: Kind) -> WebResult<Response> {
         empty_text,
         filter_action: list_url.clone(),
         filter_value: filter.unwrap_or_default(),
+        filter_fields: params::filter_fields(&ctx.query),
+        clear_href: params::clear_href(&list_url, &ctx.query),
         filter_summary,
         rows,
         list_url,

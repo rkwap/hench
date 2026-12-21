@@ -61,7 +61,7 @@
     var power = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10));
     var fraction = raw / power;
     var nice = fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 2.5 ? 2.5 : fraction <= 5 ? 5 : 10;
-    var step = Math.max(1, nice * power);
+    var step = Math.max(1, Math.ceil(nice * power));
     return { max: Math.ceil(max / step) * step, step: step };
   }
 
@@ -109,11 +109,43 @@
     return MARGIN.top + height - (height * value) / this.scale.max;
   };
 
+  // The chart's <svg>, with its keyboard: made once. Every refresh replaces what is drawn in it,
+  // as a new element would take the focus away from a viewer exploring the chart.
+  LineChart.prototype.createRoot = function () {
+    var self = this;
+    var root = svg("svg", { role: "img" });
+    root.addEventListener("focus", function () {
+      self.show(self.index === null ? self.labels.length - 1 : self.index);
+    });
+    root.addEventListener("blur", function () {
+      self.show(null);
+    });
+    root.addEventListener("keydown", function (event) {
+      var count = self.labels.length;
+      if (!count) {
+        return;
+      }
+      var index = self.index === null ? count - 1 : self.index;
+      if (event.key === "ArrowLeft") {
+        index = Math.max(0, index - 1);
+      } else if (event.key === "ArrowRight") {
+        index = Math.min(count - 1, index + 1);
+      } else if (event.key === "Home") {
+        index = 0;
+      } else if (event.key === "End") {
+        index = count - 1;
+      } else {
+        return;
+      }
+      event.preventDefault();
+      self.show(index);
+    });
+    this.plot.insertBefore(root, this.tooltip);
+    return root;
+  };
+
   LineChart.prototype.render = function () {
     var self = this;
-    if (this.svg) {
-      this.svg.remove();
-    }
     this.width = Math.max(this.plot.clientWidth, 200);
     this.height = Math.max(this.plot.clientHeight, 120);
     var count = this.labels.length;
@@ -126,14 +158,13 @@
     this.scale = axis(max);
     var useCompact = this.scale.max >= 10000;
 
-    var root = svg("svg", {
-      viewBox: "0 0 " + this.width + " " + this.height,
-      role: "img",
-      "aria-label": this.summary(),
-      tabindex: count ? 0 : -1,
-      focusable: count ? "true" : "false"
-    });
+    var root = this.svg || this.createRoot();
     this.svg = root;
+    root.replaceChildren();
+    root.setAttribute("viewBox", "0 0 " + this.width + " " + this.height);
+    root.setAttribute("aria-label", this.summary());
+    root.setAttribute("tabindex", count ? "0" : "-1");
+    root.setAttribute("focusable", count ? "true" : "false");
 
     // Gridlines and value ticks.
     for (var tick = 0; tick <= this.scale.max + 1e-9; tick += this.scale.step) {
@@ -201,33 +232,7 @@
     hit.addEventListener("pointerleave", function () {
       self.show(null);
     });
-    root.addEventListener("focus", function () {
-      self.show(self.index === null ? count - 1 : self.index);
-    });
-    root.addEventListener("blur", function () {
-      self.show(null);
-    });
-    root.addEventListener("keydown", function (event) {
-      if (!count) {
-        return;
-      }
-      var index = self.index === null ? count - 1 : self.index;
-      if (event.key === "ArrowLeft") {
-        index = Math.max(0, index - 1);
-      } else if (event.key === "ArrowRight") {
-        index = Math.min(count - 1, index + 1);
-      } else if (event.key === "Home") {
-        index = 0;
-      } else if (event.key === "End") {
-        index = count - 1;
-      } else {
-        return;
-      }
-      event.preventDefault();
-      self.show(index);
-    });
 
-    this.plot.insertBefore(root, this.tooltip);
     if (this.note) {
       this.note.hidden = count > 0;
     }
@@ -339,6 +344,8 @@
     var labels = [];
     var axisLabels = [];
     var values = { processed: [], failed: [] };
+    // The counters of the refresh before; none after a pause (a hidden tab, failing refreshes):
+    // the jobs of all that time are not those of one refresh.
     var previous = null;
     var timer = null;
 
@@ -376,6 +383,7 @@
 
     function poll() {
       if (document.hidden) {
+        previous = null;
         schedule();
         return;
       }
@@ -435,6 +443,7 @@
           shared.setClock(Date.parse(data.server_time));
         })
         .catch(function () {
+          previous = null;
           figure.classList.add("is-stale");
           if (chart.note && !labels.length) {
             chart.note.textContent = errorText;

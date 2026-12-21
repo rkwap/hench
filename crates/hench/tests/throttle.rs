@@ -361,7 +361,7 @@ async fn a_crashed_process_frees_its_slots_within_a_lease() {
     .await;
     assert_eq!(zcard(&pool, &keys::limit_state('c', "slow")).await, 2);
     crashed.launcher.abandon();
-    del(&pool, crashed.launcher.identity()).await;
+    expire_heartbeat(&pool, crashed.launcher.identity()).await;
     // Nobody renews the leases: within a lease, no slot is live any more.
     let state = keys::limit_state('c', "slow");
     wait_for("the leases ended", Duration::from_secs(3), || async {
@@ -578,6 +578,24 @@ async fn parked_jobs_come_back_at_their_slots_not_at_the_next_scheduler_poll() {
         "{:?}",
         begun.elapsed()
     );
+    assert_eq!(started.log.max_overlap(), 1);
+    started.launcher.stop().await.unwrap();
+}
+
+/// A poll interval beyond what the clock can count means "never", not a scheduler that dies: it
+/// still serves the wake-ups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parked_jobs_come_back_to_a_scheduler_that_never_polls() {
+    let redis = TestRedis::start().await;
+    let started = start(&redis, 2, Throttle::new("slow").concurrency(1), |builder| {
+        builder.poll_interval_average(Duration::MAX)
+    })
+    .await;
+    let client = started.hench.client().clone();
+    for index in 0..2 {
+        push(&client, &format!("k{index}"), 300, "").await;
+    }
+    wait_for("both jobs", WAIT, || async { started.log.finished() == 2 }).await;
     assert_eq!(started.log.max_overlap(), 1);
     started.launcher.stop().await.unwrap();
 }

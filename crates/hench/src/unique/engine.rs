@@ -61,6 +61,13 @@ pub(crate) fn lock_op(
     if !lock.follows_the_job() || fetched.early_release.released() {
         return None;
     }
+    let mut lock = lock.clone();
+    if let Classified::Failure(verdict) = classified
+        && let Verdict::Retry { job, .. } = verdict.as_ref()
+    {
+        // The queue the retry goes to (`retry_queue`): where the lock says its holder waits.
+        lock.queue.clone_from(&job.queue);
+    }
     let action = match classified {
         Classified::Success | Classified::Skipped => LockAction::Release,
         Classified::Interrupted | Classified::OverLimit(_) | Classified::Throttled(_) => {
@@ -77,10 +84,7 @@ pub(crate) fn lock_op(
             },
         },
     };
-    Some(LockOp {
-        lock: lock.clone(),
-        action,
-    })
+    Some(LockOp { lock, action })
 }
 
 /// The job as fetched, `job`, made into the copy that continues its execution (a retry, a job
@@ -111,7 +115,7 @@ pub(crate) async fn ack(fetcher: &Fetcher, work: &UnitOfWork, op: &LockOp) -> Re
     }
     let lock = &op.lock;
     let (inprogress, events, fetched) = (fetcher.inprogress_key(), events_key(), work.job());
-    let (_acked, status): (i64, i64) = fetcher
+    let (acked, status): (i64, i64) = fetcher
         .redis()
         .with_retry(|mut conn| {
             let events = &events;
@@ -135,7 +139,10 @@ pub(crate) async fn ack(fetcher: &Fetcher, work: &UnitOfWork, op: &LockOp) -> Re
             }
         })
         .await?;
-    note_status(lock, op.action, status, "acknowledged");
+    // 0: no longer in progress (acknowledged before, the reply lost): no lock work was done.
+    if acked == 1 {
+        note_status(lock, op.action, status, "acknowledged");
+    }
     Ok(())
 }
 

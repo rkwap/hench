@@ -10,6 +10,7 @@ use hench::{
     Client, JobPayload, OnConflict, PushOutcome, RedisConfig, RedisPool, RetryOption, Unique,
     UniqueUntil, now_secs_f64,
 };
+use serde::Serialize;
 use serde_json::json;
 
 use crate::cli::{Cli, Command, EnqueueArgs, Section, SignalArgs, StatsArgs};
@@ -21,7 +22,7 @@ pub mod locks;
 pub mod periodic;
 use crate::connections;
 use crate::json_api;
-use crate::monitor::{self, Report};
+use crate::monitor;
 use crate::server::{self, ServerConfig};
 
 /// Runs a parsed command line, writing what the command prints to `out`.
@@ -32,6 +33,8 @@ pub async fn run<W: Write>(cli: Cli, out: &mut W) -> anyhow::Result<()> {
             let config = ServerConfig::from_args(&args)?;
             server::serve(config, redis, connections::shutdown_signals()).await
         }
+        // Needs no Redis.
+        Command::Stats(args) if args.section == Section::Version => version(args.json, out),
         Command::Stats(args) => stats(&connect(redis).await?, &args, out).await,
         Command::Processes(args) => {
             let args = StatsArgs {
@@ -80,67 +83,103 @@ async fn connect(redis: RedisConfig) -> anyhow::Result<Api> {
     Ok(Api::new(pool))
 }
 
-/// `hench stats [SECTION] [--json]` (also `hench processes` and `hench queues`).
+/// `hench stats [SECTION] [--json]` (also `hench processes` and `hench queues`). Reads only
+/// what the section prints.
 pub async fn stats<W: Write>(api: &Api, args: &StatsArgs, out: &mut W) -> anyhow::Result<()> {
-    // The sections of the features come from their own commands.
+    let json = args.json;
     match args.section {
-        Section::Periodic => return periodic::stats(api, args.json, out).await,
-        Section::Batches => return batches::stats(api, args.json, out).await,
-        Section::Limits => return limits::stats(api, args.json, out).await,
-        Section::Locks => return locks::stats(api, args.json, out).await,
-        _ => {}
+        Section::All => {
+            let report = monitor::gather(api).await?;
+            // The sections of the features that have data.
+            let periodic = periodic::has_data(api).await?;
+            let batches = batches::has_data(api).await?;
+            let limits = limits::has_data(api).await?;
+            let locks = locks::has_data(api).await?;
+            if json {
+                let mut value = serde_json::to_value(&report)?;
+                if periodic {
+                    value["periodic"] = periodic::stats_json(api).await?;
+                }
+                if batches {
+                    value["batches"] = batches::stats_json(api).await?;
+                }
+                if limits {
+                    value["limits"] = limits::stats_json(api).await?;
+                }
+                if locks {
+                    value["locks"] = locks::stats_json(api).await?;
+                }
+                return print_json(&value, out);
+            }
+            out.write_all(monitor::render_all(&report, Utc::now()).as_bytes())?;
+            if periodic {
+                periodic::stats(api, false, out).await?;
+            }
+            if batches {
+                batches::stats(api, false, out).await?;
+            }
+            if limits {
+                limits::stats(api, false, out).await?;
+            }
+            if locks {
+                locks::stats(api, false, out).await?;
+            }
+            Ok(())
+        }
+        Section::Version => version(json, out),
+        Section::Overview => {
+            let overview = monitor::overview(api).await?;
+            print(json, &overview, monitor::render_overview, out)
+        }
+        Section::Processes => {
+            let processes = monitor::processes(api).await?;
+            print(json, &processes[..], monitor::render_processes, out)
+        }
+        Section::Queues => {
+            let queues = monitor::queues(api).await?;
+            print(json, &queues[..], monitor::render_queues, out)
+        }
+        Section::Metrics => {
+            let metrics = monitor::metrics(api).await?;
+            print(json, &metrics[..], monitor::render_metrics, out)
+        }
+        // The sections of the features come from their own commands.
+        Section::Periodic => periodic::stats(api, json, out).await,
+        Section::Batches => batches::stats(api, json, out).await,
+        Section::Limits => limits::stats(api, json, out).await,
+        Section::Locks => locks::stats(api, json, out).await,
     }
-    let report = monitor::gather(api).await?;
-    if args.json {
-        let value = section_json(&report, args.section)?;
-        serde_json::to_writer_pretty(&mut *out, &value)?;
-        writeln!(out)?;
-        return Ok(());
+}
+
+/// `hench stats version`: the version of this binary and the time, without asking Redis.
+fn version<W: Write>(json: bool, out: &mut W) -> anyhow::Result<()> {
+    let (version, now) = (env!("CARGO_PKG_VERSION"), Utc::now());
+    if json {
+        return print_json(&json!({"version": version, "time": now.to_rfc3339()}), out);
     }
-    let now = Utc::now();
-    let text = match args.section {
-        Section::All => monitor::render_all(&report, now),
-        Section::Version => monitor::render_version(&report.version, now),
-        Section::Overview => monitor::render_overview(&report.overview),
-        Section::Processes => monitor::render_processes(&report.processes),
-        Section::Queues => monitor::render_queues(&report.queues),
-        Section::Metrics => monitor::render_metrics(&report.metrics),
-        // Printed by the features' commands (above).
-        Section::Periodic | Section::Batches | Section::Limits | Section::Locks => String::new(),
-    };
-    out.write_all(text.as_bytes())?;
-    if args.section == Section::All {
-        // Then each feature's section, when the feature has data.
-        if periodic::has_data(api).await? {
-            periodic::stats(api, false, out).await?;
-        }
-        if batches::has_data(api).await? {
-            batches::stats(api, false, out).await?;
-        }
-        if limits::has_data(api).await? {
-            limits::stats(api, false, out).await?;
-        }
-        if locks::has_data(api).await? {
-            locks::stats(api, false, out).await?;
-        }
-    }
+    out.write_all(monitor::render_version(version, now).as_bytes())?;
     Ok(())
 }
 
-/// The JSON of one section of the report (the whole report for `all`).
-fn section_json(report: &Report, section: Section) -> anyhow::Result<serde_json::Value> {
-    Ok(match section {
-        Section::All => serde_json::to_value(report)?,
-        Section::Version => json!({"version": report.version, "time": report.time}),
-        Section::Overview => serde_json::to_value(&report.overview)?,
-        Section::Processes => serde_json::to_value(&report.processes)?,
-        Section::Queues => serde_json::to_value(&report.queues)?,
-        Section::Metrics => serde_json::to_value(&report.metrics)?,
-        // Printed by the features' commands.
-        Section::Periodic | Section::Batches | Section::Limits | Section::Locks => {
-            serde_json::Value::Null
-        }
-    })
+/// Prints a section: `value` as JSON, or the text `render` makes of it.
+fn print<T: Serialize + ?Sized, W: Write>(
+    json: bool,
+    value: &T,
+    render: impl FnOnce(&T) -> String,
+    out: &mut W,
+) -> anyhow::Result<()> {
+    if json {
+        return print_json(value, out);
+    }
+    out.write_all(render(value).as_bytes())?;
+    Ok(())
+}
+
+/// Prints `value` as JSON, the keys of its objects in order.
+fn print_json<T: Serialize + ?Sized, W: Write>(value: &T, out: &mut W) -> anyhow::Result<()> {
+    serde_json::to_writer_pretty(&mut *out, &serde_json::to_value(value)?)?;
+    writeln!(out)?;
+    Ok(())
 }
 
 /// `hench quiet|stop <identity|all>`.
@@ -213,6 +252,16 @@ fn processes_word(count: usize) -> String {
     }
 }
 
+/// Refuses the job names the JSON API refuses: control characters in the class (`field` says
+/// how it was given) or the queue, and a blank queue (`--queue "$QUEUE"` with the variable
+/// unset), which would silently mean `default`.
+pub(crate) fn check_names(field: &str, class: &str, queue: Option<&str>) -> anyhow::Result<()> {
+    json_api::not_blank("--queue", queue)
+        .and_then(|()| json_api::no_controls(field, Some(class)))
+        .and_then(|()| json_api::no_controls("--queue", queue))
+        .map_err(anyhow::Error::msg)
+}
+
 /// `hench enqueue <class> [--args JSON] [--queue Q] [--in DELAY | --at TIME] [--retry R]`.
 ///
 /// A raw push by class name: `hench` has no registry of the application's job types, so the
@@ -220,6 +269,7 @@ fn processes_word(count: usize) -> String {
 /// which is worth a warning: a job type declared for another queue would wait there for a
 /// worker that never comes.
 pub async fn enqueue<W: Write>(api: &Api, args: EnqueueArgs, out: &mut W) -> anyhow::Result<()> {
+    check_names("CLASS", &args.class, args.queue.as_deref())?;
     let mut job = JobPayload::new(args.class, args.args.0);
     match args.queue {
         Some(queue) => job.queue = queue,
@@ -273,7 +323,7 @@ pub async fn enqueue<W: Write>(api: &Api, args: EnqueueArgs, out: &mut W) -> any
             if args.json {
                 writeln!(out, "{}", json!({"jid": null, "duplicate_of": holder}))?;
             } else {
-                writeln!(out, "duplicate of {holder}")?;
+                writeln!(out, "duplicate of {}", monitor::printable(&holder))?;
             }
             return Ok(());
         }

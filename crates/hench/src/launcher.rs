@@ -128,7 +128,7 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
-    fn new(hench: &Hench, hostname: String, embedded: bool) -> Self {
+    pub(crate) fn new(hench: &Hench, hostname: String, embedded: bool) -> Self {
         let identity = keys::identity(&hostname, std::process::id(), &random_hex(6));
         Self {
             config: hench.config.clone(),
@@ -367,7 +367,7 @@ impl Outage {
 }
 
 /// The instant `duration` from now, or a far future one if that overflows.
-fn later(duration: Duration) -> Instant {
+pub(crate) fn later(duration: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(duration)
         .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 60 * 60))
@@ -606,10 +606,9 @@ impl Hench {
         if let Some(notifier) = engine.notifier.clone()
             && let Some(interval) = notifier.keep_alive_interval()
         {
-            background.spawn(
-                &engine,
-                keep_watchdog_alive(engine.background.clone(), notifier, interval),
-            );
+            // Not one of the background tasks, which stop before the last steps of the shutdown.
+            let keep_alive = keep_watchdog_alive(engine.done.clone(), notifier, interval);
+            engine.track(tokio::spawn(keep_alive).abort_handle());
         }
         if config.fetch == FetchStrategy::Reliable {
             background.spawn(&engine, recover_orphans(engine.clone(), fetcher.clone()));
@@ -775,9 +774,12 @@ async fn unregister(engine: &Engine) {
         .cmd("UNLINK")
         .arg(keys::work(&engine.identity))
         .ignore();
+    let pipe = &pipe;
     let result = async {
-        let mut conn = engine.redis.conn().await?;
-        pipe.exec_async(&mut conn).await?;
+        engine
+            .redis
+            .run_once(|mut conn| async move { pipe.exec_async(&mut conn).await })
+            .await??;
         Ok::<(), Error>(())
     }
     .await;
@@ -1034,9 +1036,8 @@ impl Heartbeat {
 
     /// Times a `PING`, in microseconds, warning when Redis is consistently slow.
     async fn measure_rtt(&mut self) -> Result<u64> {
-        let mut conn = self.engine.redis.conn().await?;
         let started = std::time::Instant::now();
-        let _: String = ::redis::cmd("PING").query_async(&mut conn).await?;
+        self.engine.redis.ping().await?;
         let rtt = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         if self.rtt.len() == RTT_READINGS {
             self.rtt.pop_front();
@@ -1233,15 +1234,15 @@ async fn refresh_liveness(
 }
 
 /// Sends systemd watchdog keep-alives every `interval` (half the watchdog timeout) until the
-/// end of the shutdown, whatever the heartbeat is doing: a beat can wait on Redis or on
-/// lifecycle callbacks, but as long as the runtime runs tasks the process is alive, and if it
-/// stops running them systemd restarts the process.
-async fn keep_watchdog_alive(stop: CancellationToken, notifier: Notifier, interval: Duration) {
+/// end of the shutdown (`done`: the `exit` callbacks included), whatever the heartbeat is
+/// doing: a beat can wait on Redis or on lifecycle callbacks, but as long as the runtime runs
+/// tasks the process is alive, and if it stops running them systemd restarts the process.
+async fn keep_watchdog_alive(done: CancellationToken, notifier: Notifier, interval: Duration) {
     let mut ticker = tokio::time::interval_at(later(interval), interval);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            () = stop.cancelled() => return,
+            () = done.cancelled() => return,
             _ = ticker.tick() => notifier.send_quietly("WATCHDOG=1"),
         }
     }

@@ -1,14 +1,14 @@
 //! Calls of the limiter scripts (`limit/lua/*.lua`) and their replies.
 //!
-//! Every call goes through [`RedisPool::with_retry`]: a dropped connection resends it once
-//! (harmless for concurrency tokens; a rate grant may then charge a unit twice, which only
-//! under-admits), a timeout is never resent. Outside tests, `ARGV[1]` (a fixed time) is always
-//! `''`: the scripts read Redis's clock.
+//! Every call but a points refund goes through [`RedisPool::with_retry`]: a dropped connection
+//! resends it once (harmless for concurrency tokens; a rate grant may then charge a unit twice,
+//! which only under-admits), a timeout is never resent. Outside tests, `ARGV[1]` (a fixed time)
+//! is always `''`: the scripts read Redis's clock.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
-use ::redis::{ErrorKind, RedisError, Value};
+use ::redis::{ErrorKind, RedisError, ScriptInvocation, Value};
 use chrono::Utc;
 
 use crate::error::{Error, Result};
@@ -83,8 +83,9 @@ pub(crate) enum Acquired {
         reclaimed: u64,
         /// The token already held a live lease (an idempotent repeat).
         held: bool,
-        /// The signature stored before for an identity whose definition differs.
-        mismatch: Option<String>,
+        /// The first rule (an index into the call's) whose identity was last used with another
+        /// definition, and that definition's signature.
+        mismatch: Option<(usize, String)>,
         /// The time of the grant (ms, Redis's clock).
         now_ms: i64,
     },
@@ -102,8 +103,8 @@ pub(crate) enum Acquired {
         now_ms: i64,
         /// What became of the caller's place in the line.
         place: Place,
-        /// The signature stored before for a refusing identity whose definition differs.
-        mismatch: Option<String>,
+        /// As for a grant, among the refusing rules.
+        mismatch: Option<(usize, String)>,
     },
 }
 
@@ -192,6 +193,22 @@ fn now_arg(now: Option<i64>) -> String {
     now.map(|now| now.to_string()).unwrap_or_default()
 }
 
+/// A call of `script` with `keys` and `args`.
+fn invocation<'a>(
+    script: &'static LuaScript,
+    keys: &'a [String],
+    args: &'a [String],
+) -> ScriptInvocation<'static> {
+    let mut invocation = script.script().prepare_invoke();
+    for key in keys {
+        invocation.key(key);
+    }
+    for arg in args {
+        invocation.arg(arg);
+    }
+    invocation
+}
+
 /// Runs one of the embedded limiter scripts (`EVALSHA`, falling back to the source on
 /// `NOSCRIPT`) with `keys` and `args`, through `with_retry`.
 pub(crate) async fn run_script(
@@ -201,14 +218,7 @@ pub(crate) async fn run_script(
     args: &[String],
 ) -> Result<Value> {
     pool.with_retry(|mut conn| async move {
-        let mut invocation = script.script().prepare_invoke();
-        for key in keys {
-            invocation.key(key);
-        }
-        for arg in args {
-            invocation.arg(arg);
-        }
-        invocation.invoke_async(&mut conn).await
+        invocation(script, keys, args).invoke_async(&mut conn).await
     })
     .await
 }
@@ -271,11 +281,10 @@ pub(crate) fn parse_acquired(reply: Value) -> Result<Acquired> {
             .ok_or_else(|| unexpected("LIMIT_ACQUIRE", "a short reply"))
     };
     if int(field(0)?)? == 1 {
-        let mismatch = text(field(3)?)?;
         Ok(Acquired::Granted {
             reclaimed: u64::try_from(int(field(1)?)?).unwrap_or(0),
             held: int(field(2)?)? == 1,
-            mismatch: (!mismatch.is_empty()).then_some(mismatch),
+            mismatch: parse_mismatch(field(3)?)?,
             now_ms: int(field(4)?)?,
         })
     } else {
@@ -291,8 +300,20 @@ pub(crate) fn parse_acquired(reply: Value) -> Result<Acquired> {
                 2 => Place::Kept,
                 _ => Place::None,
             },
-            mismatch: Some(text(field(7)?)?).filter(|previous| !previous.is_empty()),
+            mismatch: parse_mismatch(field(7)?)?,
         })
+    }
+}
+
+/// The mismatch of a [`LIMIT_ACQUIRE`] reply: `{i, signature}`, or `{}` for none.
+fn parse_mismatch(value: &Value) -> Result<Option<(usize, String)>> {
+    match array(value.clone(), "LIMIT_ACQUIRE")?.as_slice() {
+        [] => Ok(None),
+        [index, previous, ..] => {
+            let index = usize::try_from(int(index)?.saturating_sub(1)).unwrap_or(0);
+            Ok(Some((index, text(previous)?)))
+        }
+        _ => Err(unexpected("LIMIT_ACQUIRE", "a short mismatch")),
     }
 }
 
@@ -389,7 +410,9 @@ pub(crate) fn renew_reply(reply: Value) -> Result<Vec<RenewOutcome>> {
         .collect()
 }
 
-/// [`LIMIT_ADJUST`]: corrects a points grant by `delta` units; returns the level after it.
+/// [`LIMIT_ADJUST`]: corrects a points grant by `delta` units; returns the level after it. A
+/// refund is sent once: after a dropped connection it may have run, and refunding twice would
+/// let later callers over the limit.
 pub(crate) async fn adjust(
     pool: &RedisPool,
     rule: &Rule,
@@ -407,7 +430,14 @@ pub(crate) async fn adjust(
             .map(|ttl| millis(ttl).to_string())
             .unwrap_or_default(),
     ];
-    let reply = run_script(pool, &LIMIT_ADJUST, &keys, &argv).await?;
+    let reply = if delta < 0 {
+        let refund = invocation(&LIMIT_ADJUST, &keys, &argv);
+        let refund = &refund;
+        pool.run_once(|mut conn| async move { refund.invoke_async(&mut conn).await })
+            .await??
+    } else {
+        run_script(pool, &LIMIT_ADJUST, &keys, &argv).await?
+    };
     let level = text(&reply)?;
     level
         .parse()
@@ -697,7 +727,7 @@ mod tests {
             Value::Int(1),
             Value::Int(2),
             Value::Int(0),
-            Value::BulkString(b"w|5|1000".to_vec()),
+            Value::Array(vec![Value::Int(2), Value::BulkString(b"w|5|1000".to_vec())]),
             Value::Int(1_000),
         ]);
         assert_eq!(
@@ -705,7 +735,7 @@ mod tests {
             Acquired::Granted {
                 reclaimed: 2,
                 held: false,
-                mismatch: Some("w|5|1000".to_owned()),
+                mismatch: Some((1, "w|5|1000".to_owned())),
                 now_ms: 1_000
             }
         );
@@ -717,7 +747,7 @@ mod tests {
             Value::Int(1_250),
             Value::Int(1_000),
             Value::Int(1),
-            Value::BulkString(b"w|9|1000".to_vec()),
+            Value::Array(vec![]),
         ]);
         assert_eq!(
             parse_acquired(refused).unwrap(),
@@ -728,7 +758,7 @@ mod tests {
                 slot_ms: 1_250,
                 now_ms: 1_000,
                 place: Place::New,
-                mismatch: Some("w|9|1000".to_owned()),
+                mismatch: None,
             }
         );
         assert!(parse_acquired(Value::Array(vec![Value::Int(1)])).is_err());

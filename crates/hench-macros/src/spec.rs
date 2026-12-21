@@ -155,13 +155,17 @@ fn millis(text: &str) -> Result<u64, String> {
         }
         total
     };
-    if !total.is_finite() || total <= 0.0 || total.fract() != 0.0 || total > 1e15 {
+    // A decimal number times its unit is a few rounding errors away from a whole number
+    // (`2.01s` is 2009.9999999999998 ms).
+    let whole = total.round();
+    let inexact = (total - whole).abs() > whole * 4.0 * f64::EPSILON;
+    if !whole.is_finite() || whole <= 0.0 || inexact || whole > 1e15 {
         return Err(format!(
             "`{text}` is not a positive whole number of milliseconds"
         ));
     }
     // A whole number of milliseconds below 1e15: exact in an f64 and in a u64.
-    Ok(total as u64)
+    Ok(whole as u64)
 }
 
 /// Milliseconds with the largest units: `1d`, `1h30m`, `1s500ms`.

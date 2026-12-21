@@ -1,7 +1,7 @@
 //! Read and manage the data hench keeps in Redis (Sidekiq's `api.rb`): statistics, queues,
 //! the scheduled, retry and dead sorted sets, processes and the jobs they are running, and the
 //! state of the features: unique locks ([`Api::unique_locks`]), periodic schedules
-//! ([`Api::periodic`], feature `periodic`), batches ([`Api::batches`]) and limits
+//! (`Api::periodic`, feature `periodic`), batches ([`Api::batches`]) and limits
 //! ([`Api::limits`]). This is what dashboards and admin tools are built on; workers never need
 //! it.
 //!
@@ -65,7 +65,7 @@
 //! entry of their collection, so they are for admin tools, not application logic.
 
 pub(crate) mod events;
-mod page;
+pub(crate) mod page;
 mod process;
 mod queue;
 mod record;
@@ -95,7 +95,9 @@ pub use self::record::JobRecord;
 #[cfg(test)]
 pub(crate) use self::sorted::MOVE_LOWEST;
 pub use self::sorted::{DeadSet, JobSet, RetrySet, ScheduledSet, SortedEntry, parse_key};
-pub(crate) use self::sorted::{MOVE_OUT, MOVE_TO_MORGUE, lock_to_extend, rescore_holding};
+pub(crate) use self::sorted::{
+    MOVE_OUT, MOVE_TO_MORGUE, hold_postponed, lock_to_extend, rescore_holding,
+};
 #[cfg(any(test, feature = "test-util"))]
 pub(crate) use self::sorted::{RESCORE_UNIQUE, SCAN_CONTAINING};
 pub use self::stats::{QueueSummary, StatCounter, Stats, StatsHistory};
@@ -458,6 +460,12 @@ pub(crate) fn featured_job(value: &str) -> Option<JobPayload> {
     }
     let job = JobPayload::from_json(value).ok()?;
     (job.bid.is_some() || job.unique.is_some()).then_some(job)
+}
+
+/// Whether the job of [`featured_job`] is a batch member. The API checks that a member is still
+/// where it was read before counting it dead: one that left (a worker took it) may yet succeed.
+pub(crate) fn is_member(featured: Option<&JobPayload>) -> bool {
+    featured.is_some_and(|job| job.bid.is_some())
 }
 
 /// The batch accounting of jobs the API removes (`featured_job`s), before their removal.

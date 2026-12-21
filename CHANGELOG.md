@@ -12,8 +12,148 @@ its library, which exists for that binary.
 
 ## [Unreleased]
 
-Nothing yet. Planned for 0.2 (the [roadmap](docs/ROADMAP.md) says what each item brings and
-what to do until then):
+Fixes from a review of the whole repository. The data in Redis stays compatible with 0.1.0 and
+0.1.1: workers of these versions can run beside new ones.
+
+### Security
+
+- `serde_json` 1.0.157 or newer is required: older versions overflow the stack on crafted JSON
+  (RUSTSEC-2026-0650) when any crate of the application turns on their `raw_value` feature, as
+  axum does. One such job in a queue could abort the workers that fetched it and the dashboards
+  that showed it.
+- The `hench` command spells out control characters in every id and error message it prints, so
+  that nothing stored in Redis can send escape sequences to the terminal.
+
+### Added
+
+- `hench stats --json` includes the periodic, batches, limits and locks sections in use.
+- JSON API: the `409` for a duplicate job names its holder in `duplicate_of`.
+- Dashboard: the Live switch shows when a refresh fails.
+
+### Changed
+
+- Pushes refuse arguments nested more than 125 levels deep: workers could not read such jobs,
+  which went straight to the dead set.
+- New cron expressions with an empty list item (`5,`) or a name outside its field
+  (`0 9 MON * *`, which ran on the 1st of the month) are refused, so `build` fails for a
+  schedule defined that way; schedules already stored keep running.
+- After a Redis command times out, the next one opens a new connection. While Redis cannot be
+  reached at all, a push therefore waits for the reconnection attempts (`reconnect_retries`), as
+  it already did after a dropped connection, instead of one response timeout. Idle connections
+  send TCP keep-alives.
+- Waiters for a concurrency slot ask Redis less and less often the longer they wait (up to 400 ms
+  apart) instead of up to 100 times a second; the refusals counted drop accordingly.
+- After `release_unique_lock` answered `Ok(false)`, the job's retries no longer take the lock.
+- Under a busy throttle or limit, workers no longer count every process of the cluster each time
+  a parked job comes due.
+- `hench web`: `HENCH_WEB_READ_ONLY` and `HENCH_WEB_API` also take `1`/`0`, `yes`/`no`,
+  `on`/`off` and an empty value. A `--username` with a colon (it could never log in) and a
+  `--prefix` with `.` or `..` segments are refused.
+- `hench enqueue` and `hench periodic add` refuse a blank `--queue` and control characters in
+  names, like the JSON API.
+- `hench queues`, `hench processes` and `hench stats <section>` read only what they print;
+  `hench stats version` needs no Redis.
+
+### Fixed
+
+- **Redis connections**
+  - A connection that went silent (a dead host, a hung server, a load balancer that forgot it)
+    is replaced after a timeout. Workers and clients stayed stuck on it, also behind Sentinel.
+  - A password refused while reconnecting is tried again instead of failing every later command.
+  - While no sentinel answers, concurrent callers fail together, not one after the other.
+  - On Redis 6.2, `READONLY`, `OOM`, `MISCONF` and `NOREPLICAS` errors raised inside scripts are
+    recognized: workers reconnect after a failover and wait out an outage, as on Redis 7.
+- **Workers and clients**
+  - `Duration::MAX` for `poll_interval_average`, `initial_scheduler_wait`, `orphan_grace` or
+    `periodic_check_interval` no longer ends the scheduler, the orphan check or the periodic
+    poller.
+  - Jobs pushed with `.not_unique()` or `.no_throttle()` keep that choice when they are
+    scheduled, retried or moved, whatever the client's `default_job_options`.
+  - systemd watchdog keep-alives go on through the last cleanups and the `exit` callbacks.
+  - `[production] concurrency` and `queues` win over a top-level `[capsules.default]`.
+  - `#[hench::job]` accepts options that come through `macro_rules!` fragments.
+  - `J::set().tags([])` clears the job type's tags, and `perform_bulk_at` of no jobs returns no
+    jids instead of an error.
+  - `metrics::Counts::timed` is 0, not the successes, when every success was over a limit or
+    skipped.
+- **Periodic jobs**
+  - A fixed time in the hour before the spring clock change (`30 1 * * *` in Paris, `@daily` in
+    London) no longer gets a second tick right after it, and one skipped by a change that ends
+    at midnight (Greenland) also runs on restricted weekdays.
+  - A dense range in the hour that autumn repeats (`0-59 2 * * *`) no longer stops its schedule
+    after an outage across that hour.
+  - `7L` is the last Sunday of the month, as documented; `, * * * *` is refused at once instead
+    of blocking for seconds.
+  - An `All` catch-up no longer runs a period twice when hosts disagree on a time zone's rules.
+  - `PeriodicSet::entries` and `repair` skip no schedule when others are removed meanwhile.
+  - "Enqueue now" of a unique schedule returns its job when Redis's reply is lost.
+  - A worker with `periodic_poller(false)` retries a failed registration after 5 s, not a
+    minute.
+  - Schedules made unique or throttled by `default_job_options` alone use the job type's
+    `unique_key` and `throttle_key`.
+- **Batches and workflows**
+  - Deleting or killing a member that a worker had already taken no longer counts it dead, which
+    ran the `complete` and `death` callbacks too early.
+  - A member that client middleware stops from being pushed back after an interruption counts as
+    dead; its batch used to wait until it expired.
+  - A batch with 8 000 child batches or more can be cancelled.
+  - A batch does not expire while a member waits for its retry.
+  - A commit whose reply was lost is sent again past a server that answers `LOADING` or `BUSY`,
+    instead of failing as if nothing had been written.
+  - `Workflow::start` refuses what would stall a later stage (`OnConflict::Replace`, a
+    description too long, arguments nested too deeply), and `expires_in` and `linger` apply to
+    every stage.
+  - `Batches::wait` accepts any timeout, and `Batches::search` applies a `BatchFilter::Text`.
+- **Rate limiting**
+  - A slot is given back at once when the future of an `acquire` or a `release` is dropped
+    before Redis answered.
+  - The leases of running holders are renewed while Redis is over `maxmemory`; they lapsed and
+    let others over the limit.
+  - `leaky` and `points` limits grant a full burst (`leaky=6/1s` granted 5), and never more than
+    the limit at very high rates.
+  - `Permit::lost` resolves as soon as the lease ends when Redis cannot be reached; a lost lease
+    counts one overage, not two; a points refund is never applied twice.
+  - Reading the usage of a large window no longer holds Redis for milliseconds.
+  - Decimal periods such as `2.01s` are accepted, and the "another definition" warning names the
+    limit that changed.
+- **Unique jobs**
+  - `DeadSet::kill` and `kill_with_error` release the lock the job holds.
+  - A job that client middleware postpones as it moves to its queue keeps its lock for the new
+    wait.
+  - `hench locks show` and the dashboard find a holder waiting in its `retry_queue`, and show
+    "Holder runs" only while that time is to come.
+  - No warning of a lost lock when an acknowledgement is sent again.
+- **Dashboard**
+  - After the browser's Back button, a tick could come back on another job, which the next bulk
+    action then changed.
+  - A cookie with a non-ASCII value, set by the host application, no longer makes every action
+    answer `403`.
+  - Every tab is in sight between 861 and 1200 px.
+  - Lists keep their order, state, filter and page size across pages, filters and actions, also
+    behind a proxy that rewrites `Host`; pages past the end of a batch's lists show the last
+    one.
+  - Live refreshes keep selected text and scrolled tables. The live chart keeps the keyboard
+    focus, counts whole jobs and leaves out the time it was hidden; metrics classes keep their
+    colors.
+  - Limit names and batch ids stay whole on phones, custom tabs may have a query, and notices
+    name what they are about; several accessibility fixes.
+- **The `hench` command and the JSON API**
+  - Killing a job from `hench web` no longer trims the dead set to the library's defaults (10
+    000 jobs, 180 days): the workers trim it, with their own limits.
+  - The `401`, `408` and `413` of the JSON API are JSON, like its other errors; pages far past
+    the end are empty instead of a `503`.
+  - `hench queues | head -1` is no failure, and a standard error that cannot be written no
+    longer stops the command.
+  - `--args -5` and `--unique-key -5` are read as values, not as options.
+- **Testing**
+  - Fake clients leave the other captured jobs alone when a push replaces one, treat the locks
+    of interrupted and parked jobs as workers do, no longer lose an interrupted `Expired` job,
+    and work under any executor.
+  - With `TestLimits::InMemory`, a job refused by its throttle no longer frees a running job's
+    slot.
+
+Planned for 0.2 (the [roadmap](docs/ROADMAP.md) says what each item brings and what to do until
+then):
 
 - **Queue limits**: a concurrency or rate limit on a whole queue, checked when workers fetch
   from it.

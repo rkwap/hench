@@ -7,10 +7,10 @@ mod batch_support;
 mod support;
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use batch_support::*;
-use hench::batch::{BatchDefaults, BatchError, BatchEvent, Committed};
+use hench::batch::{BatchDefaults, BatchError, BatchEvent, Committed, Stage, Workflow};
 use hench::prelude::*;
 use hench::test_util::TestRedis;
 use hench::{RedisConfig, keys, now_secs_f64};
@@ -435,6 +435,62 @@ async fn a_lost_commit_reply_is_resent_and_applied_once() {
     assert_eq!((status.total, status.pending), (3, 3));
 }
 
+/// A commit timeout beyond what the clock can tell means no deadline (computing it used to
+/// panic): a lost reply is resent as usual.
+#[tokio::test]
+async fn a_commit_timeout_may_be_endless() {
+    init_logging();
+    let redis = TestRedis::start().await;
+    let proxy = ReplyDropper::start(redis.socket_path(), COMMIT_REPLY).await;
+    let pool = RedisPool::from_config(RedisConfig::new(proxy.url()))
+        .await
+        .unwrap();
+    let mut defaults = BatchDefaults::default();
+    defaults.commit_timeout = Duration::MAX;
+    let client = Client::new(pool).with_batch_defaults(defaults);
+    Batch::new(&client).commit().await.unwrap();
+    assert_eq!(proxy.dropped(), 1, "the first reply was lost");
+}
+
+/// Nothing listens: the commit was never sent, and the error says so, even when the connection
+/// attempts took longer than the commit timeout.
+#[tokio::test]
+async fn a_commit_that_never_reached_redis_is_not_unconfirmed() {
+    let config = RedisConfig::new("redis://127.0.0.1:1/")
+        .reconnect_retries(4)
+        .reconnect_delays(Duration::from_millis(100), Duration::from_millis(100));
+    let mut defaults = BatchDefaults::default();
+    defaults.commit_timeout = Duration::from_millis(50);
+    let client = Client::new(RedisPool::lazy(config).unwrap()).with_batch_defaults(defaults);
+    let error = Batch::new(&client).commit().await.unwrap_err();
+    assert!(matches!(error, hench::Error::Redis(_)), "{error:?}");
+}
+
+/// A server that is not ready when the commit is sent again (it restarted: `LOADING`) says
+/// nothing about the first send, which it had applied: the commit is resent until it is
+/// confirmed, instead of failing as if nothing was written.
+#[tokio::test]
+async fn a_server_not_ready_after_a_lost_commit_reply_is_asked_again() {
+    init_logging();
+    let redis = TestRedis::start().await;
+    let proxy = ReplyDropper::start(redis.socket_path(), COMMIT_REPLY).await;
+    proxy.refuse_the_resend(b"-LOADING Redis is loading the dataset in memory\r\n");
+    let pool = RedisPool::from_config(RedisConfig::new(proxy.url()))
+        .await
+        .unwrap();
+    let committed = Batch::new(&Client::new(pool))
+        .jobs(|jobs| async move {
+            Work::perform_async(&jobs, work("m", "ok")).await?;
+            Ok::<_, hench::Error>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(proxy.dropped(), 1, "the first reply was lost");
+    assert!(proxy.refused(), "the second send was refused");
+    assert_eq!(committed.jids.len(), 1);
+    assert_eq!(queue_size(&redis.pool().await, "default").await, 1);
+}
+
 /// D9: no reply within `batch_commit_timeout` is `Unconfirmed`; committing again with the
 /// same commit id settles it, applied exactly once.
 #[tokio::test]
@@ -449,7 +505,7 @@ async fn an_unconfirmed_commit_is_settled_by_its_commit_id() {
     let mut defaults = BatchDefaults::default();
     defaults.commit_timeout = Duration::from_secs(1);
     let client = Client::new(impatient).with_batch_defaults(defaults);
-    // Loads the script (a later EVALSHA runs once the pause ends).
+    // Loads the script (a later EVALSHA runs once the stall ends).
     Batch::new(&client).commit().await.unwrap();
     let bid = "0000000000000000000c0de1";
     let define = |client: &Client| {
@@ -466,18 +522,16 @@ async fn an_unconfirmed_commit_is_settled_by_its_commit_id() {
                 Ok::<_, hench::Error>(())
             })
     };
-    let pause = Duration::from_millis(2_500);
-    let paused_at = Instant::now();
-    cmd::<()>(
-        &direct,
-        &redis_cmd!("CLIENT", "PAUSE", pause.as_millis() as u64, "ALL"),
-    )
-    .await;
+    allow_long_scripts(&direct).await;
+    let patient = RedisPool::from_config(redis.config().response_timeout(Duration::from_secs(30)))
+        .await
+        .unwrap();
+    let stall = tokio::spawn(async move {
+        cmd::<i64>(&patient, &redis_cmd!("EVAL", BUSY_LOOP, 0, 2_500)).await
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
     let unconfirmed = define(&client).await.unwrap_err();
-    assert!(
-        paused_at.elapsed() < pause,
-        "it gave up before the pause ended"
-    );
+    assert!(!stall.is_finished(), "it gave up before the stall ended");
     assert_eq!(
         batch_error(unconfirmed),
         BatchError::Unconfirmed {
@@ -485,15 +539,28 @@ async fn an_unconfirmed_commit_is_settled_by_its_commit_id() {
             commit_id: "import-9".to_owned()
         }
     );
-    tokio::time::sleep(pause.saturating_sub(paused_at.elapsed()) + Duration::from_millis(200))
-        .await;
-    let settled = define(&Client::new(direct.clone())).await.unwrap();
-    assert!(
-        settled.already_applied,
-        "a send held by the pause applied it"
-    );
+    stall.await.unwrap();
+    // Redis now runs what it received during the stall: that send, or this one, applies it.
+    define(&Client::new(direct.clone())).await.unwrap();
     assert_eq!(queue_size(&direct, "default").await, 3);
     assert_eq!(status_of(&Client::new(direct), bid).await.total, 3);
+}
+
+/// A commit sent on a connection that went silent times out; the resends go through a new
+/// connection.
+#[tokio::test]
+async fn a_commit_is_sent_again_on_a_new_connection_after_a_timeout() {
+    let redis = TestRedis::start().await;
+    let proxy = Proxy::start(redis.socket_path()).await;
+    let config = RedisConfig::new(proxy.url()).response_timeout(Duration::from_millis(200));
+    let mut defaults = BatchDefaults::default();
+    defaults.commit_timeout = Duration::from_secs(10);
+    let client =
+        Client::new(RedisPool::from_config(config).await.unwrap()).with_batch_defaults(defaults);
+    Batch::new(&client).commit().await.unwrap();
+    proxy.silence_open_connections();
+    let committed = Batch::new(&client).commit().await.unwrap();
+    assert_eq!(status_of(&client, &committed.bid).await.total, 0);
 }
 
 /// D10: more pushes than `batch_max_commit_jobs` fail at the push; nothing is written.
@@ -731,6 +798,46 @@ async fn workflows_check_every_stage_against_the_commit_cap() {
         .start()
         .await
         .unwrap();
+}
+
+/// What the commit of a stage refuses (a job that replaces another, a description too long) is
+/// refused when the workflow starts, whatever the stage, and nothing is written: a later stage
+/// used to be refused in its `hench::WorkflowNext`, once the earlier stages had run, and the
+/// workflow stalled there.
+#[tokio::test]
+async fn workflows_check_the_jobs_and_descriptions_of_every_stage() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let client = redis.client().await.with_unique_jobs(true);
+    let before = dbsize(&pool).await;
+    let one = |s: Stage| s.job::<Work>(work("one", "ok"));
+    let refusal = |error: hench::Error| match error {
+        hench::Error::InvalidJob(message) => message,
+        error => panic!("{error:?}"),
+    };
+    let replacing = Workflow::new(&client)
+        .stage(one)
+        .stage(|s| {
+            let setter = Work::set()
+                .unique_for(Duration::from_secs(60))
+                .on_conflict(OnConflict::Replace);
+            s.job_with(setter, work("two", "ok"))
+        })
+        .start()
+        .await;
+    let message = refusal(replacing.unwrap_err());
+    assert!(message.contains("OnConflict::Replace"), "{message}");
+    // The description of a stage's batch starts with "stage 2 of 2: ".
+    let described = |length| {
+        Workflow::new(&client)
+            .stage(one)
+            .stage(|s| one(s).description("é".repeat(length)))
+            .start()
+    };
+    let message = refusal(described(987).await.unwrap_err());
+    assert!(message.contains("stage 2 of 2"), "{message}");
+    assert_eq!(dbsize(&pool).await, before, "nothing written");
+    described(986).await.unwrap();
 }
 
 /// D11: a jid twice, a push after the commit, a job naming another batch.

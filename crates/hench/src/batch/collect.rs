@@ -252,6 +252,14 @@ pub(crate) fn normalize(collector: &Collector, job: &mut JobPayload) -> Result<(
             job.jid, collector.bid
         )));
     }
+    refuse_replace(job)?;
+    job.bid = Some(collector.bid.to_string());
+    Ok(())
+}
+
+/// Refuses a member with `OnConflict::Replace` (see [`normalize`]); a workflow checks the jobs of
+/// its later stages with it when it starts.
+pub(crate) fn refuse_replace(job: &JobPayload) -> Result<()> {
     if on_conflict(job) == OnConflict::Replace {
         return Err(Error::InvalidJob(
             "a batch member cannot replace another job (OnConflict::Replace): the job it \
@@ -261,7 +269,6 @@ pub(crate) fn normalize(collector: &Collector, job: &mut JobPayload) -> Result<(
                 .to_owned(),
         ));
     }
-    job.bid = Some(collector.bid.to_string());
     Ok(())
 }
 

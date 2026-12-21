@@ -10,6 +10,7 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
@@ -663,7 +664,13 @@ pub(crate) async fn obtain(
     let started = tokio::time::Instant::now();
     let mut ticket = request.ticket;
     let mut poll = POLL_MIN;
+    // The concurrency limit this caller waits for, and its releases in this process.
+    let mut waiting: Option<(usize, Arc<Notify>)> = None;
     loop {
+        // Listened to from before the call, so that a release between its reply and the pause
+        // is not missed (the first call has no listener; only a short poll follows it).
+        let listening = waiting.clone();
+        let mut woken = listening.as_ref().map(|(_, notify)| notify.notified());
         let place_within =
             (!request.comes_back).then(|| request.max_wait.saturating_sub(started.elapsed()));
         let args = AcquireArgs {
@@ -680,20 +687,19 @@ pub(crate) async fn obtain(
             waited: started.elapsed(),
             now: None,
         };
-        let reply = match store.acquire(&args).await {
-            Ok(reply) => reply,
-            Err(error) => {
-                give_back_after_timeout(store, request, &error);
-                return Err(error);
-            }
-        };
+        // Until the reply arrives, a grant may exist that nobody would give back: the call timed
+        // out, or the caller dropped this future.
+        let unanswered = Unanswered { store, request };
+        let reply = store.acquire(&args).await;
+        if !matches!(&reply, Err(Error::Redis(error)) if error.is_timeout()) {
+            std::mem::forget(unanswered);
+        }
+        let reply = reply?;
         let (wait, limiting) = match reply {
             Acquired::Granted {
                 now_ms, mismatch, ..
             } => {
-                if let Some(previous) = mismatch {
-                    warn_mismatch(request.rules, &previous);
-                }
+                warn_mismatch(request.rules, mismatch);
                 let waited = started.elapsed();
                 if !ticket.is_none() {
                     tracing::debug!(
@@ -716,9 +722,7 @@ pub(crate) async fn obtain(
                 mismatch,
                 ..
             } => {
-                if let Some(previous) = mismatch {
-                    warn_mismatch(request.rules, &previous);
-                }
+                warn_mismatch(request.rules, mismatch);
                 // A new place replaces the ticket; a kept one leaves it as it was (its slot is
                 // still the caller's place, however often the caller is told to wait more).
                 match place {
@@ -741,10 +745,14 @@ pub(crate) async fn obtain(
         let slot_at = tokio::time::Instant::now() + wait;
         let rule = &request.rules[limiting];
         let pause = if rule.is_concurrency() {
-            // Poll before the slot: a holder may finish early (here or in another process).
+            // Until the slot, an estimate from past holds, so that slots which free for a moment
+            // in another process are not missed; once a holder keeps its slot much longer, less
+            // and less often: an eighth of the time waited so far.
             let pause = poll
                 .mul_f64(0.5 + fastrand::f64() * 0.5)
-                .min(wait.max(MIN_SLEEP));
+                .min(wait.max(started.elapsed() / 8))
+                .min(remaining)
+                .max(MIN_SLEEP);
             poll = (poll * 2).min(POLL_MAX);
             pause
         } else if request.line {
@@ -758,10 +766,15 @@ pub(crate) async fn obtain(
                 .min(remaining.saturating_sub(wait));
             (wait + jitter).max(MIN_SLEEP)
         };
-        let woken = rule.is_concurrency().then(|| wakeups::listen(&rule.state));
+        if waiting.as_ref().map(|(index, _)| *index) != Some(limiting) {
+            waiting = rule
+                .is_concurrency()
+                .then(|| (limiting, wakeups::listen(&rule.state)));
+            woken = waiting.as_ref().map(|(_, notify)| notify.notified());
+        }
         let notified = async {
-            match &woken {
-                Some(notify) => notify.notified().await,
+            match woken {
+                Some(woken) => woken.await,
                 None => std::future::pending().await,
             }
         };
@@ -782,35 +795,50 @@ pub(crate) async fn obtain(
     }
 }
 
-/// After a timeout (the request may have run without its reply), gives back the token's leases
-/// in the background, without bookkeeping: the lease ends anyway, sooner is better.
-fn give_back_after_timeout(store: &Store, request: &Request<'_>, error: &Error) {
-    let Error::Redis(redis) = error else {
-        return;
-    };
-    if !redis.is_timeout() || request.token.is_empty() {
-        return;
-    }
-    let leases: Vec<LeaseRef> = request
-        .rules
-        .iter()
-        .filter(|rule| rule.is_concurrency())
-        .map(|rule| LeaseRef::of(rule, request.token, request.lease, None, None))
-        .collect();
-    if let (Ok(handle), Store::Redis(pool)) = (tokio::runtime::Handle::try_current(), store) {
+/// An acquisition sent and not answered. Dropped, it gives back the token's leases in the
+/// background, without bookkeeping: the request may have run, and nobody holds what it granted
+/// (the leases end anyway, sooner is better).
+struct Unanswered<'a> {
+    store: &'a Store,
+    request: &'a Request<'a>,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        let request = self.request;
+        if request.token.is_empty() {
+            return;
+        }
+        let (Ok(handle), Store::Redis(pool)) = (tokio::runtime::Handle::try_current(), self.store)
+        else {
+            return;
+        };
+        let leases: Vec<LeaseRef> = request
+            .rules
+            .iter()
+            .filter(|rule| rule.is_concurrency())
+            .map(|rule| LeaseRef::of(rule, request.token, request.lease, None, None))
+            .collect();
         let pool = pool.clone();
         handle.spawn(async move {
             if let Err(error) = scripts::release(&pool, &leases, None).await {
-                tracing::debug!(%error, "could not give back the leases of a timed-out acquisition");
+                tracing::debug!(%error, "could not give back the leases of an unanswered acquisition");
+            }
+            for lease in &leases {
+                wakeups::notify(&lease.state);
             }
         });
     }
 }
 
-/// Logs that a limit is used with another definition than the one its state was last used
-/// with: once per process for each limit name (whatever the key) and pair of definitions.
-fn warn_mismatch(rules: &[Rule], previous: &str) {
-    let Some(rule) = rules.iter().find(|rule| rule.signature() != previous) else {
+/// Logs that a limit (`mismatch`: its index in `rules`) is used with another definition than the
+/// one its state was last used with (its signature): once per process for each limit name
+/// (whatever the key) and pair of definitions.
+fn warn_mismatch(rules: &[Rule], mismatch: Option<(usize, String)>) {
+    let Some((index, previous)) = mismatch else {
+        return;
+    };
+    let Some(rule) = rules.get(index) else {
         return;
     };
     // `<kind>:<name>` without the key: the id's name ends at its first `:`.
@@ -829,7 +857,7 @@ fn warn_mismatch(rules: &[Rule], previous: &str) {
     if first {
         tracing::warn!(
             limit = %rule.member,
-            stored = previous,
+            stored = %previous,
             used = %rule.signature(),
             "a limit is used with another definition than the one its state was last used with \
              (normal while a deploy changes it; other identities of the same limiter, such as \
@@ -963,9 +991,16 @@ mod tests {
             "mismatch-test".to_owned(),
             "mismatch-test".to_owned(),
         );
+        let other = Rule::new(
+            Limit::Concurrency { limit: 2 },
+            "agreeing-test".to_owned(),
+            "agreeing-test".to_owned(),
+        );
         let logs = warnings(|| {
-            warn_mismatch(std::slice::from_ref(&rule), "w|10|1000");
-            warn_mismatch(std::slice::from_ref(&rule), "w|10|1000");
+            for _ in 0..2 {
+                let rules = [other.clone(), rule.clone()];
+                warn_mismatch(&rules, Some((1, "w|10|1000".to_owned())));
+            }
         });
         assert_eq!(logs.matches("another definition").count(), 1, "{logs}");
         assert!(
@@ -974,13 +1009,8 @@ mod tests {
                 && logs.contains("w|5|1000"),
             "{logs}"
         );
-        // A definition that agrees with the stored one says nothing.
-        let other = Rule::new(
-            Limit::Concurrency { limit: 2 },
-            "agreeing-test".to_owned(),
-            "agreeing-test".to_owned(),
-        );
-        let logs = warnings(|| warn_mismatch(std::slice::from_ref(&other), "c|2"));
+        // Definitions that agree with the stored ones say nothing.
+        let logs = warnings(|| warn_mismatch(std::slice::from_ref(&other), None));
         assert!(logs.is_empty(), "{logs}");
         // A keyed limiter whose definition changed: one warning, not one per key.
         let logs = warnings(|| {
@@ -993,7 +1023,7 @@ mod tests {
                     format!("keyed-test:{key}"),
                     "keyed-test".to_owned(),
                 );
-                warn_mismatch(std::slice::from_ref(&keyed), "w|5|1000");
+                warn_mismatch(&[keyed], Some((0, "w|5|1000".to_owned())));
             }
         });
         assert_eq!(logs.matches("another definition").count(), 1, "{logs}");

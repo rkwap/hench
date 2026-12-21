@@ -223,6 +223,22 @@ async fn pages_list_the_identities_in_use_with_their_counters() {
     assert_eq!(ids(&named.items), ["c:erp"]);
 }
 
+/// A page number no index has is an empty page, not a Redis error, however large.
+#[tokio::test]
+async fn pages_past_the_end_are_empty() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let limits = Api::new(pool.clone()).limits();
+    let _held = concurrent("erp", 1).acquire(&pool).await.unwrap();
+    for order in [LimitOrder::LastUsed, LimitOrder::Refused] {
+        for number in [2, i64::MAX as usize, usize::MAX] {
+            let page = limits.page(number, 25, order).await.unwrap();
+            assert!(page.items.is_empty());
+            assert_eq!((page.number, page.total), (number, 1));
+        }
+    }
+}
+
 #[tokio::test]
 async fn stale_and_gone_index_entries_are_skipped_and_dropped() {
     let redis = TestRedis::start().await;

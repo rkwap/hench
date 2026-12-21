@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use crate::canonical::{canonical_json, digest as canonical_digest, sha256_b64url};
 use crate::payload::JobPayload;
 use crate::periodic::plan::{MAX_CATCH_UP, Policy};
-use crate::periodic::timing::{Timing, TimingError};
+use crate::periodic::timing::{Timing, TimingError, check_fields};
 use crate::periodic::{CatchUp, Timetable};
 use crate::unique::{OnConflict, UniqueOption};
 
@@ -130,7 +130,18 @@ fn humantime_like(duration: Duration) -> String {
 }
 
 impl Timetable {
-    /// Parses the timetable (expression, zone, interval, offset).
+    /// Parses a timetable being defined: [`Timetable::timing`], refusing also the mistakes an
+    /// expression can hold and still parse ([`check_fields`]).
+    pub(crate) fn new_timing(&self) -> Result<Timing, TimingError> {
+        let timing = self.timing()?;
+        if let Some(expression) = timing.expression() {
+            check_fields(expression)?;
+        }
+        Ok(timing)
+    }
+
+    /// Parses the timetable (expression, zone, interval, offset) as pollers and readers of stored
+    /// definitions do.
     pub(crate) fn timing(&self) -> Result<Timing, TimingError> {
         match self {
             Timetable::Cron { expression, tz } => Timing::cron(expression, tz),
@@ -350,6 +361,7 @@ pub(crate) fn check_template(job: &JobPayload) -> Result<(), String> {
              feature) when the job is pushed"
         ));
     }
+    job.check_args_depth()?;
     if let Some(retry_for) = job.retry_for
         && retry_for >= 1_000_000_000
     {
@@ -535,6 +547,22 @@ mod tests {
     }
 
     #[test]
+    fn stored_expressions_an_earlier_version_accepted_still_tick() {
+        for expression in ["5, * * * *", "0 9 MON * *"] {
+            let timetable = Timetable::Cron {
+                expression: expression.to_owned(),
+                tz: "UTC".to_owned(),
+            };
+            assert!(timetable.validate().is_err(), "{expression}");
+            assert!(timetable.new_timing().is_err(), "{expression}");
+            let spec = canonical_text(&timetable.spec_value()).unwrap();
+            let job = r#"{"args":[],"class":"Report"}"#;
+            let compiled = compile(&spec, r#"{"catch_up":"latest"}"#, job, "d").unwrap();
+            assert!(compiled.timing.next_after(0).is_ok(), "{expression}");
+        }
+    }
+
+    #[test]
     fn policies_round_trip() {
         for policy in [
             Policy {
@@ -618,6 +646,9 @@ mod tests {
         assert!(check_template(&job).is_ok());
         job.retry_for = Some(1_000_000_000);
         assert!(check_template(&job).unwrap_err().contains("retry_for"));
+        job.retry_for = None;
+        job.args = vec![(0..200).fold(json!(1), |value, _| json!([value]))];
+        assert!(check_template(&job).unwrap_err().contains("levels deep"));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::keys;
 use crate::periodic::definition::Definition;
 use crate::periodic::lua::{
@@ -623,11 +623,10 @@ pub(crate) async fn enqueue_now(
         .map(|lock| (lock.class.as_str(), lock.queue.as_str()))
         .unwrap_or_default();
     invocation.arg(enqueue.write.at()).arg(class).arg(queue);
-    let mut conn = redis.conn().await?;
-    let (code, detail): (i64, String) = invocation
-        .invoke_async(&mut conn)
-        .await
-        .map_err(Error::from)?;
+    let invocation = &invocation;
+    let (code, detail): (i64, String) = redis
+        .run_once(|mut conn| async move { invocation.invoke_async(&mut conn).await })
+        .await??;
     Ok(match code {
         1 => Enqueued::Done {
             without_lock: (!detail.is_empty()).then_some(detail),

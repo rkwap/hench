@@ -9,8 +9,9 @@
     <form role="search" method="get" action="{{ filter_action }}" class="filter-form">
       <label for="filter-input">{{ s.filter }}</label>
       <input id="filter-input" type="search" name="substr" value="{{ filter_value }}" placeholder="{{ t.filter_placeholder }}" maxlength="256" autocomplete="off" spellcheck="false">
+      {% for field in filter_fields %}<input type="hidden" name="{{ field.0 }}" value="{{ field.1 }}">{% endfor %}
       <button type="submit" class="btn btn-sm">{{ s.apply_filter }}</button>
-      {% if !filter_value.is_empty() %}<a class="btn btn-sm btn-ghost" href="{{ filter_action }}">{{ s.clear_filter }}</a>{% endif %}
+      {% if !filter_value.is_empty() %}<a class="btn btn-sm btn-ghost" href="{{ clear_href }}">{{ s.clear_filter }}</a>{% endif %}
     </form>
   </header>
   <div class="limits-summary">
@@ -32,9 +33,8 @@
   <p class="empty">{{ empty_text }}</p>
   {% else %}
   {% if !layout.read_only %}
-  <form method="post" action="{{ list_url }}" class="bulk-form" data-bulk-form>
+  <form method="post" action="{{ list_url }}" class="bulk-form" data-bulk-form autocomplete="off">
     <input type="hidden" name="_csrf" value="{{ layout.csrf }}">
-    <input type="hidden" name="sort" value="{{ sort }}">
   {% endif %}
     {% if let Some(pager) = pager %}{% include "partials/pager.html" %}{% endif %}
     <div class="table-wrap">
@@ -44,7 +44,7 @@
           <tr>
             {% if !layout.read_only %}
             <th scope="col" class="check-cell">
-              <input type="checkbox" class="check-all" data-check-all aria-label="{{ s.select_all }}" hidden>
+              <input type="checkbox" class="check-all" data-check-all aria-label="{{ t.select_all }}" hidden>
             </th>
             {% endif %}
             <th scope="col">{{ t.limit }}</th>

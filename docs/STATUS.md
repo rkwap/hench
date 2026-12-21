@@ -3,13 +3,10 @@
 Tracks progress against `docs/DESIGN.md`. Update in the same commit as the work.
 Legend: `[ ]` todo · `[~]` in progress / partial · `[x]` done and tested.
 
-**Release state: 0.1.1 prepared (2026-11-15) on `chore/release-0.1.1`: version, links and
-changelog are in place; the tag `v0.1.1` and `cargo publish` are the owner's. 0.1.0
-(2026-11-03) is published on crates.io and tagged `v0.1.0`.** The four
-crates are at 0.1.1, with `CHANGELOG.md` (its 0.1.0 entry: features, known limitations,
-requirements) and the roadmap (`docs/ROADMAP.md`); every gate passes (review log, release review round 4, and the
-release gate on `main`; two timing-sensitive tests that failed once under load have been fixed
-since). The repository is public.
+**Release state: 0.1.1 (2026-11-15) is published on crates.io and tagged `v0.1.1`.** Since then,
+unreleased: the fixes of the whole-repository review (review log, `CHANGELOG.md`), among them the
+`serde_json` minimum for RUSTSEC-2026-0650, which reaches users with the next release only (the
+published `hench-server` locks the older version). The repository is public.
 Phase 3 of the pro features (below) is deferred to 0.2 by the owner's decision and is not
 started.
 
@@ -290,7 +287,7 @@ The owner deferred it to 0.2 when releasing 0.1.0; the README's roadmap and `CHA
 - [ ] the unique `lean` lock mode, if asked (`docs/design/unique.md` U7)
 
 ## Quality
-- [~] CI: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, rustdoc `-D warnings`, `cargo check` on Rust 1.88) and `coverage.yml` (the whole suite, every feature, with redis-server, under `cargo llvm-cov`, uploaded to Codecov with an OIDC login, no stored token; it serves the README's coverage badge). Both run on every push to `main` and every pull request while the repository is public, where Actions minutes are free and unlimited (on a private repository the jobs skip themselves, so they use none of the account's minutes), and by hand (`workflow_dispatch`). Actions pinned by commit SHA. Not yet seen running on GitHub. Locally: fmt, clippy, the suite, rustdoc `-D warnings`, `cargo +1.88 check --all-targets`, `ci/check-readme-examples.sh`, `cargo deny --all-features check`, `ci/check-package.sh` (CI's `package` job, with `-D warnings`), `cargo publish --dry-run --workspace`, the docs.rs-style nightly build (`--cfg docsrs`, `-D warnings`) and `ci/soak.sh --short` pass
+- [~] CI: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, rustdoc `-D warnings`, `cargo check` on Rust 1.88, cargo-deny, the macro diagnostics on Rust 1.97.0) and `coverage.yml` (the whole suite, every feature, with redis-server, under `cargo llvm-cov`, uploaded to Codecov with an OIDC login, no stored token; it serves the README's coverage badge). Both run on every push to `main` and every pull request while the repository is public, where Actions minutes are free and unlimited (on a private repository the jobs skip themselves, so they use none of the account's minutes), and by hand (`workflow_dispatch`). Actions pinned by commit SHA. Locally: fmt, clippy, the suite, rustdoc `-D warnings`, `cargo +1.88 check --all-targets`, `ci/check-readme-examples.sh`, `cargo deny --all-features check`, `ci/check-package.sh` (with `-D warnings`), `cargo publish --dry-run --workspace`, the docs.rs-style nightly build (`--cfg docsrs`, `-D warnings`) and `ci/soak.sh --short` pass
 - [~] Ported Sidekiq test scenarios (see DESIGN §10): client, job_util, job (`set`, `perform_in`, `perform_bulk`, `perform_inline`, macro jobs), middleware, sharding, fetch, processor, job_logger, exception_handler, retry, retry_exhausted, scheduled, scheduling, manager, launcher, capsule (except "customized middleware chains": chains are per process, DESIGN §5), actors, testing, testing_fake, testing_inline, api, api_utils, dead_set, filtering, paginator, metrics, deploy, iterable (+ iterable_job_query), cli, systemd, web (including its Metrics and iteration scenarios), web_helpers, web_router, web_action_flash, webext, sidekiqmon done (`web_test`'s "displays custom job info" included); not ported: `web_test`'s locale scenarios (see the gaps)
 - [x] Chaos / end-to-end / property tests: payload/args/backtrace, retry-delay-bound and weighted-order proptests; Redis restart/outage/read-only replica tests; e2e (5 000 jobs × both fetch strategies, several processes, retries); chaos (crashed process recovery, crash mid-stream, Redis restart and outage mid-run, shutdown with Redis down, network partition, out of memory); cross-lane (the API against live workers, macro jobs on real workers); the multi-process soak and chaos harness (`examples/soak`, `ci/soak.sh`, DESIGN §10)
 - [x] Portability: the whole suite passes on macOS against Valkey 9.0.1 (which Homebrew installs
@@ -332,7 +329,7 @@ The owner deferred it to 0.2 when releasing 0.1.0; the README's roadmap and `CHA
   `benchmarks/sidekiq/Gemfile.lock`) on one machine, each run against a fresh private
   `redis-server`, rounds alternating, and records the environment, every run's output, a CSV
   and the medians under `benchmarks/results/`; `benchmarks/README.md` has the results next to
-  the figures Sidekiq published. On an EC2 c7i.4xlarge (medians of five runs, the CPU idle
+  the figures Sidekiq published. On an EC2 c7i.4xlarge (medians of five runs, three for `multi_queue_bench`, the CPU idle
   state C6 disabled, which `setup-ubuntu.sh` now does and `run.sh` records; Hench with `TCP_NODELAY`,
   its dashboard from the session before), Hench runs `bin/sidekiqload` 2.79 times as fast as Sidekiq 8.1.7
   with reliable fetch and 4.82 times with basic fetch; with 1 ms of latency 0.52 and 0.98 times at
@@ -342,15 +339,15 @@ The owner deferred it to 0.2 when releasing 0.1.0; the README's roadmap and `CHA
   made the latency runs 1.33 to 1.73 times as fast (before it, Nagle's algorithm
   on the shared connection held commands back: 0.30 and 0.59 times Sidekiq at 30 threads). A
   first session with C6 enabled, which slowed both systems down by up to six times, is kept.
-- [x] Release: `docs/RELEASING.md` (repository settings, version bumps, the gate, the tag, the
-  publishing order, compatibility promises); `CHANGELOG.md` (Keep a Changelog: 0.1.0's
-  features, known limitations and requirements; `[Unreleased]` names what 0.2 plans); the
-  roadmap and installation from crates.io; `ci/check-package.sh` (CI job `package`)
-  packages the crates, builds every target of the packaged `hench`, `hench-web` and
-  `hench-server` from their `.crate` files and runs the doc tests of the README and the guide
-  from the packaged `hench-server` (`crates/hench-server/README.md` and `guide` link to the
+- [x] Release: `docs/RELEASING.md` (version bumps, the gate, the tag, the publishing order,
+  compatibility promises); `CHANGELOG.md` (Keep a Changelog: 0.1.0's features, known
+  limitations and requirements; `[Unreleased]` names what 0.2 plans); the roadmap and
+  installation from crates.io; `ci/check-package.sh` (a step of the release gate) packages
+  the crates, builds every target of the packaged `hench`, `hench-web` and `hench-server`
+  from their `.crate` files and runs the doc tests of the README and the guide from the
+  packaged `hench-server` (`crates/hench-server/README.md` and `guide` link to the
   repository's README and `docs/guide`)
-- [x] Review rounds (log below): spine 4, engine 5, api lane 7, integration 6, features lane 1, web lane 3, surface fixes 2, engine fixes 2, whole-tree review rounds 4 (the third on the pro features, fixed by four lanes; the fourth, the release review, by two)
+- [x] Review rounds (log below): spine 4, engine 5, api lane 7, integration 6, features lane 1, web lane 3, surface fixes 2, engine fixes 2, whole-tree review rounds 5 (the third on the pro features, fixed by four lanes; the fourth, the release review, by two; the fifth after 0.1.1, by ten)
 
 ## Remaining gaps (versus DESIGN.md and Sidekiq's test suite)
 - Every section of DESIGN.md is implemented; what follows is missing versus Sidekiq or limited
@@ -493,6 +490,36 @@ The owner deferred it to 0.2 when releasing 0.1.0; the README's roadmap and `CHA
 
 ## Review log
 _(newest first: date, scope, findings fixed)_
+
+- 2026-12-21, whole-repository review (round 5) at `68cac60`: ten areas (runtime, client and
+  configuration, data API and testing, periodic, batches, limits, unique jobs, dashboard, the
+  `hench` command, docs/CI/packaging), each finding reproduced or traced before it was fixed, each
+  fix with a test that fails without it unless its commit says otherwise. `CHANGELOG.md`
+  (`[Unreleased]`) lists what users notice. The main ones:
+  - Redis: a shared connection that went silent was kept for good, since redis-rs does not
+    reconnect after a timeout: `RedisPool::run_once` (under `with_retry` too) replaces it, once per
+    generation. Errors raised inside scripts have the code `ERR` on Redis 6.2: `redis::has_code`
+    reads the real one (from the 6.2 source and constructed replies: not run on a 6.2 server).
+  - Supply chain: `cargo deny` failed on `main`. serde_json 1.0.157 (RUSTSEC-2026-0650: a stored
+    job could overflow the stack of what read it), url, and two yanked versions replaced; chrono's
+    unmaintained notice (RUSTSEC-2026-0543) accepted in `deny.toml`, as chrono is in the public API.
+    New CI jobs `deny` and `macro-diagnostics`; statements about CI jobs that never existed now
+    name the release gate.
+  - Periodic: croner's own rules for single times gave a phantom tick after a spring gap; the
+    wrapper now applies the fixed-time rules to every expression. A differential fuzzer against a
+    minute-by-minute Vixie model (every IANA zone, the changes from 2026 to 2037; not committed)
+    found no mismatch in 2.6 million checks, 2,761 before.
+  - Batches: members counted dead by a stale delete, members never counted when middleware stopped
+    their push back, `unpack` beyond 8,000 children, workflows that stalled at a later stage.
+  - Limits: slots leaked by dropped futures, leases not renewed under `maxmemory`, short or excessive
+    `leaky` bursts, `usage` of large windows read whole.
+  - Unique: moves applied the default uniqueness and throttle again to jobs that had opted out.
+  - Dashboard: ticks restored on another row by the Back button; every action refused beside a
+    non-ASCII cookie.
+  - Known and left: with `shared_connections` above 1, the release of a dropped `acquire` can
+    overtake its grant (the lease then ends by itself); if every operation is cancelled before the
+    response timeout, the pool never learns that its connection is silent; croner drops `L` from a
+    list that also has `LW`; Firefox and Safari are not tested.
 
 - 2026-11-15, worker memory, after a production report of 200–300 MB "idle" workers (41 MB
   fresh, 373 MB after a day, 317 MB of it in glibc arenas).

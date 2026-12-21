@@ -54,7 +54,7 @@ impl ProcessSet {
     /// Removes processes whose heartbeat expired from the `processes` set and returns how
     /// many were removed. Runs at most once a minute across all callers and processes (it
     /// takes the 60 s `process_cleanup` lock, shared with the workers' schedulers, which try
-    /// the same cleanup on every poll); returns `0` otherwise.
+    /// the same cleanup on every regular poll); returns `0` otherwise.
     pub async fn cleanup(&self) -> Result<u64> {
         cleanup_processes(self.api.redis()).await
     }
@@ -170,19 +170,22 @@ pub(crate) async fn live_process_count(redis: &RedisPool) -> Result<u64> {
 /// Removes the processes whose heartbeat expired (no `info` field left) from the `processes`
 /// set, at most once a minute across the cluster: the caller that takes the `process_cleanup`
 /// lock (`SET NX EX 60`) does the work, the others return `0`. Returns how many were removed.
-/// Used by [`ProcessSet::cleanup`] and by the workers' scheduler (on every poll).
+/// Used by [`ProcessSet::cleanup`] and by the workers' scheduler (on every regular poll).
 pub(crate) async fn cleanup_processes(redis: &RedisPool) -> Result<u64> {
     // Sent once: repeated after a dropped connection, `SET NX` would find its own lock and
     // skip the cleanup.
-    let mut conn = redis.conn().await?;
-    let locked: Option<String> = ::redis::cmd("SET")
-        .arg(keys::PROCESS_CLEANUP)
-        .arg("1")
-        .arg("NX")
-        .arg("EX")
-        .arg(keys::PROCESS_TTL.as_secs())
-        .query_async(&mut conn)
-        .await?;
+    let locked: Option<String> = redis
+        .run_once(|mut conn| async move {
+            ::redis::cmd("SET")
+                .arg(keys::PROCESS_CLEANUP)
+                .arg("1")
+                .arg("NX")
+                .arg("EX")
+                .arg(keys::PROCESS_TTL.as_secs())
+                .query_async(&mut conn)
+                .await
+        })
+        .await??;
     if locked.is_none() {
         return Ok(0);
     }

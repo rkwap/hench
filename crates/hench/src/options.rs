@@ -319,6 +319,16 @@ impl JobOptions {
         }
     }
 
+    /// These options as defaults under `explicit`, for a payload that carries `explicit`
+    /// already: an explicitly empty list of tags clears the tags here, since a payload cannot
+    /// tell it from unset tags.
+    pub(crate) fn beneath(mut self, explicit: &JobOptions) -> JobOptions {
+        if explicit.tags.as_ref().is_some_and(Vec::is_empty) {
+            self.tags = Some(Vec::new());
+        }
+        self
+    }
+
     /// Fills the fields `payload` leaves unset from these options. Fields the payload already
     /// sets (a non-empty queue, `Some` options, non-empty tags, existing extra keys) win.
     pub fn apply_defaults(&self, payload: &mut JobPayload) {

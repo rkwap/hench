@@ -599,6 +599,7 @@ impl Client {
     /// (`docs/design/pro-features.md` §3.1): uniqueness (validation and digest), the throttle,
     /// and the batch of a collecting client.
     fn normalize_features(&self, payload: &mut JobPayload) -> Result<()> {
+        payload.check_args_depth().map_err(Error::InvalidJob)?;
         crate::unique::normalize(payload, self.inner.unique_jobs)?;
         crate::limit::normalize(payload)?;
         if let ClientMode::Collect(collector) = &self.inner.mode {
@@ -625,10 +626,28 @@ impl Client {
 
     /// What [`Client::push`] does before delivering a job: normalizes it and runs client
     /// middleware, returning the job as [`Client::raw_push`] would receive it, or `None` if
-    /// middleware stopped the push. Lets [`crate::api`] move a job out of a sorted set and into
-    /// its queue in one atomic step.
+    /// middleware stopped the push. For the first push of a job another step delivers (a
+    /// periodic tick).
+    #[cfg(feature = "periodic")]
     pub(crate) async fn prepare_push(&self, payload: JobPayload) -> Result<Option<JobPayload>> {
         let payload = self.normalize(payload, None)?;
+        self.run_middleware(payload).await
+    }
+
+    /// What [`Client::push`] does before delivering a job, for one normalized before: a stored job
+    /// pushed again as it moves (the scheduler, the API, an interrupted job's push back; each
+    /// then moves it in one atomic step), or a batch's callback. The default job options fill its
+    /// unset fields, except uniqueness and the throttle: these were settled then. A job without
+    /// them opted out or gave them up, and a move takes no lock.
+    pub(crate) async fn prepare_repush(
+        &self,
+        mut payload: JobPayload,
+    ) -> Result<Option<JobPayload>> {
+        let (unique, throttle) = (payload.unique.take(), payload.throttle.take());
+        let mut payload = self.normalize_common(payload, None)?;
+        payload.unique = unique;
+        payload.throttle = throttle;
+        self.normalize_features(&mut payload)?;
         self.run_middleware(payload).await
     }
 
@@ -989,6 +1008,7 @@ fn strip_reserved_extra(payload: &mut JobPayload) {
 
 /// Validates a job again after client middleware, which may have changed it.
 fn revalidate(mut payload: JobPayload) -> Result<JobPayload> {
+    payload.check_args_depth().map_err(Error::InvalidJob)?;
     if payload.class.is_empty() {
         return Err(invalid("client middleware left the job without a class"));
     }
@@ -1550,6 +1570,9 @@ mod tests {
         payload.queue = "q".into();
         let fixed = revalidate(payload.clone()).unwrap();
         assert_eq!(fixed.jid.len(), 24);
+        let mut deep = payload.clone();
+        deep.args = vec![(0..200).fold(Value::Null, |value, _| Value::from(vec![value]))];
+        assert!(matches!(revalidate(deep), Err(Error::InvalidJob(ref m)) if m.contains("levels")));
         payload.queue.clear();
         assert!(revalidate(payload).is_err());
     }

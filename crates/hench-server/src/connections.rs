@@ -50,6 +50,10 @@ pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// extractors of the dashboard and the JSON API apply too.
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
+/// The longest [`Limits::header_timeout`] given to hyper (longer ones mean "never" just as
+/// well): a century.
+const LONGEST_HEADER_TIMEOUT: Duration = Duration::from_secs(100 * 365 * 86_400);
+
 /// How the server bounds its connections (see the [module documentation](self)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -150,7 +154,8 @@ pub async fn run(
     limits: Limits,
     mut signals: mpsc::UnboundedReceiver<()>,
 ) {
-    let permits = Arc::new(Semaphore::new(limits.max_connections.max(1)));
+    let max_connections = limits.max_connections.clamp(1, Semaphore::MAX_PERMITS);
+    let permits = Arc::new(Semaphore::new(max_connections));
     let (closing, close) = watch::channel(false);
     let mut connections = JoinSet::new();
     // A slot for the next connection, taken before accepting it.
@@ -207,14 +212,15 @@ pub async fn run(
     );
     // Idle connections close at once; busy ones after their current request.
     let _ = closing.send(true);
-    let deadline = Instant::now() + limits.shutdown_timeout;
+    // `sleep` takes any duration; adding `Duration::MAX` to an `Instant` would panic.
+    let mut deadline = pin!(tokio::time::sleep(limits.shutdown_timeout));
     loop {
         tokio::select! {
             joined = connections.join_next() => match joined {
                 Some(joined) => report(joined),
                 None => return,
             },
-            () = tokio::time::sleep_until(deadline) => {
+            () = deadline.as_mut() => {
                 tracing::warn!(
                     connections = connections.len(),
                     timeout_ms = limits.shutdown_timeout.as_millis() as u64,
@@ -267,7 +273,8 @@ async fn serve_connection(
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .timer(TokioTimer::new())
-        .header_read_timeout(limits.header_timeout)
+        // Hyper adds it to the current time, which panics for one like `Duration::MAX`.
+        .header_read_timeout(limits.header_timeout.min(LONGEST_HEADER_TIMEOUT))
         .max_header_size(MAX_HEADER_BYTES);
     let mut connection = pin!(builder.serve_connection(io, service));
     // Completes when the server shuts down (or is gone).
@@ -286,12 +293,36 @@ async fn serve_connection(
     }
 }
 
+/// How a request is refused before its handler runs (a status and a sentence): in plain text
+/// ([`plain_text`]) or, for the JSON API, as its JSON errors (`json_api::refusal`).
+pub type Refusal = fn(StatusCode, &str) -> Response;
+
+/// A [`Refusal`] in plain text.
+pub fn plain_text(status: StatusCode, message: &str) -> Response {
+    (status, format!("{message}\n")).into_response()
+}
+
 /// Middleware: reads the request body within [`Limits::body_timeout`] and
 /// [`MAX_BODY_BYTES`] before the handler runs (`408 Request Timeout` or `413 Payload Too
-/// Large` otherwise), so that a client trickling a body cannot hold a request open. Applied
-/// inside the host and credential checks, so unauthenticated requests are refused before
-/// their body is read.
-pub async fn read_body(timeout: Duration, request: Request, next: Next) -> Response {
+/// Large` otherwise, written by `refusal`), so that a client trickling a body cannot hold a
+/// request open. Applied inside the host and credential checks, so unauthenticated requests
+/// are refused before their body is read.
+pub async fn read_body(
+    timeout: Duration,
+    refusal: Refusal,
+    request: Request,
+    next: Next,
+) -> Response {
+    // The body was not read whole: the connection closes after the refusal, so that the rest
+    // of the body is never read as the next request.
+    let refuse = |status, message| {
+        let mut response = refusal(status, message);
+        response.headers_mut().insert(
+            http::header::CONNECTION,
+            http::HeaderValue::from_static("close"),
+        );
+        response
+    };
     let (parts, body) = request.into_parts();
     // A declared length beyond the limit is refused without reading anything.
     let too_large = || {
@@ -328,17 +359,6 @@ pub async fn read_body(timeout: Duration, request: Request, next: Next) -> Respo
     };
     next.run(Request::from_parts(parts, Body::from(bytes)))
         .await
-}
-
-/// A plain-text refusal of a request whose body was not read whole: the connection closes
-/// after it, so that the rest of the body is never read as the next request.
-fn refuse(status: StatusCode, message: &str) -> Response {
-    let mut response = (status, format!("{message}\n")).into_response();
-    response.headers_mut().insert(
-        http::header::CONNECTION,
-        http::HeaderValue::from_static("close"),
-    );
-    response
 }
 
 /// A stream whose writes fail (`TimedOut`) once they have made no progress for `timeout`: a

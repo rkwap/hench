@@ -7,9 +7,11 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use hench::prelude::*;
+use hench::test_util::TestRedis;
 use hench::{Error, Hench, RedisConfig, redis_rs};
 use support::*;
 
@@ -98,6 +100,108 @@ async fn named_primary(port: u16) -> Option<u16> {
     .await
     .ok()?;
     addr.get(1)?.parse().ok()
+}
+
+/// A sentinel reduced to what the pool asks: it names the server at `127.0.0.1:primary` as the
+/// primary of any service, or answers nothing while that is 0.
+struct FakeSentinel {
+    server: FakeServer,
+    primary: Arc<AtomicU16>,
+    /// Connections that sent something: one per question.
+    asked: Arc<AtomicUsize>,
+}
+
+impl FakeSentinel {
+    async fn start() -> Self {
+        let (primary, asked) = (Arc::new(AtomicU16::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (named, count) = (primary.clone(), asked.clone());
+        let server = FakeServer::start(move |connection, command| {
+            count.fetch_max(connection + 1, Ordering::SeqCst);
+            let port = named.load(Ordering::SeqCst).to_string();
+            match (port.as_str(), command) {
+                ("0", _) => None,
+                (_, "SENTINEL") => Some(format!(
+                    "*2\r\n$9\r\n127.0.0.1\r\n${}\r\n{port}\r\n",
+                    port.len()
+                )),
+                _ => Some("+OK\r\n".to_owned()),
+            }
+        })
+        .await;
+        Self {
+            server,
+            primary,
+            asked,
+        }
+    }
+
+    /// Names the server behind `proxy`.
+    fn name(&self, proxy: &Proxy) {
+        let port = proxy.url().rsplit(':').next().unwrap().parse().unwrap();
+        self.primary.store(port, Ordering::SeqCst);
+    }
+
+    /// A pool of this sentinel's service, with short timeouts.
+    fn config(&self) -> RedisConfig {
+        RedisConfig::new(format!(
+            "redis+sentinel://127.0.0.1:{}/mymaster",
+            self.server.port()
+        ))
+        .connection_timeout(Duration::from_millis(200))
+        .response_timeout(Duration::from_millis(200))
+        .reconnect_retries(0)
+    }
+}
+
+/// The primary's host dies (nothing answers, and no connection is closed): a process that only
+/// pushes follows the sentinel to the new primary.
+#[tokio::test]
+async fn clients_follow_the_primary_when_the_old_one_goes_silent() {
+    let (old, new) = (TestRedis::start().await, TestRedis::start().await);
+    let old_proxy = Proxy::start(old.socket_path()).await;
+    let new_proxy = Proxy::start(new.socket_path()).await;
+    let sentinel = FakeSentinel::start().await;
+    sentinel.name(&old_proxy);
+    let pool = RedisPool::lazy(sentinel.config()).unwrap();
+    let client = Client::new(pool);
+    wait_for("a push to the old primary", WAIT, || async {
+        Echo::perform_async(&client, ("before".into(),))
+            .await
+            .is_ok()
+    })
+    .await;
+    old_proxy.set_partitioned(true);
+    old_proxy.silence_open_connections();
+    sentinel.name(&new_proxy);
+    wait_for("a push to the new primary", WAIT, || async {
+        Echo::perform_async(&client, ("after".into(),))
+            .await
+            .is_ok()
+    })
+    .await;
+    assert!(queue_size(&new.pool().await, "default").await >= 1);
+}
+
+/// Callers that wait for a lookup under way share its failure: while no sentinel answers, they
+/// fail together instead of asking one after the other.
+#[tokio::test]
+async fn a_failed_lookup_is_shared_by_the_callers_waiting_for_it() {
+    let sentinel = FakeSentinel::start().await;
+    let pool = RedisPool::lazy(sentinel.config()).unwrap();
+    // Polled in turn: the first one asks, and the others wait for it.
+    let results = futures::future::join_all((0..10).map(|_| pool.conn())).await;
+    assert!(
+        results
+            .iter()
+            .all(|result| matches!(result, Err(Error::Redis(error))
+            if error.is_timeout())),
+        "{:?}",
+        results.iter().map(|r| r.as_ref().err()).collect::<Vec<_>>()
+    );
+    assert_eq!(sentinel.asked.load(Ordering::SeqCst), 1);
+    // A later caller asks again.
+    assert!(pool.conn().await.is_err());
+    assert_eq!(sentinel.asked.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

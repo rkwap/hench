@@ -96,6 +96,19 @@ async fn queues_can_be_deleted_paused_and_resumed() {
         .await;
     assert_eq!(res.location(), "/queues/foo");
     assert!(!app.api.queue("foo").is_paused().await.unwrap());
+    // As the viewer had it: order, page size and filter.
+    let request = post_request(
+        "/queues/foo",
+        &[("unpause", "1"), ("return_to", "queue")],
+        TOKEN,
+        TOKEN,
+    );
+    let page = "http://localhost/queues/foo?direction=asc&count=50&substr=x";
+    let request = from_page(request, page);
+    assert_eq!(
+        app.send(request).await.location(),
+        "/queues/foo?count=50&direction=asc&substr=x"
+    );
 
     let res = app
         .post("/queues/foo", &[("delete", "1"), ("return_to", "queue")])
@@ -619,10 +632,29 @@ async fn bulk_actions_need_a_selection_and_return_to_the_same_page() {
         .insert("host", "dash.example".parse().unwrap());
     let res = app.send(request).await;
     assert_eq!(res.location(), "/retries?page=2&count=5");
-    // Not from another host's page, nor from another page.
-    for referer in [
-        "http://elsewhere.example/retries?page=2",
-        "http://dash.example/morgue?page=2",
+    // Whatever the referer, the answer leads to this list: only the list parameters of the
+    // same path are taken over, encoded again. (Its host may differ from `Host`, which a proxy
+    // such as nginx rewrites unless told otherwise.)
+    for (referer, location) in [
+        (
+            "https://jobs.example/retries?page=2&substr=foo",
+            "/retries?page=2&substr=foo",
+        ),
+        ("http://dash.example/morgue?page=2", "/retries"),
+        ("https://evil.example/retries/?page=2", "/retries"),
+        ("https://evil.example//retries?page=2", "/retries"),
+        ("//evil.example/retries?page=2", "/retries"),
+        ("/\\evil.example/retries?page=2", "/retries"),
+        ("javascript:alert(1)", "/retries"),
+        ("https://evil.example?page=2", "/retries"),
+        (
+            "https://evil.example/retries?next=//evil.example&page=//evil.example",
+            "/retries?page=%2F%2Fevil.example",
+        ),
+        (
+            "https://evil.example/retries?substr=%0d%0aLocation:%20//evil.example",
+            "/retries?substr=%0D%0ALocation%3A+%2F%2Fevil.example",
+        ),
     ] {
         let mut request = post_request("/retries", &[("retry", "1")], TOKEN, TOKEN);
         request
@@ -631,7 +663,7 @@ async fn bulk_actions_need_a_selection_and_return_to_the_same_page() {
         request
             .headers_mut()
             .insert("host", "dash.example".parse().unwrap());
-        assert_eq!(app.send(request).await.location(), "/retries", "{referer}");
+        assert_eq!(app.send(request).await.location(), location, "{referer}");
     }
     // Missing entries are skipped quietly.
     let res = app

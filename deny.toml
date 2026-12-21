@@ -14,6 +14,10 @@ ignore = [
     # uses it. It runs at compile time, inside the derive, on askama's own configuration. Drop
     # this once askama moves off it (or the templates become inline sources).
     { id = "RUSTSEC-2026-0374", reason = "compile-time only, required by askama's file templates" },
+    # chrono is unmaintained (no patched version, but no known vulnerability either): its
+    # `DateTime` is in hench's public API (the API's dates and the metrics), so replacing it is a
+    # breaking change. Drop this with that change.
+    { id = "RUSTSEC-2026-0543", reason = "in the public API: replaced in a breaking release only" },
 ]
 
 [licenses]

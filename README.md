@@ -139,7 +139,7 @@ charts, in light and dark themes. See [the dashboard][guide-dashboard] and
 Sidekiq ships its benchmark scripts with the gem. [`benchmarks/`][benchmarks] ports each of
 them to Hench, and runs both on the same machine against the same Redis. On an AWS EC2
 c7i.4xlarge (Intel Xeon Platinum 8488C, Redis 8.10.3, Sidekiq 8.1.7 on Ruby 4.0.9 with YJIT),
-medians of five runs, with ratios to Sidekiq:
+medians of five runs (three for the 8 queues), with ratios to Sidekiq:
 
 | Benchmark | Sidekiq 8.1.7 (free) | Hench, basic fetch | **Hench, default** (reliable fetch) |
 |---|---:|---:|---:|

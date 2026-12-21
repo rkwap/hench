@@ -304,22 +304,27 @@ time {
   font-weight: 600;
 }
 
+/* The tabs scroll sideways when they do not fit: the fading edge says that there are more. */
 .nav {
   flex: 1;
   min-width: 0;
   overflow-x: auto;
   scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
 }
 
 .nav::-webkit-scrollbar {
   display: none;
 }
 
+/* As wide as the tabs and the fading edge, so that the last tab scrolls out from under it. */
 .nav ul {
   display: flex;
   gap: 2px;
+  width: max-content;
   margin: 0;
-  padding: 0;
+  padding: 0 28px 0 0;
   list-style: none;
 }
 
@@ -330,6 +335,11 @@ time {
   color: var(--text-2);
   font-weight: 550;
   white-space: nowrap;
+}
+
+/* Inside the tab: the tabs' scrolling box would cut it off. */
+.nav a:focus-visible {
+  outline-offset: -3px;
 }
 
 .nav a:hover {
@@ -387,6 +397,18 @@ time {
 #live-toggle[aria-pressed="true"] .live-dot {
   background: var(--brand);
   animation: pulse 1.6s ease-in-out infinite;
+}
+
+/* The last refresh failed. */
+#live-toggle.is-stale {
+  border-color: var(--warn);
+  color: var(--warn-ink);
+  background: var(--warn-bg);
+}
+
+#live-toggle.is-stale .live-dot {
+  background: var(--warn);
+  animation: none;
 }
 
 @keyframes pulse {
@@ -1033,6 +1055,7 @@ input[type="search"] {
 
 .segmented {
   display: inline-flex;
+  flex-wrap: wrap;
   padding: 3px;
   gap: 2px;
   border-radius: 10px;
@@ -1592,11 +1615,11 @@ h1 .job-class {
 
 /* ------------------------------------------------------------ responsive */
 
-@media (max-width: 860px) {
+/* The tabs get a row of their own where they do not fit next to the title and the switches. */
+@media (max-width: 1200px) {
   .app-header-inner {
     flex-wrap: wrap;
     gap: 8px 12px;
-    padding: 10px 16px;
   }
 
   .nav {
@@ -1606,6 +1629,12 @@ h1 .job-class {
 
   .header-tools {
     margin-left: auto;
+  }
+}
+
+@media (max-width: 860px) {
+  .app-header-inner {
+    padding: 10px 16px;
   }
 
   .page {
@@ -1619,16 +1648,6 @@ h1 .job-class {
 
   .total {
     padding: 8px 10px;
-  }
-
-  /* The tabs scroll sideways: the fading edge says that there are more. */
-  .nav {
-    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
-    mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
-  }
-
-  .nav ul {
-    padding-right: 28px;
   }
 
   .panel {

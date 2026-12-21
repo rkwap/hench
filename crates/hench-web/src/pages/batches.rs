@@ -27,7 +27,7 @@ use crate::extension::JobInfoRow;
 use crate::flash::{Notice, NoticeKind};
 use crate::form::{self, PostForm};
 use crate::format::{self, TimeView};
-use crate::params::{Query, query_string};
+use crate::params::{self, Query, query_string};
 use crate::strings::batches::{self as texts, Texts};
 use crate::strings::{EN, Strings, errors};
 use crate::templates::Layout;
@@ -130,8 +130,9 @@ pub(crate) struct BatchesPage {
     pub(crate) pager: Option<Pager>,
     pub(crate) filter_action: String,
     pub(crate) filter_value: String,
-    /// The `state` parameter of the page, carried by the filter form.
-    pub(crate) state: &'static str,
+    /// The state and the page size, which filtering and clearing the filter keep.
+    pub(crate) filter_fields: Vec<(&'static str, String)>,
+    pub(crate) clear_href: String,
     pub(crate) empty_text: &'static str,
 }
 
@@ -502,9 +503,10 @@ async fn render_list(ctx: &Ctx) -> WebResult<Response> {
         total: format::delimit(found.page.total),
         rows,
         pager,
+        filter_fields: params::filter_fields(&ctx.query),
+        clear_href: params::clear_href(&list_url, &ctx.query),
         filter_action: list_url,
         filter_value,
-        state,
         empty_text: if text.is_some() {
             texts::EN.no_matches
         } else if size > 0 {
@@ -593,7 +595,8 @@ pub(crate) struct BatchPath {
     bid: String,
 }
 
-/// `GET /batches/{bid}[?failures=N][&children=N]`: 404 for a batch that does not exist.
+/// `GET /batches/{bid}[?failures=N][&children=N]`: 404 for a batch that does not exist; a page
+/// past the end shows the last one.
 pub(crate) async fn detail(ctx: Ctx, Path(BatchPath { bid }): Path<BatchPath>) -> Response {
     let result = render_detail(&ctx, &bid).await;
     super::finish(&ctx, result)
@@ -639,7 +642,14 @@ async fn render_detail(ctx: &Ctx, bid: &str) -> WebResult<Response> {
     };
     let base = batch_url(ctx, bid);
     let (failures_page, children_page) = (number("failures"), number("children"));
-    let failed = batches.failures(bid, failures_page, PER_PAGE).await?;
+    // Past the end (failures were retried or skipped meanwhile): the last page instead, as in
+    // the lists (`failures` answers with the first one).
+    let mut failed = batches.failures(bid, failures_page, PER_PAGE).await?;
+    if failed.number < failures_page && failed.total > 0 {
+        let last = usize::try_from(failed.total_pages()).unwrap_or(usize::MAX);
+        failed = batches.failures(bid, last, PER_PAGE).await?;
+    }
+    let failures_page = failed.number;
     let pending_jids = batches.pending_jids(bid, PER_PAGE).await?;
     let located = locate(api, &failed.items).await?;
     let failures: Vec<FailureRow> = failed
@@ -649,6 +659,7 @@ async fn render_detail(ctx: &Ctx, bid: &str) -> WebResult<Response> {
         .map(|(member, key)| failure_row(ctx, member, key))
         .collect();
     let all_children = batches.children(bid).await?;
+    let children_page = children_page.min(all_children.len().div_ceil(PER_PAGE).max(1));
     let children: Vec<BatchRow> = all_children
         .iter()
         .skip((children_page - 1).saturating_mul(PER_PAGE))
@@ -1048,14 +1059,15 @@ async fn act(ctx: &Ctx, bid: &str, form: &PostForm) -> WebResult<Response> {
         let jid = jid.as_ref();
         let skipped = batches.skip(bid, jid).await.map_err(refused)?;
         tracing::info!(bid, jid, skipped, "dashboard skipped a batch member");
-        Ok(ctx.redirect(
-            &page,
-            Some(Notice::new(
-                NoticeKind::MemberSkipped,
-                u64::from(skipped),
-                u64::from(!skipped),
-            )),
-        ))
+        let notice = if skipped {
+            Notice::new(NoticeKind::MemberSkipped, 1, 0)
+        } else {
+            Notice {
+                failed: 1,
+                ..Notice::about(NoticeKind::MemberSkipped, jid)
+            }
+        };
+        Ok(ctx.redirect(&page, Some(notice)))
     } else if form.has("dispatch") {
         let dispatched = batches.dispatch(bid).await.map_err(refused)?;
         tracing::info!(bid, dispatched, "dashboard dispatched batch callbacks");

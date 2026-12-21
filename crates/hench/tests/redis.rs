@@ -1,6 +1,7 @@
 //! `RedisPool` and `TestRedis` behaviour against a real server.
 
 mod common;
+mod support;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,6 +11,7 @@ use common::*;
 use hench::redis_rs::{self, make_extension_error};
 use hench::test_util::TestRedis;
 use hench::{Error, RedisConfig, RedisPool};
+use support::{FakeServer, Proxy};
 
 #[tokio::test]
 async fn connects_and_pings() {
@@ -237,6 +239,154 @@ async fn with_retry_does_not_retry_other_errors() {
         .await;
     assert!(matches!(result, Err(Error::Redis(_))));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// Redis 6.2 reports the refusal of a demoted primary to a script (nearly every write of hench)
+/// as an `ERR` whose text has the code: the connection is replaced all the same, also when the
+/// script is one command of a pipeline.
+#[tokio::test]
+async fn with_retry_reconnects_after_redis_6_2_refuses_a_script() {
+    // Every other connection reaches the demoted primary.
+    let server = FakeServer::start(|connection, command| {
+        Some(match command {
+            "EVALSHA" if connection % 2 == 0 => {
+                "-ERR Error running script (call to f_6b1bf486c81ceb7edf3c093f4c48582e38c0e791): \
+                 @user_script:3: @user_script: 3: -READONLY You can't write against a read only \
+                 replica.\r\n"
+                    .to_owned()
+            }
+            _ => "+OK\r\n".to_owned(),
+        })
+    })
+    .await;
+    let url = format!("redis://127.0.0.1:{}", server.port());
+    let pool = RedisPool::lazy(RedisConfig::new(url)).unwrap();
+    let evalsha = redis_rs::cmd("EVALSHA").arg("6b1bf").arg(0).clone();
+    let reply: String = pool
+        .with_retry(|mut conn| {
+            let evalsha = evalsha.clone();
+            async move { evalsha.query_async(&mut conn).await }
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply, "OK");
+    pool.reconnect();
+    let mut pipe = redis_rs::pipe();
+    pipe.cmd("PING").add_command(evalsha);
+    let replies: Vec<String> = pool
+        .with_retry(|mut conn| {
+            let pipe = pipe.clone();
+            async move { pipe.query_async(&mut conn).await }
+        })
+        .await
+        .unwrap();
+    assert_eq!(replies, ["OK", "OK"]);
+}
+
+/// Two operations fail together on one connection; the one that notices last must not drop the
+/// connection the other one opened meanwhile.
+#[tokio::test]
+async fn operations_failing_together_replace_the_connection_once() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let first_done = tokio::sync::Notify::new();
+    // Fails its first attempt (once the other operation is done if it `waits`); returns the connections of both attempts.
+    let operation = |waits: bool| {
+        let (pool, first_done) = (&pool, &first_done);
+        async move {
+            let ids = Mutex::new(Vec::new());
+            pool.with_retry(|mut conn| {
+                let ids = &ids;
+                async move {
+                    let id: i64 = redis_rs::cmd("CLIENT")
+                        .arg("ID")
+                        .query_async(&mut conn)
+                        .await?;
+                    let attempts = {
+                        let mut ids = ids.lock().unwrap();
+                        ids.push(id);
+                        ids.len()
+                    };
+                    if attempts > 1 {
+                        return Ok(());
+                    }
+                    if waits {
+                        first_done.notified().await;
+                    }
+                    Err(make_extension_error("READONLY".into(), None))
+                }
+            })
+            .await
+            .unwrap();
+            first_done.notify_one();
+            ids.into_inner().unwrap()
+        }
+    };
+    let (late, early) = tokio::join!(operation(true), operation(false));
+    assert_eq!(late[0], early[0], "both failed on the same connection");
+    assert_ne!(early[1], early[0]);
+    assert_eq!(late[1], early[1], "both retried on the same new one");
+}
+
+/// A connection whose other end is gone without a word (a NAT or a load balancer forgot it, the
+/// host died) is replaced once a command timed out on it: the others would time out too, for as
+/// long as the kernel keeps the connection.
+#[tokio::test]
+async fn a_silent_connection_is_replaced_after_a_timeout() {
+    let redis = TestRedis::start().await;
+    let proxy = Proxy::start(redis.socket_path()).await;
+    let config = RedisConfig::new(proxy.url()).response_timeout(Duration::from_millis(200));
+    let pool = RedisPool::from_config(config).await.unwrap();
+    proxy.silence_open_connections();
+    let calls = AtomicUsize::new(0);
+    let result: hench::Result<String> = pool
+        .with_retry(|mut conn| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move { redis_rs::cmd("PING").query_async(&mut conn).await }
+        })
+        .await;
+    assert!(
+        matches!(&result, Err(Error::Redis(error)) if error.is_timeout()),
+        "{result:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "a timeout is not retried");
+    wait_until(Duration::from_secs(10), || async {
+        pool.ping().await.is_ok()
+    })
+    .await;
+}
+
+/// A password refused while reconnecting (a new primary that does not know the user yet) does
+/// not stick to the connection: commands work once the server knows the user.
+#[tokio::test]
+async fn a_refused_password_is_tried_again() {
+    let redis = TestRedis::start().await;
+    let admin = redis.pool().await;
+    let add_user = || async {
+        let mut command = redis_rs::cmd("ACL");
+        command.arg("SETUSER").arg("app").arg("on").arg(">pw");
+        command.arg("~*").arg("+@all");
+        let () = cmd(&admin, command).await;
+    };
+    add_user().await;
+    let config = RedisConfig::new(format!("{}?user=app&pass=pw", redis.url())).reconnect_retries(0);
+    let pool = RedisPool::from_config(config).await.unwrap();
+    // Closes the user's connections too.
+    let _: i64 = cmd(
+        &admin,
+        redis_rs::cmd("ACL").arg("DELUSER").arg("app").clone(),
+    )
+    .await;
+    wait_until(Duration::from_secs(10), || async {
+        matches!(pool.ping().await, Err(Error::Redis(error))
+            if error.kind() == redis_rs::ErrorKind::AuthenticationFailed)
+    })
+    .await;
+    add_user().await;
+    wait_until(Duration::from_secs(10), || async {
+        pool.ping().await.is_ok()
+    })
+    .await;
 }
 
 #[tokio::test]

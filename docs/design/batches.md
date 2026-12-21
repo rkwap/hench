@@ -330,6 +330,7 @@ stale copy, a duplicate or a repeated report changes nothing.
 | fails with `JobError::batch_cancelled()` and its batch is cancelled | skipped |
 | fails with `JobError::batch_cancelled()` but its batch is not cancelled | treated as an ordinary failure |
 | interrupted (iterable job pushed back to its queue) | none |
+| interrupted, but client middleware stops the push back: the job is dropped | dead (`discarded`) |
 | `hench::Shutdown` while stopping, requeued; hard-shutdown requeue | none |
 | rate limiter reschedules it (contract, §2.18) | none |
 | unparseable JSON (to the morgue by the processor) | none: no bid can be read |
@@ -421,7 +422,8 @@ the same step, `complete` comes first.
 
 - **Unfinished batches.** Each key gets the expiry of the batch hash. It is `batch_ttl` (default
   30 days, per batch with `Batch::expires_in`) at the commit, extended for scheduled members to
-  `latest run-at + batch_ttl`. Activity refreshes it at most once an hour and never shortens it:
+  `latest run-at + batch_ttl`; a member's failure extends it the same way to its retry's run-at.
+  Activity refreshes it at most once an hour and never shortens it:
   the accounting and dispatch scripts call `hb_touch`. (Round 3: once a quarter of `batch_ttl`, an
   hour at most, went by, as the hash's remaining lifetime shows: with the shortest `ttl`, 1 hour,
   the hourly rule never refreshed anything.) When a batch is refreshed, its ancestors
@@ -967,7 +969,9 @@ Every script that can change a batch's counts calls it: success, failure, skip, 
     (`already_applied = false`); to the first attempt, `already_applied = true`. No definite reply
     in time gives `BatchError::Unconfirmed { bid, commit_id }`, and the caller may commit again
     with that `commit_id`.
-  - Definite refusals (`OOM`, errors) return at once, like `push`.
+  - Definite refusals (`OOM`, errors) return at once, like `push`. After an unknown outcome, a
+    server that is not ready (`LOADING`, `BUSY`, ...) is asked again: it says nothing about the
+    earlier send.
 
 #### 2.5.4 Accounting scripts (processor and API; prototypes `succeeded.lua`, `failed.lua`, `skipped.lua`)
 
@@ -1000,7 +1004,7 @@ return {applied, undispatched, touched, unpack(fired)}
 | Script | Extra ARGV | Steps (each only if the jid is still pending) |
 |---|---|---|
 | `BATCH_SUCCEEDED` | none | `SREM pending` (the guard); `HDEL failed`; `SREM dead`; `hb_evaluate`; `hb_touch` |
-| `BATCH_FAILED` | `[3]` kind `retry`/`dead`, `[4]` summary JSON | `SISMEMBER pending` (the guard); `HSET failed jid summary` (kept current); for `dead`: `SADD dead`, `HSETNX death_at`, and if first, outbox entry and `death` fired; `hb_evaluate` (`complete` may fire); `hb_touch` |
+| `BATCH_FAILED` | `[3]` kind `retry`/`dead`, `[4]` summary JSON, `[5]` the retry's run-at (`''` for `dead`) | `SISMEMBER pending` (the guard); `HSET failed jid summary` (kept current); for `dead`: `SADD dead`, `HSETNX death_at`, and if first, outbox entry and `death` fired; `hb_evaluate` (`complete` may fire); `hb_touch`, past the retry |
 | `BATCH_SKIPPED` | `[3]` mode `cancel`/`operator` | `cancel`: return `{-1, 0, 0}` unless `cancelled_at` is set (verified atomically, so a stray `JobError::batch_cancelled()` cannot drop a member of a live batch); `SREM pending` (guard); `HDEL failed`; `SREM dead`; `HINCRBY skipped 1`; `hb_evaluate`; `hb_touch` |
 
 #### 2.5.5 `BATCH_DISPATCH` (processor, API, maintenance; prototype `dispatch.lua`)
@@ -1051,7 +1055,7 @@ return {applied, undispatched, touched, unpack(fired)}
 - **KEYS**: hash, `:pending`, `:failed`, `:kids`, `batch-events`. **ARGV**: bid.
 - **Steps**: `NOBATCH` or `SUCCEEDED` errors; `HSETNX cancelled_at`; `hb_evaluate` (`complete` may
   fire at once if every member left has already failed, or if nothing is left).
-- **Returns** `{first (1/0), dispatch needed, child bids…}`. The client cancels each child the
+- **Returns** `{first (1/0), dispatch needed, {child bids…}}`. The client cancels each child the
   same way, level by level, 500 scripts per pipelined round trip, the whole tree in one call
   (round 3: it stopped at 1 000 batches with an error, and a repeated call walked the same
   thousand again; batches-4), and then dispatches. Descendants that are gone or succeeded are
@@ -1299,7 +1303,7 @@ cluster-wide.
 | A batch key of the wrong type | accounting fails (reported); the outcome is still written; the batch shows a pending member that an operator can skip |
 | A callback queue key of the wrong type | dispatch refused before any write; the outbox entry stays; maintenance retries and reports through rate-limited notices until fixed |
 | Parent expired or deleted when a child dispatches | callbacks pushed, not registered; parent effects skipped |
-| Batch expired before its members ran (scheduled beyond `expires_in`) | accounting finds no batch: no-op; no callbacks. Commits extend the expiry to the latest scheduled member, and activity refreshes it, so this needs a member scheduled after the commit's horizon (for example by client middleware at retry time) or 30 days without any activity |
+| Batch expired before its members ran (scheduled beyond `expires_in`) | accounting finds no batch: no-op; no callbacks. Commits extend the expiry to the latest scheduled member, activity refreshes it, and a failure extends it to the member's retry, so this needs a member rescheduled further (through the API, or by client middleware at retry time) or 30 days without any activity |
 | Members processed by a hench version without batch support (rolling deploy) | they are never counted: the batch stays pending until it expires. Deploy workers before defining batches; the heartbeat `info`'s `"features"` map gains `"batches": 1` and the dashboard warns when a live process lacks it (R6) |
 
 ### 2.9 Interplay with the rest of hench
@@ -1315,10 +1319,13 @@ cluster-wide.
   dashboard queue-entry deletes, `SortedEntry::kill`, `kill_all`, `DeadSet::kill`):
   - for a job with a valid `bid`, `BATCH_FAILED dead` (`deleted`/`killed`) runs **before** the
     removal; `kill_all` pipelines the accounting of each chunk of 100 before moving it;
+  - a member that is no longer where it was read (a worker took it) is not accounted: a presence
+    check comes first, and the call answers `false`;
   - then the event is dispatched.
   - Accounting first means a crash between the two steps cannot strand the batch. The price is a
     rare race: a delete that loses to a concurrent move of the same entry (the scheduler enqueued
-    it meanwhile) reports a death for a job that then runs, and its success repairs the counts.
+    it after the presence check) reports a death for a job that then runs, and its success repairs
+    the counts.
   - `Queue::clear` and `JobSet::clear` do not read every job, so they do not account; the docs
     and the dashboard confirmations say so.
 - **Reliable fetch**: recovery, reconciliation and requeues are not outcomes. Duplicates are
@@ -1700,12 +1707,15 @@ Mechanism, on top of §2.2.5:
    - Validate: 1 to 100 stages, 1 to 1 000 jobs per stage, every stage within one commit (its
      jobs plus its batch's weight of 10 at most `batch_max_commit_jobs`, else
      `BatchError::StageTooLarge`; release review), at most 1 MiB of templates; setters with
-     `at`/`delay` are refused. Larger stages contain a loader job, which adds to its stage batch
+     `at`/`delay`, jobs with `OnConflict::Replace` and descriptions too long for a batch are
+     refused, whatever their stage (a later stage refused by its own commit would stall the
+     workflow). Larger stages contain a loader job, which adds to its stage batch
      through `ctx.batch()`.
    - Normalize every job: class options, default options, arguments checked, no jid.
    - Commit, in one `BATCH_COMMIT`:
-     - the overall batch `W` with the user's callbacks and the field `wf`, a JSON array of the
-       templates of stages 2 to N;
+     - the overall batch `W` with the user's callbacks and the field `wf`, a JSON object with
+       the templates of stages 2 to N, the `callback_queue`, and the `expires_in` and `linger`
+       the workflow sets, which every stage's batch gets too;
      - its child `S1`, with stage 1's jobs as members, run through client middleware now, and
        `on_success` = the internal job `hench::WorkflowNext` with arguments `[W, 2]`. The last
        stage gets no such callback.
@@ -1886,7 +1896,7 @@ the implementation plan.
 | D6 | reopen: adds members; succeeded → `Succeeded`; cancelled → `Cancelled`; missing → `NotFound`; malformed → `InvalidBid` | Pro `Immutable` #4845; BullMQ #3264 |
 | D7 | same `commit_id` twice → `already_applied`, nothing pushed | loader retries |
 | D8 | proxy drops the reply of the first commit attempt → resent → one copy of every member | B2 |
-| D9 | `CLIENT PAUSE` longer than `batch_commit_timeout` → `Unconfirmed`; commit again with the same id → applied exactly once | B2 |
+| D9 | A stall of Redis longer than `batch_commit_timeout` → `Unconfirmed`; commit again with the same id → applied exactly once | B2 |
 | D10 | `batch_max_commit_jobs + 1` pushes → `TooLarge` from the push; nothing written | Pro #6967 |
 | D11 | duplicate explicit jid → `DuplicateJid`; push after the commit → `Closed`; a payload whose `bid` names another batch → `InvalidJob` | |
 | D12 | scheduled member: expiry ≥ run-at + ttl; batch completes only after it runs | Pro notes (scheduled jobs) |

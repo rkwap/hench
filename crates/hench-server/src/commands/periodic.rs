@@ -188,7 +188,7 @@ pub struct AddArgs {
     pub class: String,
 
     /// The arguments, as a JSON array (a single other JSON value is one argument).
-    #[arg(long, default_value = "[]", value_parser = parse_args)]
+    #[arg(long, default_value = "[]", value_parser = parse_args, allow_negative_numbers = true)]
     pub args: JobArgs,
 
     /// The queue (default: "default"; the queue the job type declares is not known here).
@@ -196,7 +196,7 @@ pub struct AddArgs {
     pub queue: Option<String>,
 
     /// Retries: `true`, `false` or a number.
-    #[arg(long, value_parser = parse_retry)]
+    #[arg(long, value_parser = parse_retry, allow_negative_numbers = true)]
     pub retry: Option<Value>,
 
     /// What to do with ticks missed while no poller ran: latest (enqueue the most recent
@@ -226,7 +226,13 @@ pub struct AddArgs {
     pub unique_until: Option<String>,
 
     /// The value identifying duplicates instead of the arguments, as JSON.
-    #[arg(long, value_parser = parse_json, requires = "unique_for", value_name = "JSON")]
+    #[arg(
+        long,
+        value_parser = parse_json,
+        requires = "unique_for",
+        allow_negative_numbers = true,
+        value_name = "JSON"
+    )]
     pub unique_key: Option<Value>,
 
     /// Subject the job's starts to a throttle: NAME, or NAME:KEY for its per-key limits.
@@ -906,6 +912,7 @@ async fn remove<W: Write>(api: &Api, args: &RemoveArgs, out: &mut W) -> anyhow::
 
 /// The dynamic schedule `add` describes.
 pub(crate) fn periodic_of(args: &AddArgs) -> anyhow::Result<Periodic> {
+    super::check_names("--class", &args.class, args.queue.as_deref())?;
     let mut periodic = match (&args.cron, args.every) {
         (Some(expression), None) => {
             let periodic = Periodic::cron(&args.name, expression);
@@ -1095,23 +1102,26 @@ pub(crate) fn render_stats(stats: &PeriodicStats, now: SystemTime) -> String {
 
 /// Prints the `periodic` section of `hench stats` (`json`: as JSON).
 pub async fn stats<W: Write>(api: &Api, json: bool, out: &mut W) -> anyhow::Result<()> {
-    let stats = gather_stats(api).await?;
     if json {
-        let value = json!({
-            "size": stats.size,
-            "active": stats.active,
-            "paused": stats.paused,
-            "errors": stats.parked,
-            "errors_truncated": stats.truncated,
-            "overdue": stats.overdue,
-            "next": stats.next.as_ref().map(|(name, at)| json!({"name": name, "at": rfc3339(*at)})),
-        });
-        serde_json::to_writer_pretty(&mut *out, &value)?;
-        writeln!(out)?;
-    } else {
-        out.write_all(render_stats(&stats, SystemTime::now()).as_bytes())?;
+        return super::print_json(&stats_json(api).await?, out);
     }
+    let stats = gather_stats(api).await?;
+    out.write_all(render_stats(&stats, SystemTime::now()).as_bytes())?;
     Ok(())
+}
+
+/// The `periodic` section of `hench stats --json`.
+pub(crate) async fn stats_json(api: &Api) -> anyhow::Result<Value> {
+    let stats = gather_stats(api).await?;
+    Ok(json!({
+        "size": stats.size,
+        "active": stats.active,
+        "paused": stats.paused,
+        "errors": stats.parked,
+        "errors_truncated": stats.truncated,
+        "overdue": stats.overdue,
+        "next": stats.next.as_ref().map(|(name, at)| json!({"name": name, "at": rfc3339(*at)})),
+    }))
 }
 
 #[cfg(test)]

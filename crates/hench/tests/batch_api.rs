@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use batch_support::*;
-use hench::api::Api;
+use hench::api::{Api, SortOrder};
 use hench::batch::{BatchError, BatchFilter, BatchState};
 use hench::keys;
 use hench::prelude::*;
@@ -377,6 +377,113 @@ async fn skipping_a_dead_member_lets_the_batch_succeed() {
         }
     );
     launcher.stop().await.unwrap();
+}
+
+/// Deleting or killing a member through a record read before the job left its queue or set (a
+/// worker took it, the scheduler moved it) answers `false` and leaves the batch alone: the job
+/// may be running, and succeed.
+#[tokio::test]
+async fn removing_a_member_that_already_left_does_not_count_it_dead() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let client = redis.client().await;
+    let (api, batches) = (Api::new(pool.clone()), batches(&client));
+    let bid = Batch::new(&client)
+        .on_complete::<Callback>(named("over"))
+        .on_death::<Callback>(named("dead"))
+        .jobs(|jobs| async move {
+            let queued = Work::set().queue("parked");
+            queued.perform_async(&jobs, work("q", "ok")).await?;
+            for tag in ["deleted", "killed"] {
+                Work::set()
+                    .delay(Duration::from_secs(3_600))
+                    .perform_async(&jobs, work(tag, "ok"))
+                    .await?;
+            }
+            Ok::<_, hench::Error>(())
+        })
+        .await
+        .unwrap()
+        .bid;
+    let queue = api.queue("parked");
+    let queued = queue.page(1, 10, SortOrder::Ascending).await.unwrap().items;
+    let scheduled = api.scheduled();
+    let waiting = scheduled.page(1, 10, SortOrder::Ascending).await.unwrap();
+    let ([queued], [first, second]) = (&queued[..], &waiting.items[..]) else {
+        panic!("unexpected jobs: {queued:?}, {waiting:?}");
+    };
+    del(&pool, &keys::queue("parked")).await;
+    del(&pool, keys::SCHEDULE).await;
+    assert!(!queued.delete().await.unwrap());
+    assert!(!first.delete().await.unwrap());
+    assert!(!second.kill().await.unwrap());
+    let status = batches.fetch(&bid).await.unwrap().unwrap();
+    assert_eq!((status.pending, status.failures, status.dead), (3, 0, 0));
+    assert_eq!((status.complete_at, status.death_at), (None, None));
+    assert_eq!(queue_size(&pool, "default").await, 0, "no callback");
+    assert_eq!(zcard(&pool, keys::DEAD).await, 0);
+}
+
+/// `wait` without a limit (`Duration::MAX`) waits for the batch; the deadline used to overflow
+/// the clock and panic.
+#[tokio::test]
+async fn wait_accepts_any_timeout() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let client = redis.client().await;
+    let (api, bid) = (batches(&client), parked(&client, "endless", 1).await);
+    let deletes_the_member = async {
+        let record = Api::new(pool.clone())
+            .queue("parked")
+            .page(1, 1, SortOrder::Ascending)
+            .await
+            .unwrap()
+            .items
+            .remove(0);
+        assert!(record.delete().await.unwrap());
+    };
+    let (waited, ()) = tokio::join!(
+        tokio::time::timeout(WAIT, api.wait(&bid, Duration::MAX)),
+        deletes_the_member
+    );
+    let status = waited.expect("the batch completes").unwrap();
+    assert!(status.is_complete());
+}
+
+/// A page number no index has is an empty page, not a Redis error, however large.
+#[tokio::test]
+async fn pages_past_the_end_are_empty() {
+    let redis = TestRedis::start().await;
+    let client = redis.client().await;
+    let api = batches(&client);
+    parked(&client, "only one", 1).await;
+    for number in [2, i64::MAX as usize, usize::MAX] {
+        let page = api.page(&BatchFilter::All, number, 25).await.unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!((page.number, page.total), (number, 1));
+    }
+}
+
+/// `search` applies a text given as its filter, as `page` does, together with its own text.
+#[tokio::test]
+async fn search_applies_a_text_filter() {
+    let redis = TestRedis::start().await;
+    let client = redis.client().await;
+    let api = batches(&client);
+    let customers = parked(&client, "Import customers", 1).await;
+    parked(&client, "Import orders", 1).await;
+    parked(&client, "Export customers", 1).await;
+    let import = BatchFilter::Text("Import".to_owned());
+    let found = |text: Option<&'static str>| {
+        let (api, import) = (&api, &import);
+        async move {
+            let found = api.search(import, text, 1, 10).await.unwrap();
+            found.page.items.into_iter().map(|batch| batch.bid)
+        }
+    };
+    assert_eq!(found(None).await.len(), 2);
+    let both: Vec<String> = found(Some("customers")).await.collect();
+    assert_eq!(both, [customers]);
 }
 
 /// Child batches one commit of the trees below defines: a child counts as 10 jobs toward

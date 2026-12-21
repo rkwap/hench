@@ -118,6 +118,9 @@ pub(crate) fn notice(notice: &Notice, subject: &str) -> String {
             "Deleted {}.",
             super::count_or_subject(notice, subject, "batch", "batches")
         ),
+        NoticeKind::MemberSkipped if notice.failed > 0 => {
+            format!("Job “{subject}” was not skipped: it is no longer pending in this batch.")
+        }
         NoticeKind::MemberSkipped => format!(
             "Skipped {}.",
             super::count_or_subject(notice, subject, "pending member", "pending members")

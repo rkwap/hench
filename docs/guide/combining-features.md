@@ -9,8 +9,8 @@ batch's callbacks and the schedule's record of the run.
 
 [`crates/hench/examples/features.rs`][example-features] is a complete program
 that uses the four (a unique job, a batch with a callback, a throttle with a key and a
-schedule) against a private `redis-server` and checks what each did; CI runs it (`cargo run -p
-hench --example features --features test-util`).
+schedule) against a private `redis-server` and checks what each did (`cargo run -p hench
+--example features --features test-util`).
 
 A nightly sync, as a periodic job that never overlaps itself, defines a batch of throttled jobs
 that call a rate-limited API, and runs a callback when they all succeeded:
@@ -110,7 +110,7 @@ job, one record of its run. Redis CPU per job, measured with no-op jobs (one wor
 slots): plain 16 µs; unique (`success`) 31 µs, (`start`) 41 µs; batch member 45 µs; periodic
 29 µs; inside a limiter 57 µs; throttled 82 µs (per key 88 µs); every feature at once 193 µs.
 One Redis core thus runs about 63,000 plain jobs a second, 12,000 throttled ones. Memory in
-Redis: about 440 B per unique lock (plus a copy of the job while it waits in the schedule);
+Redis: about 440 B per unique lock (plus a copy of the job if it was scheduled);
 200 B per batch, 72 B per pending and 300 B per failed member, kept 24 hours after the batch
 finished; 1 KB per schedule plus 200 B per history entry; about 330 B per limit identity for
 its statistics, index entry included (kept 24 hours after its last use, none with

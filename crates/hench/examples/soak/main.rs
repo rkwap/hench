@@ -12,7 +12,7 @@
 //! target/release/examples/soak run --scenario crash --duration 180 --workers 4 \
 //!     --actions kill9,term,tstp --hench-bin target/release/hench
 //! target/release/examples/soak check target/soak/crash      # check a finished scenario again
-//! ci/soak.sh                     # the suite of scenarios (about 30 minutes); --short for CI
+//! ci/soak.sh                     # the suite of scenarios (about 30 minutes); --short for a release
 //! ```
 //!
 //! `run` and `check` print a summary and exit with status 1 when an invariant is violated.

@@ -295,14 +295,14 @@ pub(crate) fn commit_refusal(error: &RedisError, jobs: &[CommitJob]) -> Option<E
 }
 
 /// How a member's outcome is recorded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Outcome {
     /// `BATCH_SUCCEEDED`.
     Succeeded,
     /// `BATCH_FAILED` with the kind (`retry` or `dead`) and the failure summary (JSON).
     Failed {
-        /// The member will run again (`false`: it is dead).
-        retry: bool,
+        /// When the member runs again, epoch seconds (`None`: it is dead).
+        retry: Option<f64>,
         /// The summary kept in `:failed`.
         summary: String,
     },
@@ -345,8 +345,9 @@ pub(crate) fn account_call(
     let script = match outcome {
         Outcome::Succeeded => &BATCH_SUCCEEDED,
         Outcome::Failed { retry, summary } => {
-            argv.push(if *retry { "retry" } else { "dead" }.to_owned());
+            argv.push(if retry.is_some() { "retry" } else { "dead" }.to_owned());
             argv.push(summary.clone());
+            argv.push(retry.map(|at| at.to_string()).unwrap_or_default());
             &BATCH_FAILED
         }
         Outcome::Skipped { cancelled } => {
@@ -591,11 +592,12 @@ fn cancel_call(bid: &str, now: DateTime<Utc>) -> ScriptCall {
 
 /// The reply of [`BATCH_CANCEL`].
 fn parse_cancelled(reply: Value) -> Result<Cancelled> {
-    let items = array(reply, "BATCH_CANCEL")?;
+    let mut items = array(reply, "BATCH_CANCEL")?.into_iter();
+    let mut next = || items.next().unwrap_or(Value::Nil);
     Ok(Cancelled {
-        first: int(items.first().unwrap_or(&Value::Nil))? == 1,
-        dispatch: int(items.get(1).unwrap_or(&Value::Nil))? == 1,
-        children: items.iter().skip(2).map(text).collect::<Result<Vec<_>>>()?,
+        first: int(&next())? == 1,
+        dispatch: int(&next())? == 1,
+        children: strings(next(), "BATCH_CANCEL")?,
     })
 }
 

@@ -2,14 +2,14 @@
 
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use ::redis::AsyncConnectionConfig;
 use ::redis::aio::{ConnectionManager, ConnectionManagerConfig};
-use ::redis::io::tcp::TcpSettings;
-use ::redis::{ConnectionInfo, IntoConnectionInfo, RedisError, RedisResult};
+use ::redis::io::tcp::{TcpSettings, socket2::TcpKeepalive};
+use ::redis::{ConnectionInfo, ErrorKind, IntoConnectionInfo, RedisError, RedisResult};
 
 use crate::error::{Error, Result};
 
@@ -26,7 +26,8 @@ pub type RedisConnection = ConnectionManager;
 ///
 /// Every TCP connection a pool opens has `TCP_NODELAY` on, so that the kernel sends each
 /// command at once rather than waiting for the acknowledgement of an earlier one (Nagle's
-/// algorithm), which slows a shared connection down when Redis is not on the same machine.
+/// algorithm), which slows a shared connection down when Redis is not on the same machine, and
+/// sends keep-alive probes when idle for a minute, so that NATs and load balancers keep it.
 ///
 /// Its `Debug` output shows the URL without its password.
 #[derive(Clone, PartialEq, Eq)]
@@ -34,7 +35,7 @@ pub type RedisConnection = ConnectionManager;
 pub struct RedisConfig {
     /// Redis URL: `redis://[user:password@]host[:port][/db]`, `rediss://...` (TLS, needs the
     /// `tls` feature; `rediss://host:port/#insecure` does not verify the server's certificate,
-    /// see [`TlsConfig::danger_accept_invalid_certs`]),
+    /// see `TlsConfig::danger_accept_invalid_certs`),
     /// `redis+unix:///path/to/redis.sock[?db=N&pass=...]`, `unix:///path/to/redis.sock`, or,
     /// for the primary of a service monitored by Redis Sentinel,
     /// `redis+sentinel://[[user]:password@]host[:port][,host[:port]...]/service[/db]` (the
@@ -409,10 +410,16 @@ impl Default for RedisConfig {
 /// have it (redis-rs leaves it off). Commands are small writes, and a process's processors
 /// share a multiplexed connection: with Nagle's algorithm the kernel would hold a command back
 /// while an earlier one is unacknowledged, which with latency between the process and Redis
-/// adds up to a round trip to many commands.
+/// adds up to a round trip to many commands. Keep-alive probes hold idle connections open
+/// through NATs and load balancers, which silently forget them (after 4 minutes or more).
 fn tcp_settings() -> TcpSettings {
-    TcpSettings::default().set_nodelay(true)
+    TcpSettings::default()
+        .set_nodelay(true)
+        .set_keepalive(TcpKeepalive::new().with_time(TCP_KEEPALIVE_AFTER))
 }
+
+/// How long a connection is idle before TCP keep-alive probes are sent on it.
+const TCP_KEEPALIVE_AFTER: Duration = Duration::from_secs(60);
 
 /// The client for the one server `config` names.
 fn server_client(config: &RedisConfig) -> Result<::redis::Client> {
@@ -560,7 +567,8 @@ fn redact_url(url: &str) -> String {
 ///   trip the shared response timeout.
 ///
 /// [`RedisPool::with_retry`] runs an operation on the shared connection and retries it once
-/// after a failover or a dropped connection, like Sidekiq.
+/// after a failover or a dropped connection, like Sidekiq. A connection that timed out is
+/// replaced for the next operations.
 #[derive(Clone)]
 pub struct RedisPool {
     inner: Arc<PoolInner>,
@@ -579,10 +587,22 @@ enum Backend {
 
 struct Connected {
     target: Target,
-    /// The shared connections, each created on first use and dropped by `reconnect`.
-    shared: Vec<RwLock<Option<ConnectionManager>>>,
+    /// The shared connections, each created on first use, and replaced after a failure that
+    /// would last (see [`needs_new_connection`]) or by `reconnect`.
+    shared: Vec<RwLock<Option<Shared>>>,
     /// The next shared connection handed out (modulo their number).
     next: AtomicUsize,
+    /// The generation of the shared connections opened now; it advances when they are replaced.
+    generation: AtomicU64,
+}
+
+/// A shared connection.
+#[derive(Clone)]
+struct Shared {
+    manager: ConnectionManager,
+    /// Tells it from the connections that replace it, so that operations failing together
+    /// replace it once, instead of each dropping the connection another one just opened.
+    generation: u64,
 }
 
 /// The server a pool talks to.
@@ -608,17 +628,37 @@ impl Connected {
                 // it.
                 let (client, moved) = Box::pin(sentinel.lookup()).await?;
                 if moved {
-                    self.drop_shared();
+                    self.drop_shared(self.generation.load(Ordering::SeqCst));
                 }
                 Ok(client)
             }
         }
     }
 
-    /// Drops the shared connections.
-    fn drop_shared(&self) {
+    /// Drops the shared connections of `generation` and before; those opened since are kept.
+    /// Returns `false` if `generation` had been replaced already.
+    fn drop_shared(&self, generation: u64) -> bool {
+        let next = generation.saturating_add(1);
+        let replaced = self.generation.fetch_max(next, Ordering::SeqCst) < next;
         for slot in &self.shared {
-            *slot.write().unwrap_or_else(PoisonError::into_inner) = None;
+            let mut slot = slot.write().unwrap_or_else(PoisonError::into_inner);
+            if slot
+                .as_ref()
+                .is_some_and(|shared| shared.generation <= generation)
+            {
+                *slot = None;
+            }
+        }
+        replaced
+    }
+
+    /// [`Connected::drop_shared`]; behind Redis Sentinel, the next connection asks the
+    /// sentinels for the primary again.
+    fn replace_shared(&self, generation: u64) {
+        if self.drop_shared(generation)
+            && let Target::Sentinel(sentinel) = &self.target
+        {
+            sentinel.forget();
         }
     }
 
@@ -709,6 +749,7 @@ impl RedisPool {
                     target,
                     shared: (0..shared).map(|_| RwLock::new(None)).collect(),
                     next: AtomicUsize::new(0),
+                    generation: AtomicU64::new(0),
                 })),
             }),
         })
@@ -742,7 +783,16 @@ impl RedisPool {
     /// sent on it, and every concurrent caller shares that single attempt. Connection problems
     /// therefore surface as errors of the commands. (Behind Redis Sentinel, a new shared
     /// connection waits for the sentinels to name the primary, unless it is known.)
+    ///
+    /// The pool does not see the errors of commands sent on it: prefer
+    /// [`RedisPool::with_retry`], which also replaces a connection that went silent (its
+    /// commands time out for as long as it is kept), or call [`RedisPool::reconnect`] then.
     pub async fn conn(&self) -> Result<RedisConnection> {
+        Ok(self.shared().await?.manager)
+    }
+
+    /// [`RedisPool::conn`], with the connection's generation.
+    async fn shared(&self) -> Result<Shared> {
         let Backend::Redis(connected) = &self.inner.backend else {
             return Err(detached_error());
         };
@@ -756,21 +806,25 @@ impl RedisPool {
         let Some(slot) = connected.shared.get(index) else {
             return Err(detached_error());
         };
-        if let Some(manager) = slot.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            return Ok(manager.clone());
+        if let Some(shared) = slot.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            return Ok(shared.clone());
         }
         let client = connected.client(false).await?;
-        let mut shared = slot.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(manager) = shared.as_ref() {
-            return Ok(manager.clone());
+        let mut slot = slot.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(shared) = slot.as_ref() {
+            return Ok(shared.clone());
         }
         let config = &self.inner.config;
         let manager = ConnectionManager::new_lazy_with_config(
             client,
             config.manager_config(config.response_timeout),
         )?;
-        *shared = Some(manager.clone());
-        Ok(manager)
+        let shared = Shared {
+            manager,
+            generation: connected.generation.load(Ordering::SeqCst),
+        };
+        *slot = Some(shared.clone());
+        Ok(shared)
     }
 
     /// A new dedicated connection for blocking commands that block for at most `block`. Its
@@ -795,8 +849,10 @@ impl RedisPool {
 
     /// Sends `PING` on the shared connection.
     pub async fn ping(&self) -> Result<()> {
-        let mut conn = self.conn().await?;
-        let _: String = ::redis::cmd("PING").query_async(&mut conn).await?;
+        self.run_once(|mut conn| async move {
+            ::redis::cmd("PING").query_async::<String>(&mut conn).await
+        })
+        .await??;
         Ok(())
     }
 
@@ -805,18 +861,41 @@ impl RedisPool {
     /// the next connection asks the sentinels for the primary again.
     pub fn reconnect(&self) {
         if let Backend::Redis(connected) = &self.inner.backend {
-            connected.drop_shared();
-            if let Target::Sentinel(sentinel) = &connected.target {
-                sentinel.forget();
-            }
+            connected.replace_shared(connected.generation.load(Ordering::SeqCst));
         }
+    }
+
+    /// Runs `operation` once on the shared connection: for what must not be sent twice
+    /// ([`RedisPool::with_retry`] otherwise). Like it, replaces the connection after an error
+    /// that would last on it (see [`needs_new_connection`]), which a caller of
+    /// [`RedisPool::conn`] would have to do itself. The outer error means that nothing was sent.
+    pub(crate) async fn run_once<T, F, Fut>(&self, operation: F) -> Result<RedisResult<T>>
+    where
+        F: FnOnce(RedisConnection) -> Fut,
+        Fut: Future<Output = RedisResult<T>>,
+    {
+        let shared = self.shared().await?;
+        let result = operation(shared.manager).await;
+        if let Err(error) = &result
+            && let Backend::Redis(connected) = &self.inner.backend
+            && (needs_new_connection(error)
+                // The primary may have moved.
+                || (connected.is_sentinel() && retry_action(error).is_some()))
+        {
+            connected.replace_shared(shared.generation);
+        }
+        Ok(result)
     }
 
     /// Runs `operation` on the shared connection, retrying it once after a failover error
     /// (`READONLY`, `NOREPLICAS`, `UNBLOCKED`; the shared connection is replaced first) or a
-    /// dropped connection, like Sidekiq. Other errors, including timeouts, are returned as is.
-    /// Behind Redis Sentinel, the sentinels are asked for the primary again before the retry
-    /// (a dropped or refused connection may mean that the primary moved too).
+    /// dropped connection, like Sidekiq. Other errors are returned as is, including timeouts
+    /// (Redis may have run the operation); after a timeout or a refused password, the next
+    /// operation gets a new connection, since this one may never answer again. Behind Redis
+    /// Sentinel, the sentinels are then asked for the primary again, and also before a retry (a
+    /// dropped or refused connection may mean that the primary moved too). (An operation
+    /// cancelled before the response timeout tells the pool nothing: to wait for less, lower
+    /// [`RedisConfig::response_timeout`].)
     ///
     /// The operation may run twice, so it should be idempotent or tolerate duplicates (a job
     /// pushed twice is acceptable: jobs are delivered at least once).
@@ -825,26 +904,15 @@ impl RedisPool {
         F: FnMut(RedisConnection) -> Fut,
         Fut: Future<Output = RedisResult<T>>,
     {
-        let conn = self.conn().await?;
-        let error = match operation(conn).await {
+        let error = match self.run_once(&mut operation).await? {
             Ok(value) => return Ok(value),
             Err(error) => error,
         };
-        match retry_action(&error) {
-            None => Err(error.into()),
-            Some(action) => {
-                tracing::warn!(%error, "Redis operation failed; retrying once");
-                let sentinel = match &self.inner.backend {
-                    Backend::Redis(connected) => connected.is_sentinel(),
-                    Backend::Detached => false,
-                };
-                if action == RetryAction::Reconnect || sentinel {
-                    self.reconnect();
-                }
-                let conn = self.conn().await?;
-                Ok(operation(conn).await?)
-            }
+        if retry_action(&error).is_none() {
+            return Err(error.into());
         }
+        tracing::warn!(%error, "Redis operation failed; retrying once");
+        Ok(self.run_once(operation).await??)
     }
 }
 
@@ -881,32 +949,86 @@ pub(crate) enum RetryAction {
 const FAILOVER_CODES: [&str; 3] = ["READONLY", "NOREPLICAS", "UNBLOCKED"];
 
 /// Error codes with which a server refuses commands for a while (loading its data, busy, its
-/// primary down): worth trying again when connecting.
+/// primary down): worth trying again when connecting, or when an earlier send of the same command
+/// may have been applied.
 const TRANSIENT_CODES: [&str; 5] = ["LOADING", "BUSY", "MASTERDOWN", "TRYAGAIN", "CLUSTERDOWN"];
 
 /// `true` for connection errors that trying again may fix: the server cannot be reached or
 /// is not ready. Others (authentication, an unknown database, a client configuration) cannot.
-fn is_transient(error: &RedisError) -> bool {
+pub(crate) fn is_transient(error: &RedisError) -> bool {
     error.is_io_error()
         || error.is_timeout()
         || error.is_connection_dropped()
         || error.is_connection_refusal()
-        || error
-            .code()
-            .is_some_and(|code| TRANSIENT_CODES.contains(&code))
+        || has_code(error, &TRANSIENT_CODES)
+}
+
+/// `true` if `error` has one of `codes`: the error itself, or that of a command inside the
+/// pipeline or transaction it reports. Use it rather than [`RedisError::code`], which is `ERR`
+/// for every error raised inside a script on Redis 6.2 (see [`refusal_in_script`]).
+pub(crate) fn has_code(error: &RedisError, codes: &[&str]) -> bool {
+    let matches = |code: &str, detail: Option<&str>| {
+        codes.contains(&code)
+            || (code == "ERR"
+                && detail
+                    .and_then(refusal_in_script)
+                    .is_some_and(|(code, _)| codes.contains(&code)))
+    };
+    error
+        .code()
+        .is_some_and(|code| matches(code, error.detail()))
+        || error.clone().into_server_errors().is_some_and(|errors| {
+            errors
+                .iter()
+                .any(|(_, error)| matches(error.code(), error.details()))
+        })
+}
+
+/// The code and the message with which Redis 6.2 refused a command inside a script
+/// (`READONLY`, `OOM`, `MISCONF`, `NOREPLICAS`), which it only reports in the text of another
+/// error; later versions keep the code. The text is the script's error,
+/// `Error running script (call to f_<sha1>): @user_script:<line>: ` followed by what the
+/// script itself gets from `pcall`: `@user_script: <line>: -OOM command not allowed ...`.
+/// Matched from its start: a code further on may be data.
+pub(crate) fn refusal_in_script(text: &str) -> Option<(&str, &str)> {
+    let is_line = |line: &str| !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit());
+    let caught = match text.strip_prefix("Error running script (call to ") {
+        Some(call) => {
+            let (_, raised) = call.split_once("): @user_script:")?;
+            let (line, caught) = raised.split_once(": ")?;
+            is_line(line).then_some(caught)?
+        }
+        None => text,
+    };
+    let (line, refusal) = caught.strip_prefix("@user_script: ")?.split_once(": -")?;
+    let (code, message) = refusal.split_once(' ')?;
+    (is_line(line) && is_code(code)).then_some((code, message))
+}
+
+/// `true` if `word` looks like the code of a Redis error (`WRONGTYPE`).
+pub(crate) fn is_code(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte == b'_')
+}
+
+/// `true` for errors that the commands sent next on the same shared connection would get too,
+/// because the connection manager keeps the connection: a failover, a timeout (of a connection
+/// whose other end is gone or hung, new ones may work) or another I/O error than a dropped
+/// connection, and a refused password (which it does not try again, though the server may know
+/// the user by now).
+fn needs_new_connection(error: &RedisError) -> bool {
+    match retry_action(error) {
+        Some(RetryAction::Reconnect) => true,
+        Some(RetryAction::Retry) => false,
+        None => error.is_io_error() || error.kind() == ErrorKind::AuthenticationFailed,
+    }
 }
 
 /// Classifies a Redis error for [`RedisPool::with_retry`].
 pub(crate) fn retry_action(error: &RedisError) -> Option<RetryAction> {
-    let failover = error
-        .code()
-        .is_some_and(|code| FAILOVER_CODES.contains(&code))
-        || error.clone().into_server_errors().is_some_and(|errors| {
-            errors
-                .iter()
-                .any(|(_, server_error)| FAILOVER_CODES.contains(&server_error.code()))
-        });
-    if failover {
+    if has_code(error, &FAILOVER_CODES) {
         Some(RetryAction::Reconnect)
     } else if error.is_connection_dropped() || error.is_connection_refusal() {
         Some(RetryAction::Retry)
@@ -916,7 +1038,7 @@ pub(crate) fn retry_action(error: &RedisError) -> Option<RetryAction> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ::redis::{ConnectionAddr, ErrorKind, make_extension_error};
 
@@ -933,6 +1055,7 @@ mod tests {
         assert_eq!(info.redis_settings().password(), Some("secret"));
         assert_eq!(info.redis_settings().lib_name(), Some("hench"));
         assert!(info.tcp_settings().nodelay());
+        assert!(info.tcp_settings().keepalive().is_some());
 
         let info = RedisConfig::new("redis://user:pw@127.0.0.1")
             .connection_info()
@@ -1292,6 +1415,57 @@ mod tests {
         }
         let other = make_extension_error("WRONGTYPE".to_owned(), None);
         assert_eq!(retry_action(&other), None);
+    }
+
+    /// The reply of Redis 6.2 to a script one of whose commands it refused with `refusal`.
+    pub(crate) fn refused_script(refusal: &str) -> RedisError {
+        let reply = format!(
+            "-ERR Error running script (call to f_6b1bf486c81ceb7edf3c093f4c48582e38c0e791): \
+             @user_script:12: @user_script: 12: {refusal}\r\n"
+        );
+        let value = ::redis::parse_redis_value(reply.as_bytes()).unwrap();
+        value.extract_error().unwrap_err()
+    }
+
+    #[test]
+    fn codes_of_errors_raised_in_scripts_by_redis_6_2() {
+        let readonly = refused_script("-READONLY You can't write against a read only replica.");
+        assert_eq!(readonly.code(), Some("ERR"));
+        assert!(has_code(&readonly, &["OOM", "READONLY"]));
+        assert!(!has_code(&readonly, &["OOM"]));
+        assert_eq!(retry_action(&readonly), Some(RetryAction::Reconnect));
+        let replicas = refused_script("-NOREPLICAS Not enough good replicas to write.");
+        assert_eq!(retry_action(&replicas), Some(RetryAction::Reconnect));
+        let oom = refused_script("-OOM command not allowed when used memory > 'maxmemory'.");
+        assert!(has_code(&oom, &["OOM"]));
+        assert_eq!(retry_action(&oom), None);
+        // As later versions report it.
+        let kept = make_extension_error("OOM".to_owned(), Some("command not allowed".to_owned()));
+        assert!(has_code(&kept, &["OOM"]));
+    }
+
+    #[test]
+    fn codes_mentioned_in_the_text_of_an_error_are_not_its_code() {
+        for refusal in [
+            // An error of a command, and one raised by the script, quoting data.
+            "WRONGTYPE Operation against a key holding @user_script: 1: -READONLY data",
+            "bad name `@user_script: 1: -READONLY data`",
+        ] {
+            assert!(
+                !has_code(&refused_script(refusal), &["READONLY"]),
+                "{refusal}"
+            );
+        }
+        for detail in [
+            "unknown command 'x', with args beginning with: '-READONLY x'",
+            "no such job: Error running script (call to f_0): @user_script:1: @user_script: 1: \
+             -READONLY x",
+            "-READONLY x",
+            "@user_script: one: -READONLY x",
+        ] {
+            let error = make_extension_error("ERR".to_owned(), Some(detail.to_owned()));
+            assert!(!has_code(&error, &["READONLY"]), "{detail}");
+        }
     }
 
     #[test]

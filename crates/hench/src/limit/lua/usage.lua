@@ -35,15 +35,23 @@ for i = 1, n do
     end
   elseif limit and period then
     if kind == 'w' then
-      local stamps = redis.call('LRANGE', state, 0, limit - 1)
-      local count = 0
-      for _, stamp in ipairs(stamps) do
-        if tonumber(stamp) > now - period then count = count + 1 end
+      -- The grants still in the window come first: a binary search finds how many without
+      -- reading them all (a window may hold as many as its limit).
+      local function in_window(at)
+        local stamp = redis.call('LINDEX', state, at)
+        return stamp and tonumber(stamp) > now - period and tonumber(stamp)
       end
-      used = tostring(count)
-      if count >= limit then
-        free_in = math.max(0, math.ceil(tonumber(stamps[limit]) + period - now))
+      local last = in_window(limit - 1)
+      if last then
+        used = tostring(limit)
+        free_in = math.max(0, math.ceil(last + period - now))
       else
+        local low, high = 0, math.min(limit - 1, redis.call('LLEN', state))
+        while low < high do
+          local middle = math.floor((low + high) / 2)
+          if in_window(middle) then low = middle + 1 else high = middle end
+        end
+        used = tostring(low)
         free_in = 0
       end
     elseif kind == 'b' then
@@ -54,15 +62,13 @@ for i = 1, n do
       used = tostring(count)
       if count >= limit then free_in = (bucket + 1) * period - now else free_in = 0 end
     elseif kind == 'g' then
-      local interval = period / limit
-      local tat = tonumber(redis.call('GET', state) or now) or now
-      if tat < now then tat = now end
-      used = string.format('%.3f', (tat - now) / interval)
-      local next_tat = tat + interval
-      if next_tat - now <= period then
+      local level = hl_level(state, now)
+      used = string.format('%.3f', level * limit / (period * 1000))
+      level = level + hl_drain(limit, period, 1)
+      if level < hl_room(limit, period) then
         free_in = 0
       else
-        free_in = math.ceil(next_tat - period - now)
+        free_in = math.ceil(level / 1000 - period)
       end
     end
   end

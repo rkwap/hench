@@ -8,8 +8,9 @@
 -- KEYS: [1..6] the batch (hash, pending, failed, dead, kids, commits), [7] batches, [8]
 --       batch-events, [9] the batch counters of the minute.
 -- ARGV: [1] bid.
--- Returns {first cancel (1/0), dispatch needed (1/0), the bids of its children...} (the caller
--- cancels each child the same way), or an error reply NOBATCH <bid>, SUCCEEDED <bid>.
+-- Returns {first cancel (1/0), dispatch needed (1/0), {the bids of its children}} (the caller
+-- cancels each child the same way; a list of its own, since unpack fails beyond some 8 000
+-- values), or an error reply NOBATCH <bid>, SUCCEEDED <bid>.
 
 local bid = ARGV[1]
 local now = h_now_ms()
@@ -23,4 +24,4 @@ hb_finish_cancelled({KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6]}, KEYS
 if first == 1 then pcall(hb_count, KEYS[9], 'cancelled', 1) end
 hb_count_events(KEYS[9], fired)
 local undispatched = redis.call('ZSCORE', KEYS[8], bid) and 1 or 0
-return {first, undispatched, unpack(redis.call('SMEMBERS', KEYS[5]))}
+return {first, undispatched, redis.call('SMEMBERS', KEYS[5])}

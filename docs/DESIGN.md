@@ -55,10 +55,11 @@ dev-dependency enables it; from the published crate, `cargo test --features test
 checks of the repository itself (`tests/spec_parity.rs`, which reads the macro crate's sources,
 and `tests/readme.rs`) are left out of the package, and `ci/check-package.sh` builds every
 target of the packaged `hench`, `hench-web` and `hench-server` from their `.crate` files and
-runs the doc tests of the README and of the guide from the packaged `hench-server` (CI's
-`package` job). `crates/hench-server/README.md` is a symbolic link to the repository's README,
-and `crates/hench-server/guide` one to `docs/guide`, which the package carries as files, so
-`ReadmeDoctests` and `guide_doctests` include them in the repository and in the package alike.
+runs the doc tests of the README and of the guide from the packaged `hench-server` (a step of
+the release gate, `docs/RELEASING.md`). `crates/hench-server/README.md` is a symbolic link to
+the repository's README, and `crates/hench-server/guide` one to `docs/guide`, which the package
+carries as files, so `ReadmeDoctests` and `guide_doctests` include them in the repository and
+in the package alike.
 The README is an overview (crates.io shows it, so its links are absolute and pinned to the
 release's tag); the guide (`docs/guide`, a page per topic) holds the details, and
 `tests/readme.rs` checks that every page with an example is a doc test and that the documents'
@@ -408,7 +409,8 @@ testing mode).
   `default_job_options` {queue: "default", retry: true}), validate (Sidekiq's
   `JobUtil#validate` rules; `at` must be finite and no later than 9999-12-31T23:59:59Z,
   253402300799 — `client::MAX_AT`, round 3: a unique push at 1e20 left a lock with no expiry,
-  and pages showing such times panicked; a `spread_interval` must end before then too), run
+  and pages showing such times panicked; a `spread_interval` must end before then too; an
+  argument may nest arrays and objects 125 levels deep, the most `serde_json` reads back), run
   client middleware (it may mutate or halt → `None`), then
   `raw_push`: scheduled (`at` set and in the future) → `ZADD schedule`; otherwise one
   MULTI with `SADD queues` + `LPUSH queue:<q>` (sets `enqueued_at`). `at` ≤ now ⇒ immediate.
@@ -440,9 +442,12 @@ Implementation notes (spine):
 - `push_bulk`: an explicit `jid` is honored for a single job (Sidekiq silently replaces it);
   setting the template's `at` is an error (use `BulkPush::at*`); `batch_size` 0 is an error.
 - Failover retry lives in `RedisPool::with_retry`: `READONLY`/`NOREPLICAS`/`UNBLOCKED` are
-  detected structurally (also inside an aborted `MULTI`), replace the shared connection and
+  detected structurally (also inside an aborted `MULTI`, and in the text with which Redis 6.2
+  reports an error raised inside a script, whose own code is `ERR`: `redis::has_code`, used
+  wherever hench looks at a code), replace the shared connection and
   retry once; dropped/refused connections retry once on the auto-reconnecting connection;
-  timeouts are never retried (the command may have run).
+  timeouts are never retried (the command may have run), but replace the shared connection
+  too (§5).
 - Raw `push` applies only `default_job_options` (as Sidekiq does for string classes); typed
   pushes apply `Job::options()` too. `default_job_options(opts)` (builder, `Testing`,
   `Client::with_default_job_options`) merges `opts` over the current defaults, like Sidekiq's
@@ -557,10 +562,18 @@ Spine details:
   `blocking_conn(block)` opens a dedicated `ConnectionManager` whose response timeout is
   `block + max(response_timeout, 1 s)`; `reconnect()`; `with_retry(..)`; `ping()`;
   `RedisPool::detached()` backs fake/inline clients (every connection request fails).
+  An error that would last on the shared connection replaces it: a failover, a timeout (the
+  other end may be gone without a word, or hung, and redis-rs keeps the connection for as long
+  as the kernel does; Sidekiq closes its socket too) and a refused password (which redis-rs
+  never tries again). Connections carry a generation, so operations that fail together replace
+  them once. This lives in the crate-internal `run_once(..)`, which `with_retry` and everything
+  sent only once go through; the pool does not see the errors of commands sent on `conn()`.
   `RedisConfig` defaults: connection and response timeouts 3 s (Sidekiq's), 6 reconnection
   attempts with 100 ms–2 s exponential backoff. Every TCP connection (to a server, a sentinel
   or the primary a sentinel names) has `TCP_NODELAY` on: redis-rs leaves it off, and Nagle's
-  algorithm on a shared multiplexed connection holds commands back by up to a round trip. `from_config` (and so `build`) logs the URL
+  algorithm on a shared multiplexed connection holds commands back by up to a round trip; and
+  TCP keep-alive probes after 60 s without traffic, so that NATs and load balancers do not
+  forget idle connections. `from_config` (and so `build`) logs the URL
   (redacted) and where it came from (`REDIS_URL`, the variable `REDIS_PROVIDER` names, or the
   default) at info level, like Sidekiq, then connects with attempts of its own: retried while
   Redis is unreachable or not ready (`LOADING`, ...), but failing at once on errors no retry
@@ -583,16 +596,16 @@ Spine details:
   (`SENTINEL GET-MASTER-ADDR-BY-NAME`, with the configured timeouts) until one names a server
   whose `ROLE` is `master`, and remembers it. Shared connections are opened to the known
   primary; `reconnect()` (after `READONLY`, ...) forgets it, and behind Sentinel `with_retry`
-  also asks again after a dropped or refused connection; every dedicated connection
+  also asks again after a timeout or a dropped or refused connection; every dedicated connection
   (`blocking_conn`: fetchers, the liveness thread) asks afresh, since one is opened after an
   error. A lookup that finds a new address drops the shared connections. Lookups run one at a
-  time and callers waiting for one take its result. No sentinel knowing the service fails at
-  once (`MasterNameNotFoundBySentinel`); a sentinel naming a server that is not a primary (a
-  failover under way) or no sentinel answering is transient. `RedisConfig::connection_info`
-  refuses Sentinel URLs (they name no single server), and `rediss+sentinel://` (or a
-  `TlsConfig` with a Sentinel URL) is refused: TLS through Sentinel is not supported yet. As
-  with any Sentinel client, jobs pushed to the old primary between the promotion and its
-  demotion are lost when it resynchronizes from the new one.
+  time and callers waiting for one take its result, a failure included. No sentinel knowing the
+  service fails at once (`MasterNameNotFoundBySentinel`); a sentinel naming a server that is not
+  a primary (a failover under way) or no sentinel answering is transient.
+  `RedisConfig::connection_info` refuses Sentinel URLs (they name no single server), and
+  `rediss+sentinel://` (or a `TlsConfig` with a Sentinel URL) is refused: TLS through Sentinel
+  is not supported yet. As with any Sentinel client, jobs pushed to the old primary between the
+  promotion and its demotion are lost when it resynchronizes from the new one.
 - `Hench::start` / `run` / `run_until` are implemented in `launcher.rs` (engine lane) as an
   `impl Hench` block; `Hench`'s fields are `pub(crate)`.
 
@@ -760,7 +773,7 @@ Spine details:
   the process is stopping is requeued instead (no retry, no error report) — the equivalent
   of Sidekiq's "exception caused by Shutdown". A job failing with class `hench::Interrupted`
   (`JobError::interrupted`, returned by iterable jobs that saved their cursor) is pushed back
-  to the *end* of its queue: the job as fetched goes through `Client::prepare_push` (client
+  to the *end* of its queue: the job as fetched goes through `Client::prepare_repush` (client
   middleware runs; jid and `created_at` kept, `enqueued_at` refreshed), then
   `Fetcher::push_back` writes it and acknowledges the fetched copy — for reliable fetch in one
   script (`LPOS` check, `SADD queues` + `LPUSH` or `ZADD schedule` if middleware scheduled it,
@@ -814,7 +827,7 @@ Spine details:
   `enqueued_at` is refreshed, `created_at` kept). A job never leaves Redis before it is written
   elsewhere: a script *leases* the earliest member with score ≤ now (`ZADD XX` of its score to
   now + 60 s, so that no other scheduler takes it meanwhile) and returns it with its original
-  score; then `Client::prepare_push` (normalization and client middleware, under
+  score; then `Client::prepare_repush` (normalization and client middleware, under
   `catch_unwind`: a panic is a rejected push) and one script, the API's `MOVE_OUT` (§7), that
   pushes the job to its queue (or the schedule, if middleware scheduled it) and only then
   `ZREM`s it, provided it is still in the set (so a script repeated after a dropped connection,
@@ -846,7 +859,8 @@ Spine details:
   that died until they are pruned) × `average_scheduled_poll_interval`. Errors are reported
   like fetch errors (`could not enqueue scheduled jobs`). Initial wait
   `initial_scheduler_wait` (skipped when `poll_interval_average` is set) + rand ×
-  `initial_scheduler_jitter`, then before every poll prune dead processes (`process_cleanup`
+  `initial_scheduler_jitter`, then before every regular poll (not at the wake-ups of parked jobs,
+  §9j) prune dead processes (`process_cleanup`
   lock: `SET NX EX 60`, so the cluster does the work once a minute; `SSCAN processes`, remove
   members without an `info` field — the same function as `api::ProcessSet::cleanup`). It used
   to prune once at start, so processes that died while others started (a crash loop) stayed
@@ -897,20 +911,19 @@ Spine details:
 - **Counter flushes** (`flush.rs`, crate-internal, shared by the stats and the metrics
   tracker): counts added to Redis by a heartbeat must be counted once although a reply that
   timed out does not mean the write was dropped (Redis runs the requests it received; a
-  stalled server — a long script, a fork, a paused VM — runs them when it continues; redis-rs
-  keeps the connection after a timeout). Each `Flusher` (one per `Stats`, one per metrics
-  `Tracker`) numbers its batches (1, 2, ...) and keeps the batch being written until Redis
-  confirms it; the next flush sends it again, unchanged (same keys, so metrics stay in the
-  minute of their first attempt), before taking new counts, which accumulate meanwhile. A
-  script applies a batch only if its number is above the one stored in the flusher's guard
-  (`flush:<id>`, random id; `SET … EX` 1 day in the same script) and returns -1 otherwise, so
-  every attempt after the first one applied is a no-op, including an old attempt run late
-  (batches are sent one at a time, in order). The guard is written first: under `OOM` or on a
-  read-only replica the script fails before counting anything. The writes run with `pcall`, so
-  a key of the wrong type loses only its own write (logged, not retried). A batch unconfirmed
-  for 12 hours is given up (logged): its guard (a day) outlives every attempt by hours. Sidekiq
-  drops counts whose flush failed; hench's earlier "merge back and resend" counted a timed-out
-  flush once per heartbeat of the stall.
+  stalled server — a long script, a fork, a paused VM — runs them when it continues). Each
+  `Flusher` (one per `Stats`, one per metrics `Tracker`) numbers its batches (1, 2, ...) and
+  keeps the batch being written until Redis confirms it; the next flush sends it again,
+  unchanged (same keys, so metrics stay in the minute of their first attempt), before taking new
+  counts, which accumulate meanwhile. A script applies a batch only if its number is above the
+  one stored in the flusher's guard (`flush:<id>`, random id; `SET … EX` 1 day in the same
+  script) and returns -1 otherwise, so every attempt after the first one applied is a no-op,
+  including an old attempt run late (batches are sent one at a time, in order). The guard is
+  written first: under `OOM` or on a read-only replica the script fails before counting
+  anything. The writes run with `pcall`, so a key of the wrong type loses only its own write
+  (logged, not retried). A batch unconfirmed for 12 hours is given up (logged): its guard (a
+  day) outlives every attempt by hours. Sidekiq drops counts whose flush failed; hench's earlier
+  "merge back and resend" counted a timed-out flush once per heartbeat of the stall.
 - **Launcher API**: `Launcher` (Clone, `#[must_use]`; dropping it does not stop the
   process): `identity()`, `quiet()`, `stop()` (returns once stopped; idempotent), `wait()`
   (until stopped for any reason, e.g. a remote `TERM`), `is_quiet()`, `is_stopping()`,
@@ -1108,7 +1121,9 @@ Implementation (api lane):
 - Deviations from Sidekiq, for safety:
   - Moves are atomic. `add_to_queue`/`retry`/`retry_all` parse the job (unparseable → error,
     job kept), drop any `at`, run the client's normalization and middleware through
-    `Client::prepare_push` (a crate-internal spine helper: `push` without delivery), then one
+    `Client::prepare_repush` (a crate-internal spine helper: `push` without delivery, for a job
+    already stored: the default job options fill its unset fields, except `unique` and
+    `throttle`, settled when it was first pushed), then one
     Lua script checks the member is still in the set, `LPUSH`es the job (encoded as `raw_push`
     does: `enqueued_at` set; or `ZADD schedule` without `at`/`enqueued_at` if middleware
     scheduled it) with `SADD queues`, and only then `ZREM`s it. Writes that can fail (OOM)
@@ -1138,7 +1153,7 @@ Implementation (api lane):
     moved or was deleted). Idempotent commands keep the retry (a remote signal may be
     delivered twice after a dropped connection, which is harmless). Redis being unavailable is
     recognized by error kind and code, including the errors inside an aborted transaction or
-    a pipeline. `Client::push` and `Client::prepare_push` share one middleware-and-revalidate
+    a pipeline. `Client::push` and `Client::prepare_repush` share one middleware-and-revalidate
     step (`run_middleware`), and `redis_push` and the move scripts share one encoding
     (`client::Stored`: scheduled without `at`/`enqueued_at`, or queued with `enqueued_at`).
   - `entries()` offsets pages by the removals of the entries it yielded only (a private
@@ -1174,7 +1189,7 @@ Implementation (api lane):
     `queue_summaries` lists the queues of `queues` plus every paused queue (an emptied or
     never-used queue stays listed, with size 0, while it is paused, so that it can be resumed;
     `Stats::queues`, like Sidekiq's, lists `queues` alone).
-  - `ProcessSet::cleanup` and the workers' scheduler (before every poll) share one
+  - `ProcessSet::cleanup` and the workers' scheduler (before every regular poll) share one
     implementation (`api::cleanup_processes`: the `process_cleanup` lock `SET NX EX 60` sent
     once, then `SSCAN processes`, pipelined `HGET <identity> info`, `SREM` of the members
     without one). `Stats::processes_size` counts the live members (those whose heartbeat has
@@ -1186,17 +1201,19 @@ Implementation (api lane):
 
 Removals: every single-job delete and kill (`JobSet::delete_by_value` and what calls it,
 `SortedEntry::kill`, `DeadSet::kill`/`kill_with_error`, `JobRecord::delete`) first counts a
-batch member as dead (`batch::api::before_removal`, reasons `deleted`/`killed`), then removes
-the job with the unique module's script when the job holds a lock (`unique::api::delete_from_set`,
-`delete_from_queue`, `kill_from_set`, each `None` when it has nothing to do), then dispatches the
-batch events (`batch::api::after_removal`). Jobs that are neither members nor unique are not even
-parsed (`api::featured_job`). `kill_all` accounts each chunk right after `MOVE_LOWEST` moved it
-(the move chooses the chunk), releases the chunk's locks (`unique::api::release_many`), then
-dispatches. `Queue::clear` and `JobSet::clear` touch neither. The feature factories
-(`Api::unique_locks`, `periodic`, `batches`, `limits`) and the `JobRecord` accessors
-(`unique`, `periodic`, `batch_callback`, `limited`, `throttle`) come with the features
-(`api/<feature>.rs`); `api::events` reads the per-minute counters (minute periods up to 8 h,
-`Error::Config` beyond).
+batch member as dead (`batch::api::before_removal`, reasons `deleted`/`killed`; a member that is
+no longer in its queue or set is left alone, and the call answers `false`), then removes the job
+with the unique module's script when the job holds a lock (`unique::api::delete_from_set`,
+`delete_from_queue`, `kill_from_set`, each `None` when it has nothing to do; `DeadSet::kill` and
+`kill_with_error`, which remove nothing, release the lock with `release_many` once the job is in
+the morgue), then dispatches the batch events (`batch::api::after_removal`). Jobs that are
+neither members nor unique are not even parsed (`api::featured_job`). `kill_all` accounts each
+chunk right after `MOVE_LOWEST` moved it (the move chooses the chunk), releases the chunk's
+locks (`unique::api::release_many`), then dispatches. `Queue::clear` and `JobSet::clear` touch
+neither. The feature factories (`Api::unique_locks`, `periodic`, `batches`, `limits`) and the
+`JobRecord` accessors (`unique`, `periodic`, `batch_callback`, `limited`, `throttle`) come with
+the features (`api/<feature>.rs`); `api::events` reads the per-minute counters (minute periods
+up to 8 h, `Error::Config` beyond).
 
 ## 8. Testing support
 
@@ -1233,11 +1250,12 @@ dispatches. `Queue::clear` and `JobSet::clear` touch neither. The feature factor
   `Client::inline(registry)` runs exactly `registry`. An explicit registration also shadows a
   name the inventory has twice (otherwise an error, as in workers). The registry is built when
   the first job runs (most fake clients, e.g. the one behind `perform_inline`, never run one); problems
-  (duplicate inventory names) surface then as `Error::Config`.
+  (duplicate inventory names) surface then as `Error::Config`. `.fake()`/`.inline()` also build one
+  at creation, only to read the throttles the jobs define.
 - An interrupted job (`JobError::interrupted`, from an iterable job) is pushed again through the
   testing client, as a worker would push it back: a fake client captures it at the end of its
   queue (`drain` goes on and finishes it), an inline client runs it again at once — in a loop
-  in the execution that was interrupted (after `Client::prepare_push`, so client middleware
+  in the execution that was interrupted (after `Client::prepare_repush`, so client middleware
   runs, and with a fresh `enqueued_at`), not through a nested push, so hundreds of
   interruptions do not grow the stack. (Jobs a running job pushes to an inline client still run
   nested, as in Sidekiq: a chain of a few dozen can overflow a 2 MiB test thread in debug
@@ -1373,9 +1391,9 @@ and the message), so a `retry: false` batch member's failure summary names its e
   enqueued, retries, scheduled, dead). Dashboard: a live SVG chart of the jobs processed and
   failed between two polls of `/stats` (60 points; interval slider 1–60 s, the range the
   server accepts, so it always shows the interval in use, remembered in `localStorage`; paused
-  while the tab is hidden; a status line with the latest numbers for screen readers that is
-  not a live region — routine polls are not announced — and a polite live region that
-  announces a refresh starting to fail, once per failure), the daily
+  while the tab is hidden, and no point for the time hidden or failing; a status line with the
+  latest numbers for screen readers that is not a live region — routine polls are not announced —
+  and a polite live region that announces a refresh starting to fail, once per failure), the daily
   history chart (1 week / 1 month / 3 months / 6 months, oldest first, with a table view),
   and the Redis panel (store name — Redis, Valkey or Dragonfly — version, uptime, connections,
   used and peak memory; "not available" when `INFO` is refused). Busy: status figures
@@ -1391,11 +1409,12 @@ and the message), so a `retry: false` batch member's failure summary names its e
   any other. Queue: newest or oldest first with positions (the place in line: 1 is the next to
   run, also in filtered lists), pager, Delete per job. Retries/scheduled/morgue: soonest first
   (dead jobs: latest first), checkboxes (select all, shift-click ranges, buttons disabled until
-  something is selected), bulk actions, and all-jobs actions whose confirmations name the whole
-  set and its size (`Delete all 340 dead jobs?`) — not offered in filtered lists, where they
-  would not act on the matches only (select the matches instead). A page past the end of a list
-  that is not empty (its last rows were just removed) shows the last page instead of an empty
-  one. Detail pages show every
+  something is selected; `autocomplete="off"`, as browsers restore ticks by position after Back,
+  on other rows when the list changed), bulk actions, and all-jobs actions whose confirmations
+  name the whole set and its size (`Delete all 340 dead jobs?`) — not offered in filtered lists,
+  where they would not act on the matches only (select the matches instead). A page past the end
+  of a list that is not empty (its last rows were just removed) shows the last page instead of an
+  empty one. Detail pages show every
   field (full arguments pretty-printed, extras, retry and error fields, decoded backtrace, raw
   JSON). Lists cut arguments at 120 characters (expandable to 10 000); detail pages show them
   whole. Times are relative ("3 minutes ago", the wording of `Intl.RelativeTimeFormat`) with
@@ -1404,8 +1423,10 @@ and the message), so a `retry: false` batch member's failure summary names its e
   microseconds, an absurd retry delay) show their relative wording with `Unix time N` as the
   absolute time and no `datetime` attribute, instead of failing the page. List pages have a
   "Live" switch (remembered) that re-fetches the page every poll interval and swaps the
-  content, skipped while the viewer has a selection, an open detail or the keyboard focus on
-  anything in the content (a field, a link, a button: the swap would destroy it).
+  content (wide tables stay scrolled where they were), skipped while the viewer has ticked rows,
+  selected text, an open detail or the keyboard focus on anything in the content (a field, a
+  link, a button: the swap would destroy it). A refresh that fails shows on the switch (its
+  color and title, and a text for screen readers) until one succeeds.
 - **Metrics pages** (`hench::metrics::Query`). `/metrics`: the period selector (segmented
   links) and the class filter (case-insensitive substring) in one row; a summary (`N job
   classes ran in the last hour.`); a line chart of the execution time (seconds) of each class
@@ -1426,11 +1447,12 @@ and the message), so a `retry: false` batch member's failure summary names its e
   distribution; per minute: executions, failures, seconds, median, 95th percentile), the
   deploy list; `No execution of “X” was recorded in the last hour.` when the class did not
   run. Neither page has the "Live" switch (Sidekiq's metrics pages are not pollable either);
-  pages of the last hour re-fetch their content every 60 s in place (keeping the charted
-  classes), skipped while the tab is hidden or the viewer is busy with the content (a table
-  view open, or the keyboard focus on something in it: a field, a link, a chart explored with
-  the arrow keys). The overview's table view follows the ticked classes (`metrics.js` rebuilds
-  it from the chart's data; rows are the buckets where a charted class took time).
+  pages of the last hour re-fetch their content every 60 s in place (keeping the charted classes
+  and their colors, wide tables scrolled where they were), skipped while the tab is hidden or the
+  viewer is busy with the content (a table view open, selected text, or the keyboard focus on
+  something in it: a field, a link, a chart explored with the arrow keys). The overview's table
+  view follows the ticked classes (`metrics.js` rebuilds it from the chart's data; rows are the
+  buckets where a charted class took time).
 - **Iterable jobs.** The busy page (running jobs) and the retries list show the progress of
   iterable jobs under the time or error (`cursor {"offset":500} · 7 executions · 12.346 s`,
   cursors cut at 100 characters, a `cancelled` chip), from one
@@ -1445,10 +1467,12 @@ and the message), so a `retry: false` batch member's failure summary names its e
   the list's order. The summary says what was searched: `3 jobs matching “x”.`, `Showing the
   first 500 jobs matching “x”.`, or `N jobs matching “x” in the first 50,000 of 120,000 jobs;
   the others were not searched.` (with `None of the jobs searched match this filter.` instead
-  of `No jobs match this filter.`).
+  of `No jobs match this filter.`). On every list the filter form and its Clear link keep the
+  order, the page size and the Batches tab's state.
 - **Actions** answer `303 See Other` back to the list (with the referring page's `page`,
-  `count`, `direction`, `substr` and `only` when the form was sent from that same list on the
-  same host; nothing else from the referer is used) and leave a one-shot notice: the
+  `count`, `direction`, `substr`, `only`, `sort` and `state`, encoded again, when its path is that
+  same list's; nothing else from the referer is used: its host is not compared, as a proxy may have
+  rewritten `Host`) and leave a one-shot notice: the
   `hench_flash` cookie (60 s, `HttpOnly`, `SameSite=Strict`) holds a code
   (`kind.count.failed.subject`, never free text); the next page shows it and clears it. Bulk
   actions count what was done and what failed (logged); missing entries are skipped.
@@ -1538,35 +1562,43 @@ and the message), so a `retry: false` batch member's failure summary names its e
   `REDIS_PROVIDER`, `REDIS_URL`, `redis://127.0.0.1:6379`). One-shot commands connect with a
   single reconnection attempt so an unreachable Redis fails fast with "cannot reach Redis at
   <redacted URL>"; errors print `hench: <error>` and exit 1 (usage errors: clap, exit 2).
+  Output that cannot be written is an error too, except to a reader that stopped early
+  (`hench queues | head -1`), which exits 0.
   Logs go to standard error (`HENCH_LOG`, else `RUST_LOG`; default `info` for `web`, `warn`
   otherwise); command output goes to standard output.
 - `hench web [--bind 127.0.0.1:7420] [--username U --password P] [--read-only] [--prefix
   /path] [--api] [--allowed-host HOST].. [--title T] [--poll-interval 5s] [--max-connections
   512]` (env `HENCH_WEB_BIND`, `HENCH_WEB_USERNAME`, `HENCH_WEB_PASSWORD`,
   `HENCH_WEB_READ_ONLY`, `HENCH_WEB_PREFIX`, `HENCH_WEB_API`, `HENCH_WEB_ALLOWED_HOSTS`
-  comma-separated, `HENCH_WEB_MAX_CONNECTIONS`): the dashboard at the prefix (mounted with
-  `nest_service`, so `<prefix>/` is the home page too; `/` redirects to it; `/healthz` is
-  refused as a prefix), the JSON API at `<prefix>/api/v1` with `--api`, `GET /healthz` (also
-  `<prefix>/healthz`; unauthenticated, whatever the host name; `PING` within 1 s: 200 `ok`,
-  else 503). Basic authentication covers the dashboard and the API (401 with a
+  comma-separated, blank entries left out but not all of them, `HENCH_WEB_MAX_CONNECTIONS`; the
+  switches take `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`/nothing, any other word is an
+  error): the dashboard at the prefix (mounted with `nest_service`, so `<prefix>/` is the home
+  page too; `/` redirects to it; `/healthz` and paths with a `.` or `..` segment, which browsers
+  resolve, are refused as a prefix), the JSON API at `<prefix>/api/v1` with `--api`, `GET
+  /healthz` (also `<prefix>/healthz`; unauthenticated, whatever the host name; `PING` within 1
+  s: 200 `ok`, else 503). Basic authentication covers the dashboard and the API (401 with a
   `WWW-Authenticate` challenge): credentials are reduced to 128-bit keyed (SipHash, random keys
   per process) digests and compared in constant time, never stored in the clear. The server
   refuses to start with `--api` on a non-loopback address without credentials, and warns when
-  the dashboard alone is exposed that way; a username needs a password. **Host names** (DNS
-  rebinding: a page on a host name its author re-points at `127.0.0.1` passes every same-origin
-  check, since its `Origin` is the `Host` it sends): without credentials the dashboard and the
-  API answer only requests whose `Host` (else the URI's authority; none: HTTP/1.0, served) is
-  `localhost`, `*.localhost` or an IP address — names nobody can re-point — or an
-  `--allowed-host` value (an exact name, `.example.com` for a domain and its subdomains, `*` for
-  any; case-insensitive, any port); others get a plain-text 403 naming the option. With
-  credentials every name is served unless `--allowed-host` lists some (a rebound page has no
-  credentials for its own origin). The check is the dashboard's (`hench_web::AllowedHosts` and
-  `require_host`, applied outside the credentials, so a refused name gets no challenge). Redis
-  is contacted lazily: the server listens at once (its first `PING` runs in the background), and
-  its connection makes one reconnection attempt per command (like the one-shot commands), so
-  pages and health checks fail within moments while Redis is down instead of waiting through the
-  workers' six attempts. Every request is logged (method, path, status, milliseconds; assets and
-  health checks at debug).
+  the dashboard alone is exposed that way; a username needs a password and holds no `:` (Basic
+  authentication could not carry it). **Host names** (DNS rebinding: a page on a host name its
+  author re-points at `127.0.0.1` passes every same-origin check, since its `Origin` is the
+  `Host` it sends): without credentials the dashboard and the API answer only requests whose
+  `Host` (else the URI's authority; none: HTTP/1.0, served) is `localhost`, `*.localhost` or an
+  IP address — names nobody can re-point — or an `--allowed-host` value (an exact name,
+  `.example.com` for a domain and its subdomains, `*` for any; case-insensitive, any port);
+  others get a plain-text 403 naming the option. With credentials every name is served unless
+  `--allowed-host` lists some (a rebound page has no credentials for its own origin). The check
+  is the dashboard's (`hench_web::AllowedHosts` and `require_host`, applied outside the
+  credentials, so a refused name gets no challenge). Redis is contacted lazily: the server
+  listens at once (its first `PING` runs in the background), and its connection makes one
+  reconnection attempt per command (like the one-shot commands), so pages and health checks fail
+  within moments while Redis is down instead of waiting through the workers' six attempts. The
+  server never trims the dead set (`server::manager`: no morgue limits): it does not know the
+  workers' `dead_max_jobs` and `dead_timeout`, and a kill from the dashboard would delete the
+  dead jobs beyond the library's defaults; the workers trim with their own limits at their next
+  dead job. Every request is logged (method, path, status, milliseconds; assets and health
+  checks at debug).
 - **Connections** (`hench_server::connections`; `axum::serve` gives hyper no timer, so no
   request-head timeout, and limits neither connections nor the shutdown: a thousand clients
   sending half a request head each exhausted the file descriptors, and one of them kept a
@@ -1601,8 +1633,10 @@ and the message), so a `retry: false` batch member's failure summary names its e
   `{"error": "..."}`, every one: a path parameter that is not UTF-8 once percent-decoded is a
   400, a path the API does not serve a 404 and a method a route does not take a 405 (with
   `Allow`), all in JSON (the API is mounted with `nest_service` and has its own fallbacks,
-  so no path under `/api/v1` reaches the dashboard's HTML pages). The server knows no job
-  types: without `queue` a job goes to `default` with the default options, whatever its job
+  so no path under `/api/v1` reaches the dashboard's HTML pages), and so are the refusals that
+  come before the API's router: 401 without the credentials, 408 and 413 for the body, 400 for
+  one that cannot be read. Only the 403 for a foreign host name is plain text. The server knows
+  no job types: without `queue` a job goes to `default` with the default options, whatever its job
   type declares (Sidekiq's raw `Client.push`).
 - `hench stats [all|version|overview|processes|queues|metrics|periodic|batches|limits|locks]
   [--json]` (the features' sections below), `hench processes [--json]`,
@@ -1615,13 +1649,14 @@ and the message), so a `retry: false` batch member's failure summary names its e
   name left-aligned, numbers right-aligned, two-space gutters, paused queues marked); the
   metrics of the last hour (`---- Metrics (last hour) ----`: the ten classes with the most
   execution time, `CLASS EXECUTIONS FAILED TIME (S) AVG (MS)`, or `No job ran in the last
-  hour.`). `--json` prints the same data (`metrics`: `[{class, executions, failed, seconds,
-  average_ms}]`; `processes`: the objects of the JSON API's `GET /processes`, whose `queues`
-  are names: the text's per-capsule groups exist only in the text). Names from Redis (queues,
-  classes, identities, tags, labels, versions) are
-  printed with their control characters spelled out (`\n`, `\u{1b}`), so that no job can send
-  escape sequences or extra lines to the operator's terminal; process times the calendar
-  cannot show are `unknown` (`null` in JSON).
+  hour.`). `--json` prints the same data (`periodic`, `batches`, `limits` and `locks`, for the
+  features that have data: what their own sections print; `metrics`: `[{class, executions,
+  failed, seconds, average_ms}]`; `processes`: the objects of the JSON API's `GET /processes`,
+  whose `queues` are names: the text's per-capsule groups exist only in the text). Names from
+  Redis (queues, classes, identities, tags, labels, versions) are printed with their control
+  characters spelled out (`\n`, `\u{1b}`), so that no job can send escape sequences or extra
+  lines to the operator's terminal; process times the calendar cannot show are `unknown` (`null`
+  in JSON). A section reads only what it prints (`version` needs no Redis).
 - `hench quiet|stop <identity|all>`: sends `TSTP`/`TERM` through `api::Process`; `all` skips
   embedded processes (and says how many it left alone), an unknown identity is an error.
 - `hench enqueue <class> [--args JSON] [--queue Q] [--in 5m | --at RFC3339] [--retry
@@ -1630,7 +1665,9 @@ and the message), so a `retry: false` batch member's failure summary names its e
   or after the year 10000 are refused; prints the jid (or `{"jid", "at"}`). A raw push by class
   name: `hench` has no registry of the application's job types, so their declared queue and
   options do not apply (queue `default`, the default retries) unless `--queue`/`--retry` give
-  them; without `--queue` it warns on standard error. Its help says so.
+  them; without `--queue` it warns on standard error. Its help says so. A blank `--queue` and
+  control characters in the class or the queue are refused, as by `POST /jobs` (`hench periodic
+  add` too).
 - The binary links the `tls` feature by default (`rediss://`).
 
 ### The pro features in the dashboard, the server and the metrics
@@ -1661,14 +1698,16 @@ and the message), so a `retry: false` batch member's failure summary names its e
   NAME[:KEY]` (a dropped duplicate prints `duplicate of <holder>`, or `{"jid": null,
   "duplicate_of"}` with `--json`, and exits 0; `--on-conflict error` makes it a failure), and
   `POST /jobs` the fields `unique`, `throttle` and `throttle_key` (`201` pushed or replaced,
-  `200` with `duplicate_of` for a dropped duplicate, `409` for `on_conflict: "error"`).
+  `200` with `duplicate_of` for a dropped duplicate, `409` with `error` and `duplicate_of` for
+  `on_conflict: "error"`).
   `unique` is read strictly at the API (round 3, web-api-security-4): `false`, `null` or an
   object of `for`, `until`, `on_conflict`, `across_queues`, `key` and `digest` only, `until`
   one of `success`, `start`, `expired` (`422` otherwise); a stored job's `unique` stays
   lenient (a policy a newer version wrote reads as `success`), which at the API turned typos
   into other lock semantics (`"until": "expire"` held until success). The commands print the
-  values they read from Redis (jids, parents, classes, names) with control characters
-  spelled out, and times relative to now in both directions (`5 minutes ago`, `in 29 days`).
+  values they read from Redis (job, batch and lock ids, parents, classes, names), and every
+  error message, with control characters spelled out, and times relative to now in both
+  directions (`5 minutes ago`, `in 29 days`).
   `hench periodic next` answers without connecting to Redis.
 
 ## 9a. Module ownership (spine and lanes)
@@ -1839,8 +1878,9 @@ headings below and its STATUS lines under its section.
   `sidekiq` binary too. Notifications: `READY=1` + `STATUS=processing jobs: B of C busy` once
   the process is registered and everything is spawned; `STATUS` on every beat (`quiet: …` /
   `stopping: …` variants) and on quiet; `STOPPING=1` + `STATUS=stopping: waiting up to Ns …`
-  when the shutdown starts. Under a watchdog a background task of its own sends `WATCHDOG=1`
-  every half watchdog timeout until the end of the shutdown, whatever the heartbeat is doing
+  when the shutdown starts. Under a watchdog a task of its own sends `WATCHDOG=1` every half
+  watchdog timeout until the end of the shutdown (after the last Redis cleanups and the `exit`
+  callbacks, which run once the background tasks have stopped), whatever the heartbeat is doing
   (a beat waits up to the Redis timeouts for each of its commands, and for the `beat`
   callbacks): keep-alives reflect that the runtime runs tasks, not that Redis answers; beats
   add `WATCHDOG=1` to their `STATUS`. Send failures are logged at debug level, never fatal.
@@ -1885,7 +1925,8 @@ headings below and its STATUS lines under its section.
   environment's section, is an error suggesting `[capsules.serial]` instead of a capsule
   silently missing).
 - `[capsules.default]` configures the default capsule, like the top-level `concurrency` and
-  `queues`: it is read into those two settings (winning over the top-level keys), so `-c`/`-q`
+  `queues`: it is read into those two settings (winning over the keys of its own level; the
+  environment section's keys win over a top-level `[capsules.default]`), so `-c`/`-q`
   override it like any setting of the file. `Settings::apply` applies `capsules` before the
   top-level settings, so they also win over a `default` entry added by hand. (Sidekiq applies
   `capsules.default` after the command line, which hench's precedence rule forbids.)
@@ -1948,7 +1989,8 @@ the scripts that write its outcome, never by middleware around them.
   `across_queues` removed, `on_conflict` stripped by `Stored::encode`); a supplied digest must be
   1–128 characters of `[A-Za-z0-9_-]`. Retries, requeues, the scheduler and API moves reuse it
   (they never take locks: Sidekiq Ent #2499; a job moved later keeps the lock it holds, and one
-  whose move client middleware stops is deleted, releasing it). Raw pushes never call
+  whose move client middleware stops is deleted, releasing it), and a job stored without
+  uniqueness stays without it, whatever the client's `default_job_options`. Raw pushes never call
   `Job::unique_key`.
 - **API.** `Unique { ttl, until, on_conflict, across_queues, key, digest }` (field-wise
   `merge`), `UniqueOption::{Disabled, Enabled}` (JSON `false` or object; the payload field is
@@ -1977,12 +2019,14 @@ the scripts that write its outcome, never by middleware around them.
   copy — is stored with `"unique": false`, so it waits and runs without a lock; the flag lives in
   the execution's state, shared by its context and the processor, nothing process-wide).
 - **Data model.** `unique:<digest>` HASH {`jid`, `class`, `queue`, `until`, `for` (s), `t` (lock
-  time), `at` (score while the holder waits in `schedule`), `m` (its member there, the job's
-  JSON: a debounce push finds it with one `ZSCORE`)} with `PEXPIRE` always;
+  time), `at` (the holder's score in `schedule`), `m` (its member there, the job's
+  JSON: a debounce push finds it with one `ZSCORE`)} with `PEXPIRE` always; `at` and `m` stay
+  once the holder left the schedule (moves never touch locks), until its next hold (a retry, a
+  push back) clears them or the lock ends;
   `unique-locks` ZSET (member digest, score expiry; trimmed 10 per push, by reads and
   `UniqueLocks::trim`); `u|YYYYMMDD|H:MM` HASH `<class>|d` duplicates, `|r` replaced, `|z`
-  lapses (8 h, under `pcall`). About 436 B per lock, plus the job's JSON while its holder waits
-  in the schedule.
+  lapses (8 h, under `pcall`). About 436 B per lock, plus the job's JSON for a holder that was
+  scheduled.
 - **Scripts** (`unique/lua/*.lua` after the prelude and the frozen `lib.lua`, §9k): `UNIQUE_PUSH`
   (chunks of 100; per job `{1}` pushed, `{2, jid}` already pushed, `{0, holder}` duplicate, `{3,
   old}` replaced, `{4, err}` pushed without lock, `{-1, err}` not pushed; trim last),
@@ -2018,12 +2062,14 @@ the scripts that write its outcome, never by middleware around them.
   stops (the job is deleted); `SortedEntry::reschedule` of a scheduled or retrying job holding
   its lock extends the lock to `for` beyond the new time (`RESCORE_UNIQUE`: never shortened,
   never taken back once lapsed, `at` recorded in the schedule so that a debounce push finds the
-  job); retries, moves to queues and `clear` leave locks alone (round 3: drops kept locks and
-  reschedules let them lapse before the job ran, unique-2 and unique-5).
+  job), and so does a move (the scheduler's or the API's) that client middleware postpones to a
+  later time; retries, moves to queues and `clear` leave locks alone (round 3: drops kept locks
+  and reschedules let them lapse before the job ran, unique-2 and unique-5).
 - **Testing.** Fake and inline clients enforce locks in a per-client `UniqueTable` (shared with
   clones and collecting clients), a Rust port of the scripts' decisions: duplicates `None`,
   `Start` released before `perform`, `Success`/`Start` released at success and at failure (no
-  retries in testing), `Expired` kept, interrupted jobs keep theirs, debounce replaces a
+  retries in testing), `Expired` kept, interrupted jobs keep theirs (released when client
+  middleware stops the push back) unless they gave it up, debounce replaces a
   captured scheduled job that is not a batch member (as in Redis, whatever shares its run time).
   `Testing::unique_jobs(bool)` (default on; `from_hench` copies the
   builder's switch); `Client::unique_holder::<J>`, `unique_holder_for`, `clear_unique_locks`. A
@@ -2049,7 +2095,8 @@ the scripts that write its outcome, never by middleware around them.
      always after it.
   3. `Replace` never replaces a batch member (its batch would wait for it forever).
   4. `release_unique_lock` makes the job's outcome skip its lock work (no lapse counted, no hold
-     on retry): the job gave its lock up. Round 3: the copy continuing the execution is stored
+     on retry), whether it held the lock or not (the call may be a resend after a lost reply):
+     the job gave its lock up. Round 3: the copy continuing the execution is stored
      without uniqueness (its retry used to count a lapse), the renewals skip the execution, and
      the flag is the execution's own (a process-wide map of jids leaked the notes of `Expired`
      jobs, scanned them under a mutex every unique outcome took, and could make a later job
@@ -2101,13 +2148,17 @@ Redis and fire the same way, from a leaderless poller in every worker.
   steps, names, `L`, `W`, `#`, `+`; POSIX day rule (day of month OR day of week when both are
   restricted); `@reboot`, `@every` and a year field are refused, and an expression must tick (an
   impossible date such as `0 0 30 2 *` is refused by checking the day and month fields against
-  29 years of dates, in milliseconds, before any search). Default zone UTC. DST follows Vixie
+  29 years of dates, in milliseconds, before any search; so is a field without a value). A
+  definition being written (code, file, upsert, `validate`) also refuses what `croner` lets
+  through: an empty list item (`5,`) and a name outside its field (`0 9 MON * *`); stored ones
+  an earlier version accepted keep ticking. Default zone UTC. DST follows Vixie
   cron: an expression is fixed-time when none of its seconds, minutes and hours fields starts
   with `*` (cronie's `MIN_STAR`/`HR_STAR`: single values, lists, ranges); a fixed-time tick in a
   skipped interval (of up to two hours) runs right after the gap, in a repeated interval once;
-  ticks of fields starting with `*` follow real time. `croner` applies those rules to single
-  values only: for lists and ranges the wrapper drops the second pass of a fold and adds the
-  instant after a gap in which a skipped wall clock time matches. Searches cross whole skipped
+  ticks of fields starting with `*` follow real time. The wrapper applies those rules itself to
+  `croner`'s results: it drops the second pass of a fold and adds the instant after a gap in
+  which a skipped wall clock time matches (`croner` has rules for single values only, which also
+  run a time of the hour before a gap a second time after it). Searches cross whole skipped
   days (Pacific/Apia 2011; a failed search is tried again only past the zone's transitions);
   backward searches are checked against the forward sequence. `Periodic::every(name, interval)` ticks at whole multiples of the interval since the
   epoch, shifted by `offset` (1 s to 100 years, offset below the interval).
@@ -2121,14 +2172,16 @@ Redis and fire the same way, from a leaderless poller in every worker.
   DST rules — or it was edited by hand) stands for the nearest tick within three hours: enqueued
   in that tick's place (the next one after it follows), not at all when that tick was handled
   already (`last_tick`; a `skipped` history entry), as a tick of its own when no tick is that
-  close; warned about once per definition.
+  close; warned about once per definition. An `All` backlog that starts at one starts at the tick
+  it stands for instead when that tick is due too (or at the next one when it was handled).
 - **Definitions** (`periodic/definition.rs`): `spec` (`{"v": 1, ...}`, versioned), `timing`
   key, `policy`, the canonical template JSON and a **digest**, SHA-256 base64url of the
   canonical `{"v", "spec", "policy", "job", "description"}`; a crontab's digest is SHA-256 of its
   sorted digests. Templates refuse what belongs to one push (`jid`, `at`, timestamps, retry
   state, errors, `bid`, `batch_callback`, `periodic`, `limited`, a supplied unique digest),
   `on_conflict` other than `drop`, and `unique` without `unique_for`; typed `Job::unique_key` and
-  `Job::throttle_key` are computed once (`Periodic::job::<J>`) and stored. Names: 1 to 200 bytes,
+  `Job::throttle_key` are computed once (`Periodic::job::<J>`) and stored, also when only the
+  defining client's `default_job_options` call for them. Names: 1 to 200 bytes,
   no control characters, no surrounding spaces, not `.` or `..` (dot segments in the dashboard's
   and the JSON API's URLs, round 3); descriptions up to 2 000 bytes; at most 10 000
   code schedules per process (`build` refuses more, duplicates and invalid definitions).
@@ -2168,7 +2221,8 @@ Redis and fire the same way, from a leaderless poller in every worker.
   poller. A paused or deleted schedule found in the due index leaves it through
   `PERIODIC_UNINDEX`, which checks and removes in one step. Redis outages go through
   `Engine::periodic_outage` (`could not
-  enqueue periodic jobs`); a panic restarts the loop after a second (`periodic poller crashed;
+  enqueue periodic jobs`), as do ticks that client middleware fails (one episode until the try
+  after the lease succeeds); a panic restarts the loop after a second (`periodic poller crashed;
   restarting it`); the loop stops with the engine. Logs: `enqueued periodic job` (info, debug
   under a minute), `periodic job enqueued late` (warn, > 60 s), `periodic ticks were missed`.
 - **Registration** (code schedules): at start, every process that defines schedules or sets
@@ -2189,7 +2243,8 @@ Redis and fire the same way, from a leaderless poller in every worker.
   table's keys (not its `on_conflict`: a schedule's ticks drop duplicates); arguments that do
   not fit the job type are refused.
 - **API.** `Api::periodic() -> PeriodicSet`: `size`, `summary(late_after)` (`PeriodicSummary`:
-  total, active, late, next due; indexes only), `page(n, size)` (by name), `entries()`, `get`,
+  total, active, late, next due; indexes only), `page(n, size)` (by name), `entries()` (by name;
+  removing schedules meanwhile skips no other), `get`,
   `history(name, n)`, `upsert(&Periodic) -> Upserted::{Created, Updated, Rescheduled,
   Unchanged}` (dynamic; a code schedule's name is refused; compare-and-set on the digest with
   back-off, then the last upsert wins), `remove` (dynamic only), `remove_any`, `pause`, `unpause`
@@ -2505,7 +2560,9 @@ over 128 bytes, empty or holding NUL stored as `#` + 22 characters of SHA-256, s
 computed from a job's arguments never fails its push; a throttle's
 second limit of one kind and scope is `<name>~2`, queue limits `@<queue>`). State
 `limit:<identity>` (ZSET token → lease end; LIST of grant times, newest first, at most `limit`
-entries; HASH `b`, `n`; STRING theoretical arrival time `%.3f`), counters
+entries; HASH `b`, `n`; STRING theoretical arrival time `%.3f`, costs rounded up to it, and the
+rounding of a full burst tolerated: a burst is never more than the bucket, and the whole of it
+unless its units are only a few µs apart), counters
 `limit-stats:<identity>` (HASH: `g` granted, `r` refused, `w`/`wms` grants that waited and
 their wait, `h`/`hms` releases and hold time, `hold` the decaying average hold time (each
 release weighs a fifth), `rc` reclaimed, `ov` overages, `restored`, `adj` cost corrections, `p`
@@ -2539,7 +2596,7 @@ cost / limit for the rate kinds; for concurrency the decaying average hold `hold
 the 24-hour average, else the caller's expected hold (a throttle's: this process's average for
 the throttle, else 25 ms doubled by each earlier parking of the job), at least 1 ms. The reply
 says whether the refusal gave a new place, kept the caller's or gave none. Refusals are counted
-only when a new place is given.
+unless the caller kept its place.
 
 **Limiters.** `Limiter::{concurrent, window, bucket, leaky, points, all, unlimited}`, `.key`,
 `.max_wait` (5 s), `.lease` (30 s), `.reschedules`, `.max_delay`, `.backoff`, `.spread`,
@@ -2547,11 +2604,14 @@ only when a new place is given.
 `usage`, `reset` on any `LimitTarget` (`RedisPool`, `Client`, `Hench`, `JobContext`, the
 in-memory `limit::testing::MemoryTarget`). Waits sleep to the slot (rate kinds: exactly with a
 line, each waiter has its own slot; without one a jitter of up to a tenth spreads callers told
-the same wait) or poll with local wake-ups (concurrency, 25-400 ms), end at `max_wait` or when
-the job is stopping. A refusal names the caller's place (`OverLimit::retry_after` leads there).
+the same wait) or poll with local wake-ups (concurrency: 25 ms doubling to 400 ms, but no longer
+than the slot's estimate or an eighth of the time waited so far, whichever is longer, so that the
+short holds of another process leave gaps a waiter finds), end at `max_wait` or when the job is
+stopping. A refusal names the caller's place (`OverLimit::retry_after` leads there).
 `Permit`: concurrency leases renewed every third of the lease by a task, given back on
-`release` or drop (spawned), `lost()` after a lease without renewal; `points_used` corrects a
-points cost.
+`release` or drop (spawned; also when the future of an `acquire` or a `release` is dropped before
+Redis answered), `lost()` as soon as a lease ended without renewal; `points_used` corrects a
+points cost (a refund is never resent: applied twice it would over-admit).
 
 **Over-limit reschedules.** An `OverLimit` returned by a job (or recognized by
 `over_limit_when`) reschedules the job *as fetched* through the processor's `PUSH_BACK`
@@ -2653,10 +2713,13 @@ Throttle and Limited rows on job pages). `hench limits
 8. Parked jobs come back at their slots: the process that parks a job (throttled at the gate,
    or rescheduled by a limiter's refusal) asks its own scheduler to poll when the job comes
    due (`scheduled::Wakeups`, at most 1,024 pending, a wake-up merged into one at most 20 ms
-   later). Without it, the parked jobs of a busy limit came back at the scheduler's next random
-   poll (with N processes, one every N × `average_scheduled_poll_interval` on average), in
-   bursts that the limit refused again but for a few: in the `pro` soak scenario a 3-slot
-   throttle drained its backlog at about one job a second instead of its capacity.
+   later). A wake-up only polls: the prune and the count of the processes (a command per process)
+   stay with the regular polls, whose times wake-ups do not move (a failed one brings the next
+   regular poll forward, to 5 s later at most). Without wake-ups, the parked jobs of a busy limit
+   came back at the scheduler's next random poll (with N processes, one every N ×
+   `average_scheduled_poll_interval` on average), in bursts that the limit refused again but for a
+   few: in the `pro` soak scenario a 3-slot throttle drained its backlog at about one job a second
+   instead of its capacity.
 9. Round 3 (`STATUS.md`): per-execution lease tokens; separate budgets for throttle parkings
    and limiter reschedules, the latter restarted by progress; places kept in the line (tickets
    in `limited.s`, line admission only for callers that come back, no jitter with a line, the
@@ -2691,8 +2754,8 @@ The conventions shared by the four features (`docs/design/pro-features.md` §2),
 - **The unique lock library** (`unique/lua/lib.lua`, frozen; `BATCH_COMMIT`, `PERIODIC_FIRE`
   and `PERIODIC_ENQUEUE_NOW` include it): `hu_check(lock, jid)` → `'free'`, `'self'` or the
   holder; `hu_take(lock, index, digest, jid, ttl_ms, now_ms, fields, at)`;
-  `hu_hold(..same..)` → 1 held (extended, never shortened), 2 taken (it was free), 0 another
-  job holds it; `hu_release(lock, index, digest, jid)` → 1 released, 0 nothing to release,
+  `hu_hold(..same..)` → 1 held (extended, never shortened, its `queue` that of `fields`: a
+  retry may wait in its `retry_queue`), 2 taken (it was free), 0 another job holds it; `hu_release(lock, index, digest, jid)` → 1 released, 0 nothing to release,
   -1 another holder; `hu_count(events, class, event)` (per-minute `HINCRBY` under `pcall`,
   `EXPIRE` 8 h); `hu_trim(index, now_ms, limit)`; `hu_push_one(lock, index, events, digest,
   jid, class, ttl_ms, now_ms, fields, at, write)` → `{1}` pushed (`write()` then the lock),
@@ -2751,8 +2814,8 @@ The conventions shared by the four features (`docs/design/pro-features.md` §2),
   (Before round 3's fixes, measured the same way in alternation: throttled 78 µs, per key
   85 µs, periodic 28 µs, the rest within 3 %; the throttle's kept places and hold times cost
   about 4 µs a job.)
-  Memory: about 436 B per unique lock (plus the job's JSON while its holder waits in the
-  schedule), 200 B per batch plus 72 B per pending and 300 B per failed member, 1 KB per schedule
+  Memory: about 436 B per unique lock (plus the job's JSON for a holder that was
+  scheduled), 200 B per batch plus 72 B per pending and 300 B per failed member, 1 KB per schedule
   plus 200 B per history entry, limiter state of 88 B (bucket, leaky), about 10 B per unit of a
   window, per concurrency holder about 30 B for a limiter's permit and 60 B for a throttled
   job (its token names the execution: the jid, `~` and 16 hex digits; some 140 B each beyond
@@ -2868,7 +2931,7 @@ Port the relevant Sidekiq test files scenario-by-scenario (behaviour, not code):
 | manager_test, launcher_test, capsule_test, actors_test | `tests/launcher.rs` |
 | api_test, api_utils_test, dead_set_test, filtering_test, paginator_test | `tests/api.rs` |
 | (cross-lane) the API against running workers | `tests/api_engine.rs` |
-| (README and guide) the embedding wiring of Getting started; the examples of each against the dependencies it lists; the guide's pages as doc tests, and the documents' links | `tests/embedding.rs`; `ci/check-readme-examples.sh` (CI job `readme`); `tests/readme.rs` |
+| (README and guide) the embedding wiring of Getting started; the examples of each against the dependencies it lists; the guide's pages as doc tests, and the documents' links | `tests/embedding.rs`; `ci/check-readme-examples.sh` (release gate); `tests/readme.rs` |
 | (supply chain) RustSec advisories, licenses, bans and sources of the dependency graph | `deny.toml` (CI job `deny`, cargo-deny) |
 | middleware_test | `tests/middleware.rs` |
 | testing_test, testing_fake_test, testing_inline_test | `tests/testing.rs` (+ `tests/testing_spans.rs`: a binary of its own, since `tracing` caches callsite interest process-wide) |
@@ -2926,11 +2989,11 @@ killed jobs lapse, permits of killed processes wait for their lease); and no fea
 without expiry but configuration and index keys. The burst's drain (time and how busy the
 throttle's slots were) is measured, not asserted (the drain itself is the rate-limiting lane's
 round-3 fix). `ci/soak.sh` runs the scenarios (`--short`: crash, proxy, redis-none,
-stale-sched, pro, pro-crash and pro-redis-none for CI; `pro-crash` runs the features under
-stopped, remotely stopped and quieted workers, paused queues, `CLIENT PAUSE` and `kill -9` of
-Redis, `pro-redis-none` under restarts without persistence); the `Soak` workflow
-runs it nightly and by hand, not on every push (minutes per scenario, fixed ports). It found
-problems no in-process test had (a stale `processes` set, completed iterable jobs redone,
+stale-sched, pro, pro-crash and pro-redis-none, for the release gate; `pro-crash` runs the
+features under stopped, remotely stopped and quieted workers, paused queues, `CLIENT PAUSE` and
+`kill -9` of Redis, `pro-redis-none` under restarts without persistence); it is run by hand and
+before a release, not by CI (minutes per scenario, fixed ports). It found problems no
+in-process test had (a stale `processes` set, completed iterable jobs redone,
 ambiguous push errors, parked jobs returning only at the scheduler's random polls), each then
 reproduced by a test of the suite. A job's death handlers run in its worker after the outcome
 write, so a `kill -9` between them skips the handlers: the checker accepts a missing death

@@ -4,18 +4,6 @@ The four crates share one version (`[workspace.package] version`) and are publis
 What crates.io and docs.rs show of a version (its README, its metadata, its documentation) is
 frozen once it is published, so every step before `cargo publish` matters.
 
-## Before the first release (0.1.0)
-
-These are settings of the GitHub repository, which no commit can make:
-
-1. Make `github.com/rkwap/hench` public: crates.io, docs.rs, the README and the documentation
-   link to it (the crates' `repository`, the crate table and the examples of the README, and
-   `docs/DESIGN.md` and `docs/design/*.md` from the rustdoc).
-2. Make the released code the default branch's: fast-forward `main` to the release commit
-   (`git push origin <commit>:main`; `main` holds only the initial commit, an ancestor of the
-   release branch) or make the release branch the default one, so that visitors of the
-   repository find the code.
-
 ## Every release
 
 1. Bump `[workspace.package] version` and the versions of the internal dependencies in
@@ -34,12 +22,13 @@ These are settings of the GitHub repository, which no commit can make:
    warnings" cargo doc --workspace --no-deps --all-features`, `cargo +1.88 check --workspace
    --all-features --all-targets`, `cargo deny --all-features check` (cargo-deny takes
    `--all-features` before the subcommand), `ci/check-readme-examples.sh`,
-   `ci/check-package.sh` (packages the crates as `cargo publish` does, builds every target of
-   the packaged `hench`, `hench-web` and `hench-server` from their `.crate` files, as
-   distributions and crater do, and runs the README's doc tests from the packaged
-   `hench-server`), `ci/soak.sh --short` and, for a change to the fetch or the processor,
-   `ci/throughput.sh --base v<previous>`. Update `CHANGELOG.md`: move `[Unreleased]` under the
-   new version with its date, and say what the next one plans.
+   `cargo run -p hench --example features --features test-util` (the four features in one
+   program that checks itself), `ci/check-package.sh` (packages the crates as `cargo publish`
+   does, builds every target of the packaged `hench`, `hench-web` and `hench-server` from
+   their `.crate` files, as distributions and crater do, and runs the README's doc tests from
+   the packaged `hench-server`), `ci/soak.sh --short` and, for a change to the fetch or the
+   processor, `ci/throughput.sh --base v<previous>`. Update `CHANGELOG.md`: move
+   `[Unreleased]` under the new version with its date, and say what the next one plans.
 4. Tag the release commit `v<new>` and push the tag: the links of step 2 resolve from then on.
 5. Publish in dependency order, each once the previous one is visible on crates.io:
    `hench-macros`, `hench`, `hench-web`, `hench-server` (or `cargo publish --workspace`, which

@@ -409,6 +409,7 @@ F = Fetched::from(job as fetched): LockRef (unique), BatchMember (batches), Peri
 | skipped: endpoint found the batch cancelled, `BATCH_SKIPPED` confirms | `BATCH_SKIPPED cancel` | ack (`ACK_UNIQUE` release) | permits; dispatch | none |
 | `batch_cancelled` returned but the batch is not cancelled | → failure | | | |
 | interrupted (iterable) | none | `PUSH_BACK` to the queue end after client middleware (`PUSH_BACK_UNIQUE` hold) | permits; `RECORD_RUN interrupted` | none |
+| interrupted, the push back stopped by client middleware | `BATCH_FAILED dead` | ack (`ACK_UNIQUE` release) | permits; dispatch; `RECORD_RUN failed` | none |
 | `hench::Shutdown` while stopping | none | `REQUEUE` front (lock unchanged) | permits | none |
 | hard shutdown | none | manager's bulk requeue (lock unchanged) | manager releases permits (bounded 5 s) | none |
 | over limit while running, budget left | none | `PUSH_BACK` to `schedule`, job as fetched + `limited` (`PUSH_BACK_UNIQUE` hold `for` + delay, `at`) | permits; `RECORD_RUN rescheduled` | none |

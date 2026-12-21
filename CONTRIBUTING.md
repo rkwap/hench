@@ -83,8 +83,9 @@ Then check that your change:
 - Write the title as `area: what changed` (for example `redis: reconnect after a failover`).
   Pull requests are squash-merged, so the title becomes the commit message on `main`.
 - GitHub Actions checks each pull request: formatting, clippy, the documentation, the minimum
-  Rust version, and the whole test suite with its coverage. Run the commands above first all
-  the same: they are quicker on your machine than a round trip through CI.
+  Rust version, the dependencies (cargo-deny), the macro diagnostics, and the whole test suite
+  with its coverage. Run the commands above first all the same: they are quicker on your machine
+  than a round trip through CI.
 
 The maintainers update [`docs/STATUS.md`](docs/STATUS.md) and publish releases
 ([`docs/RELEASING.md`](docs/RELEASING.md)); you do not need to touch either.

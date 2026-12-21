@@ -276,7 +276,7 @@ Guarantees (single Redis primary, no data loss):
 | Concurrency N, lease L | ZSET token → lease end | the token already holds a live lease (idempotent), or `ZCOUNT (now, +inf) + 1 ≤ N` | `ZADD token now+L`; extend key TTL to ≥ L; purge leases ended before now (counted as reclaimed) | one spacing (avg hold / N) | ≥ the longest lease, extended by grants and renewals; `DEL` when empty |
 | Window N per P (sliding) | LIST of grant times, newest first, at most N entries | entry at index `N − c` is missing or `≤ now − P` | `LPUSH now` c times; `LTRIM 0 N−1`; `PEXPIRE P + 1 s` | `entry[N−c] + P − now` (exact) | P + 1 s after the last grant |
 | Bucket N per I (UTC-aligned) | HASH `b` (index `floor(now/I)`), `n` (units) | `used + c ≤ N` (`used` = 0 if `b` is another bucket) | `HSET b, n`; `PEXPIRE` to the bucket's end + 1 s | end of the bucket − now | end of the bucket + 1 s |
-| Leaky N drained in D (GCRA) | STRING `tat` (ms, 3 decimals) | `max(tat, now) + c·D/N − now ≤ D` | `SET tat' PX (tat' − now + 1 s)` | `tat' − D − now` (exact) | until the bucket is empty + 1 s |
+| Leaky N drained in D (GCRA) | STRING `tat` (ms, 3 decimals) | `max(tat, now) + c·D/N − now ≤ D` (in whole µs, `c·D/N` rounded up; the bound allows for that rounding over a full burst, always by less than one unit) | `SET tat' PX (tat' − now + 1 s)` | `tat' − D − now` (exact) | until the bucket is empty + 1 s |
 | Points C refilled in R | same as leaky (N = C, D = R) | same, with `c` = estimate | same | same | same; `ADJUST` refunds or charges `actual − estimate` |
 
 - `c > N` can never be granted: the call fails with `Error::Config` (not `OverLimit`, which would loop).
@@ -772,7 +772,7 @@ All keys come from `hench::keys` helpers; un-namespaced like every hench key. Th
 Identity rules: `name` is 1 to 100 characters of `[A-Za-z0-9_.-]`, not `.` or `..` (dot segments in the
 dashboard's and the JSON API's URLs, round 3) (`~` and `@` are reserved for generated
 names: duplicate limits inside a throttle get `~2`, `~3`; queue limits use `@<queue>`); `key` is any UTF-8
-text without NUL of at most 128 bytes, else `#` + 22 base64url characters of its SHA-256 (crate-wide helper). `id` = `name` or `name:key`
+text of at most 128 bytes, not empty and without NUL, else (from data: never refused) `#` + 22 base64url characters of its SHA-256 (crate-wide helper). `id` = `name` or `name:key`
 (the first `:` separates them: names have none).
 
 Memory (measured, Redis 7.0.15, Appendix A): window state about 10 bytes per unit (1 160 B at 100, 10.4 KB
@@ -839,7 +839,7 @@ periods with `Error::Config`).
 - Steps: checks (§2.3 table); all granted → grants in order (first write = first grant), then per limit
   `HINCRBY g`, `HSET p last`, `PEXPIRE stats`, minute counter, `ZADD limits` (all `pcall`), `w`/`wms` if
   waited, `rc` += reclaimed; index trim (10 expired members) last; return
-  `{1, reclaimed, held, previous signature if it differs else ''}`. Refused → spacing per failing limit
+  `{1, reclaimed, held, {i, previous signature} of the first limit whose signature differs else {}}`. Refused → spacing per failing limit
   (`c`: measured `hms / h / limit`, else the default; others `period × cost / limit`), `own_wait` (`c`:
   one spacing), the latest start among failing limits; with `L`: a ticket at or after the start returns
   `ticket − now` without touching the line; otherwise `start = max(start, line_i)` over failing limits and
@@ -857,7 +857,8 @@ harmless: the second finds nothing and counts an overage, so the client does not
 #### 2.9.4 `RENEW` (prototype `renew.lua`)
 
 KEYS: state, stats per permit. ARGV: now override, n, then token, lease ms, limit per permit. Live lease →
-`ZADD XX` + extend TTL → 1. Ended or missing and `ZCOUNT (now, +inf) < limit` → re-added (`restored` +1)
+extend TTL + `ZADD XX` → 1 (in this order: under `OOM` Redis allows the `ZADD` after a write that it
+never refuses; likewise `ZREM` + `ZADD` when re-adding). Ended or missing and `ZCOUNT (now, +inf) < limit` → re-added (`restored` +1)
 → 2. Otherwise → removed if present, `ov` +1 → 0 (lost). Used by permit tasks (one permit) and the
 heartbeat (all engine-held permits).
 
@@ -869,7 +870,8 @@ returns the new level (units).
 #### 2.9.6 `USAGE`, `RESET`, `CLEAR_LINE`
 
 `USAGE` (read only; prototype `usage.lua`): used units and when the next unit frees (`c`: earliest lease
-end, a worst case), plus `HGETALL stats`. `RESET`: `DEL state stats`, `ZREM limits member` (API and
+end, a worst case; a window's units are counted by binary search, `O(log N)` `LINDEX` calls), plus
+`HGETALL stats`. `RESET`: `DEL state stats`, `ZREM limits member` (API and
 dashboard). `CLEAR_LINE`: `HDEL stats line`.
 
 #### 2.9.7 `FETCH_GATE` (phase 3; prototype `fetch_gate.lua`)
@@ -889,9 +891,10 @@ unique design's `PUSH_BACK_UNIQUE` (lock held, TTL `for` + delay) for unique job
 
 - **`limit/`** (new, spine-owned module with engine hooks): types of §2.4, script invocations through
   `RedisPool::with_retry` (a dropped connection resends once: idempotent for concurrency tokens; for rate
-  kinds a resend may charge a unit twice, which only under-admits; timeouts are never resent, as
-  everywhere in hench), the wait loop (sleep toward the slot with `tokio::time::sleep`,
-  at least 10 ms, plus up to 10 % jitter; concurrency polls with jittered backoff 25 ms → 400 ms and wakes
+  kinds a resend may charge a unit twice, which only under-admits; a points refund is not resent, since
+  refunding twice would over-admit; timeouts are never resent, as everywhere in hench), the wait loop (sleep toward the slot with `tokio::time::sleep`,
+  at least 10 ms, plus up to 10 % jitter; concurrency polls with jittered backoff 25 ms → 400 ms, at
+  most the slot's estimate or an eighth of the time waited, whichever is longer, and wakes
   on local releases of the same identity through a process-wide `Notify` map; the `JobContext`'s stopping
   token ends a wait at once with the `OverLimit`), permit renewal tasks (`tokio::spawn`, every lease / 3,
   stopped by a `CancellationToken` when the permit is released or dropped), `Drop` release (spawned on
@@ -935,12 +938,12 @@ unique design's `PUSH_BACK_UNIQUE` (lock held, TTL `for` + delay) for unique job
 | Hard shutdown | Interrupted jobs are requeued as today; their permits are released (bounded 5 s) or expire. Limiter waits observe `ctx.stopping()` and return `OverLimit` at once, so a shutdown never waits for a limiter. |
 | Retries | A failed job releases its permits after its retry is written; reschedules never touch `retry_count`, `failed_at` or error fields; a retried job that hits a limit is rescheduled (its `limited.n` continues). |
 | Reliable-fetch own-list reconciliation | Unchanged; permits are tied to tokens, not to the in-progress list. |
-| Lost reply on `ACQUIRE` | Dropped connection: resent once. Concurrency: same token, idempotent. Rate kinds: the unit may be charged twice (under-admission only). Timeout (not resent): the call fails; for concurrency the client sends a best-effort `RELEASE` of the token, and the lease ends anyway; for rate kinds the unit may be consumed. |
+| Lost reply on `ACQUIRE` | Dropped connection: resent once. Concurrency: same token, idempotent. Rate kinds: the unit may be charged twice (under-admission only). Timeout (not resent): the call fails; for concurrency the client sends a best-effort `RELEASE` of the token (also when the caller drops the future before the reply), and the lease ends anyway; for rate kinds the unit may be consumed. |
 | Lost reply on `RELEASE`/`RENEW` | Release: the lease ends by itself. Renew: the next renewal (10 s later) catches up; a lease is lost only after a lease's worth of failures. |
 | Lost reply on the reschedule `PUSH_BACK` | Repeated by `persist`; the `LPOS` guard makes it run once. |
 | Redis unreachable | Limiter calls fail with the Redis error (fail-closed; `fail_open` grants rate kinds). Throttle gate: requeue + outage notice (or run, with `fail_open`). Renewals keep failing; leases end; permits are flagged lost after a lease without renewal. |
 | Redis restart without persistence, `FLUSHALL`, failover to a replica that missed writes | Limits restart from zero: up to one extra window's worth may be admitted; running holders are restored by their next renewal when capacity allows, else counted as overages. Documented as the limit of the guarantees (G1, G2 hold per Redis lifetime). |
-| `OOM` | Grants are refused (error, fail-closed); refusals still answer; reschedules are retried by `persist` until memory frees (like any outcome write). |
+| `OOM` | Grants are refused (error, fail-closed); refusals still answer; the leases of running holders are still renewed (else others would take their slots); reschedules are retried by `persist` until memory frees (like any outcome write). |
 | Eviction (`allkeys-*`, `volatile-*`) | Limiter keys have TTLs and are evicted first under `volatile-*`: limits reset (over-admission). `start` already warns unless `noeviction`. |
 | Clock skew between hosts | Irrelevant to decisions (Redis `TIME`). Only `limited.at` and the minute of the event counters use the worker's clock. |
 | Redis clock jumps (failover to a host with another clock) | Backward: leases, windows and lines last longer (stricter, never looser). Forward: they end early (looser by the jump). Fixed buckets follow the new clock. Keep NTP on Redis hosts. |

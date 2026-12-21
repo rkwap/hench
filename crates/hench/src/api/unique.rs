@@ -15,6 +15,7 @@ use futures::Stream;
 use serde_json::Value;
 
 use crate::api::events::{EventKind, read as read_events};
+use crate::api::page::bounds;
 use crate::api::{
     Api, JobRecord, JobSet, Page, SortOrder, SortedEntry, Work, batched, json_escaped,
     literal_pattern,
@@ -58,7 +59,8 @@ pub struct UniqueLock {
     pub jid: String,
     /// The holder's class.
     pub class: String,
-    /// The holder's queue when it took the lock (a lock across queues covers every queue).
+    /// The holder's queue: the one it was pushed to, or its `retry_queue` once it was retried (a
+    /// lock across queues covers every queue).
     pub queue: String,
     /// When the lock is released.
     pub until: UniqueUntil,
@@ -69,7 +71,9 @@ pub struct UniqueLock {
     /// When the lock expires, from its remaining time to live when it was read (`None`: no
     /// expiry, which hench never sets).
     pub expires_at: Option<SystemTime>,
-    /// When the holder runs, while it waits in the schedule (a debounce push may replace it).
+    /// When the holder was last scheduled to run, if it was: while that is to come, a debounce
+    /// push may replace it. The lock keeps the time once it has passed, until a retry or a push
+    /// back clears it.
     pub scheduled_at: Option<SystemTime>,
     /// The lock's hash as stored, every field (for inspection).
     pub fields: BTreeMap<String, String>,
@@ -269,15 +273,14 @@ impl UniqueLocks {
     ) -> Result<Page<UniqueLock>> {
         let (number, size) = (page.max(1), size.min(MAX_PAGE_SIZE));
         let total = self.size().await?;
-        if size == 0 {
+        let Some((offset, _)) = bounds(number, size) else {
             return Ok(Page {
                 items: Vec::new(),
                 number,
                 size,
                 total,
             });
-        }
-        let offset = (number - 1).saturating_mul(size);
+        };
         let now = after(now_secs_f64());
         let (now, order) = (&now, order);
         let digests: Vec<String> = self
