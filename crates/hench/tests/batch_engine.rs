@@ -770,6 +770,42 @@ async fn workflows_run_their_stages_in_order() {
     launcher.stop().await.unwrap();
 }
 
+/// The expiry and the linger set on a workflow are those of each stage's batch too, whether the
+/// start or a worker defined it. With the client's defaults instead, a shorter expiry had no
+/// effect (a parent lives as long as its children), and a stage's batch expired before a longer
+/// one, so that its last jobs no longer continued the workflow.
+#[tokio::test]
+async fn a_workflows_expiry_and_linger_are_those_of_its_stages() {
+    let redis = TestRedis::start().await;
+    let log = Arc::new(Log::default());
+    let (hench, launcher) = worker(&redis, &log, |builder| builder).await;
+    let client = hench.client().clone();
+    let pool = hench.redis().clone();
+    let (ttl, linger) = (Duration::from_secs(7_200), Duration::from_secs(600));
+    let started = Workflow::new(&client)
+        .expires_in(ttl)
+        .linger(linger)
+        .stage(|s| s.job::<Work>(work("a", "ok")))
+        .stage(|s| s.job::<Work>(work("b", "ok")))
+        .stage(|s| s.job_with::<Work>(Work::set().queue("parked"), work("c", "ok")))
+        .start()
+        .await
+        .unwrap();
+    wait_status(&client, &started.bid, "last stage", |s| s.children == 3).await;
+    let stages = smembers(&pool, &keys::batch_kids(&started.bid)).await;
+    assert_eq!(stages.len(), 3);
+    for bid in &stages {
+        let stage = status_of(&client, bid).await;
+        assert_eq!((stage.ttl, stage.linger), (ttl, linger), "{stage:?}");
+    }
+    let left = pttl(&pool, &keys::batch(&started.bid)).await;
+    assert!(
+        left <= 7_200_000,
+        "the workflow expires as asked: {left} ms"
+    );
+    launcher.stop().await.unwrap();
+}
+
 /// E14: a duplicate execution of `hench::WorkflowNext` (the same job run twice) adds nothing.
 #[tokio::test]
 async fn a_duplicate_workflow_step_adds_nothing() {

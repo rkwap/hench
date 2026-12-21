@@ -1711,8 +1711,9 @@ Mechanism, on top of §2.2.5:
      through `ctx.batch()`.
    - Normalize every job: class options, default options, arguments checked, no jid.
    - Commit, in one `BATCH_COMMIT`:
-     - the overall batch `W` with the user's callbacks and the field `wf`, a JSON array of the
-       templates of stages 2 to N;
+     - the overall batch `W` with the user's callbacks and the field `wf`, a JSON object with
+       the templates of stages 2 to N, the `callback_queue`, and the `expires_in` and `linger`
+       the workflow sets, which every stage's batch gets too;
      - its child `S1`, with stage 1's jobs as members, run through client middleware now, and
        `on_success` = the internal job `hench::WorkflowNext` with arguments `[W, 2]`. The last
        stage gets no such callback.
