@@ -1628,8 +1628,9 @@ and the message), so a `retry: false` batch member's failure summary names its e
   name left-aligned, numbers right-aligned, two-space gutters, paused queues marked); the
   metrics of the last hour (`---- Metrics (last hour) ----`: the ten classes with the most
   execution time, `CLASS EXECUTIONS FAILED TIME (S) AVG (MS)`, or `No job ran in the last
-  hour.`). `--json` prints the same data (`metrics`: `[{class, executions, failed, seconds,
-  average_ms}]`; `processes`: the objects of the JSON API's `GET /processes`, whose `queues`
+  hour.`). `--json` prints the same data (`periodic`, `batches`, `limits` and `locks`, for the
+  features that have data: what their own sections print; `metrics`: `[{class, executions,
+  failed, seconds, average_ms}]`; `processes`: the objects of the JSON API's `GET /processes`, whose `queues`
   are names: the text's per-capsule groups exist only in the text). Names from Redis (queues,
   classes, identities, tags, labels, versions) are
   printed with their control characters spelled out (`\n`, `\u{1b}`), so that no job can send

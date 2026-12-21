@@ -1102,23 +1102,26 @@ pub(crate) fn render_stats(stats: &PeriodicStats, now: SystemTime) -> String {
 
 /// Prints the `periodic` section of `hench stats` (`json`: as JSON).
 pub async fn stats<W: Write>(api: &Api, json: bool, out: &mut W) -> anyhow::Result<()> {
-    let stats = gather_stats(api).await?;
     if json {
-        let value = json!({
-            "size": stats.size,
-            "active": stats.active,
-            "paused": stats.paused,
-            "errors": stats.parked,
-            "errors_truncated": stats.truncated,
-            "overdue": stats.overdue,
-            "next": stats.next.as_ref().map(|(name, at)| json!({"name": name, "at": rfc3339(*at)})),
-        });
-        serde_json::to_writer_pretty(&mut *out, &value)?;
-        writeln!(out)?;
-    } else {
-        out.write_all(render_stats(&stats, SystemTime::now()).as_bytes())?;
+        return super::print_json(&stats_json(api).await?, out);
     }
+    let stats = gather_stats(api).await?;
+    out.write_all(render_stats(&stats, SystemTime::now()).as_bytes())?;
     Ok(())
+}
+
+/// The `periodic` section of `hench stats --json`.
+pub(crate) async fn stats_json(api: &Api) -> anyhow::Result<Value> {
+    let stats = gather_stats(api).await?;
+    Ok(json!({
+        "size": stats.size,
+        "active": stats.active,
+        "paused": stats.paused,
+        "errors": stats.parked,
+        "errors_truncated": stats.truncated,
+        "overdue": stats.overdue,
+        "next": stats.next.as_ref().map(|(name, at)| json!({"name": name, "at": rfc3339(*at)})),
+    }))
 }
 
 #[cfg(test)]

@@ -24,8 +24,8 @@ use anyhow::bail;
 use clap::{Args, Subcommand, ValueEnum};
 use hench::api::Api;
 use hench::batch::{
-    BatchError, BatchEvents, BatchFilter, BatchState, BatchStatus, BatchSummary, CallbackInfo,
-    FailedMember,
+    BatchError, BatchEvents, BatchFilter, BatchSearch, BatchState, BatchStatus, BatchSummary,
+    CallbackInfo, FailedMember,
 };
 use hench::metrics::Period;
 use serde_json::{Value, json};
@@ -483,46 +483,66 @@ async fn show<W: Write>(api: &Api, bid: &str, json: bool, out: &mut W) -> anyhow
     Ok(())
 }
 
-/// Prints the `batches` section of `hench stats` (`json`: as JSON): the batches in the index,
-/// those not finished and those with a dead member (counted among the 50 000 most recently
-/// active), those whose callbacks wait to be pushed, and the last hour's events.
-pub async fn stats<W: Write>(api: &Api, json: bool, out: &mut W) -> anyhow::Result<()> {
+/// The numbers of `hench stats batches`: the batches in the index, those not finished and those
+/// with a dead member (counted among the 50 000 most recently active), those whose callbacks
+/// wait to be pushed, and the last hour's events.
+struct BatchStats {
+    size: u64,
+    active: BatchSearch,
+    dead: BatchSearch,
+    undispatched: u64,
+    events: BatchEvents,
+}
+
+/// Gathers the numbers of `hench stats batches`.
+async fn gather_stats(api: &Api) -> hench::Result<BatchStats> {
     let batches = api.batches();
-    let size = batches.size().await?;
-    let active = batches.search(&BatchFilter::Active, None, 1, 1).await?;
-    let dead = batches.search(&BatchFilter::Dead, None, 1, 1).await?;
-    let undispatched = batches.undispatched().await?;
-    let events = batches.events(Period::Minutes(60)).await?;
-    let count = |found: &hench::batch::BatchSearch| {
+    Ok(BatchStats {
+        size: batches.size().await?,
+        active: batches.search(&BatchFilter::Active, None, 1, 1).await?,
+        dead: batches.search(&BatchFilter::Dead, None, 1, 1).await?,
+        undispatched: batches.undispatched().await?,
+        events: batches.events(Period::Minutes(60)).await?,
+    })
+}
+
+/// Prints the `batches` section of `hench stats` (`json`: as JSON).
+pub async fn stats<W: Write>(api: &Api, json: bool, out: &mut W) -> anyhow::Result<()> {
+    if json {
+        return super::print_json(&stats_json(api).await?, out);
+    }
+    let stats = gather_stats(api).await?;
+    let count = |found: &BatchSearch| {
         if found.truncated {
             format!("{}+", found.page.total)
         } else {
             found.page.total.to_string()
         }
     };
-    if json {
-        let value = json!({
-            "batches": size,
-            "active": active.page.total,
-            "active_truncated": active.truncated,
-            "dead": dead.page.total,
-            "dead_truncated": dead.truncated,
-            "undispatched": undispatched,
-            "last_hour": events_json(&events),
-        });
-        serde_json::to_writer_pretty(&mut *out, &value)?;
-        writeln!(out)?;
-        return Ok(());
-    }
     writeln!(
         out,
-        "Batches: {size} ({} active, {} with a dead job, {undispatched} with callbacks waiting \
-         to be pushed)",
-        count(&active),
-        count(&dead)
+        "Batches: {} ({} active, {} with a dead job, {} with callbacks waiting to be pushed)",
+        stats.size,
+        count(&stats.active),
+        count(&stats.dead),
+        stats.undispatched
     )?;
-    writeln!(out, "{}", last_hour_line(&events))?;
+    writeln!(out, "{}", last_hour_line(&stats.events))?;
     Ok(())
+}
+
+/// The `batches` section of `hench stats --json`.
+pub(crate) async fn stats_json(api: &Api) -> anyhow::Result<Value> {
+    let stats = gather_stats(api).await?;
+    Ok(json!({
+        "batches": stats.size,
+        "active": stats.active.page.total,
+        "active_truncated": stats.active.truncated,
+        "dead": stats.dead.page.total,
+        "dead_truncated": stats.dead.truncated,
+        "undispatched": stats.undispatched,
+        "last_hour": events_json(&stats.events),
+    }))
 }
 
 /// Whether `hench stats all` prints this section: when the index is not empty, or batches
