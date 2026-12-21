@@ -902,7 +902,8 @@ impl Batches {
     /// or `timeout` passed, and returns its status (Sidekiq Pro's `join`). A batch that does not
     /// exist, or disappears, is [`BatchError::NotFound`].
     pub async fn wait(&self, bid: &str, timeout: Duration) -> Result<BatchStatus> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        // `None`: beyond what the clock can count (`Duration::MAX`), no deadline.
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
         let mut pause = Duration::from_millis(50);
         loop {
             let Some(status) = self.fetch(bid).await? else {
@@ -910,11 +911,13 @@ impl Batches {
                     bid: bid.to_owned(),
                 }));
             };
-            let now = tokio::time::Instant::now();
-            if status.is_complete() || now >= deadline {
+            let left = deadline.map_or(Duration::MAX, |deadline| {
+                deadline.saturating_duration_since(tokio::time::Instant::now())
+            });
+            if status.is_complete() || left.is_zero() {
                 return Ok(status);
             }
-            tokio::time::sleep(pause.min(deadline - now)).await;
+            tokio::time::sleep(pause.min(left)).await;
             pause = (pause * 2).min(Duration::from_secs(1));
         }
     }
