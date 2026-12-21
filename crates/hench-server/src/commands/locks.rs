@@ -672,26 +672,31 @@ pub(crate) fn render_stats(size: u64, events: &UniqueEvents) -> String {
 
 /// Prints the `locks` section of `hench stats` (`json`: as JSON).
 pub async fn stats<W: Write>(api: &Api, json: bool, out: &mut W) -> anyhow::Result<()> {
+    if json {
+        return super::print_json(&stats_json(api).await?, out);
+    }
     let locks = api.unique_locks();
     let size = locks.size().await?;
     let events = locks.events(Period::Minutes(60)).await?;
-    if json {
-        let by_class: serde_json::Map<String, Value> = events
-            .by_class
-            .iter()
-            .map(|(class, counts)| (class.clone(), counts_json(counts)))
-            .collect();
-        let value = json!({
-            "size": size,
-            "last_hour": counts_json(&events.totals),
-            "last_hour_by_class": by_class,
-        });
-        serde_json::to_writer_pretty(&mut *out, &value)?;
-        writeln!(out)?;
-    } else {
-        out.write_all(render_stats(size, &events).as_bytes())?;
-    }
+    out.write_all(render_stats(size, &events).as_bytes())?;
     Ok(())
+}
+
+/// The `locks` section of `hench stats --json`.
+pub(crate) async fn stats_json(api: &Api) -> anyhow::Result<Value> {
+    let locks = api.unique_locks();
+    let size = locks.size().await?;
+    let events = locks.events(Period::Minutes(60)).await?;
+    let by_class: serde_json::Map<String, Value> = events
+        .by_class
+        .iter()
+        .map(|(class, counts)| (class.clone(), counts_json(counts)))
+        .collect();
+    Ok(json!({
+        "size": size,
+        "last_hour": counts_json(&events.totals),
+        "last_hour_by_class": by_class,
+    }))
 }
 
 #[cfg(test)]

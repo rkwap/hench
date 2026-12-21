@@ -352,17 +352,26 @@ async fn stats_all_prints_every_feature_in_use() {
     let pool = redis.pool().await;
     let client = Client::new(pool.clone());
     let api = Api::new(pool.clone());
-    let stats_all = || async {
+    let stats = async |args: &[&str]| {
+        let argv = [&["--redis-url", &url, "stats"], args].concat();
         let mut out = Vec::new();
-        hench_server::run(parse(&["--redis-url", &url, "stats"]).unwrap(), &mut out)
+        hench_server::run(parse(&argv).unwrap(), &mut out)
             .await
             .unwrap();
         String::from_utf8(out).unwrap()
     };
+    let json = async |args: &[&str]| -> serde_json::Value {
+        serde_json::from_str(&stats(args).await).unwrap()
+    };
+    const FEATURES: [&str; 4] = ["periodic", "batches", "limits", "locks"];
     // Nothing in use: no feature section.
-    let text = stats_all().await;
+    let text = stats(&[]).await;
     for section in ["---- Periodic", "Batches:", "Limits:", "---- Locks"] {
         assert!(!text.contains(section), "{section} in {text}");
+    }
+    let all = json(&["--json"]).await;
+    for feature in FEATURES {
+        assert!(all.get(feature).is_none(), "{feature} in {all}");
     }
     // A lock, a schedule, a batch and a limiter in use.
     let mut job = JobPayload::new("Sync", vec![json!(1)]);
@@ -383,8 +392,15 @@ async fn stats_all_prints_every_feature_in_use() {
         .acquire(&pool)
         .await
         .unwrap();
-    let text = stats_all().await;
+    let text = stats(&[]).await;
     for section in ["---- Periodic", "Batches:", "Limits:", "---- Locks"] {
         assert!(text.contains(section), "{section} not in {text}");
+    }
+    // The JSON holds the same sections, each as its own command prints it.
+    let all = json(&["--json"]).await;
+    assert!(all["overview"].is_object(), "{all}");
+    for feature in FEATURES {
+        assert!(all[feature].is_object(), "{feature} not in {all}");
+        assert_eq!(all[feature], json(&[feature, "--json"]).await, "{feature}");
     }
 }

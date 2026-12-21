@@ -90,21 +90,38 @@ pub async fn stats<W: Write>(api: &Api, args: &StatsArgs, out: &mut W) -> anyhow
     match args.section {
         Section::All => {
             let report = monitor::gather(api).await?;
+            // The sections of the features that have data.
+            let periodic = periodic::has_data(api).await?;
+            let batches = batches::has_data(api).await?;
+            let limits = limits::has_data(api).await?;
+            let locks = locks::has_data(api).await?;
             if json {
-                return print_json(&report, out);
+                let mut value = serde_json::to_value(&report)?;
+                if periodic {
+                    value["periodic"] = periodic::stats_json(api).await?;
+                }
+                if batches {
+                    value["batches"] = batches::stats_json(api).await?;
+                }
+                if limits {
+                    value["limits"] = limits::stats_json(api).await?;
+                }
+                if locks {
+                    value["locks"] = locks::stats_json(api).await?;
+                }
+                return print_json(&value, out);
             }
             out.write_all(monitor::render_all(&report, Utc::now()).as_bytes())?;
-            // Then each feature's section, when the feature has data.
-            if periodic::has_data(api).await? {
+            if periodic {
                 periodic::stats(api, false, out).await?;
             }
-            if batches::has_data(api).await? {
+            if batches {
                 batches::stats(api, false, out).await?;
             }
-            if limits::has_data(api).await? {
+            if limits {
                 limits::stats(api, false, out).await?;
             }
-            if locks::has_data(api).await? {
+            if locks {
                 locks::stats(api, false, out).await?;
             }
             Ok(())
