@@ -56,14 +56,14 @@
 //! * [`unique`] jobs: at most one waiting or running copy of a job per digest of its class,
 //!   queue and arguments ([`JobOptions::unique_for`], `#[hench::job(unique_for = ..)]`).
 //! * [`periodic`] jobs (feature `periodic`, on by default): cron and interval schedules
-//!   ([`Periodic`], [`HenchBuilder::periodic`]), each tick enqueued once however many workers
+//!   (`Periodic`, `HenchBuilder::periodic`), each tick enqueued once however many workers
 //!   poll.
 //! * [`batch`]es and workflows: groups of jobs with `complete`, `success` and `death`
 //!   callbacks ([`Batch`](batch::Batch), [`Workflow`](batch::Workflow)).
 //! * [`limit`]: rate limiters used inside jobs ([`Limiter`]) and throttles on job starts
 //!   ([`Throttle`], [`HenchBuilder::throttle`]).
 //!
-//! Each has its section in the API ([`api::Api::unique_locks`], [`api::Api::periodic`],
+//! Each has its section in the API ([`api::Api::unique_locks`], `api::Api::periodic`,
 //! [`api::Api::batches`], [`api::Api::limits`]), the testing clients ([`testing`]), the
 //! dashboard and the `hench` command.
 //!

@@ -1,9 +1,9 @@
 //! Periodic (cron) jobs: named timetables that enqueue a job at each tick, Sidekiq Enterprise's
 //! periodic jobs (the design document: [periodic.md]).
 //!
-//! Schedules are defined in code with [`Periodic`] (cargo feature `periodic`, on by default) and
-//! registered with [`HenchBuilder::periodic`](crate::HenchBuilder::periodic), or through the
-//! API. A job enqueued by a schedule carries the tick it is for ([`PeriodicTick`]).
+//! Schedules are defined in code with `Periodic` (cargo feature `periodic`, on by default) and
+//! registered with `HenchBuilder::periodic`, or through the API. A job enqueued by a schedule
+//! carries the tick it is for ([`PeriodicTick`]).
 //!
 //! Every worker process runs a poller (no leader): each tick's job is enqueued at most once,
 //! by a compare-and-set in Redis, and at least once as long as some poller runs, with a

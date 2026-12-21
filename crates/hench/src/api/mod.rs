@@ -1,7 +1,7 @@
 //! Read and manage the data hench keeps in Redis (Sidekiq's `api.rb`): statistics, queues,
 //! the scheduled, retry and dead sorted sets, processes and the jobs they are running, and the
 //! state of the features: unique locks ([`Api::unique_locks`]), periodic schedules
-//! ([`Api::periodic`], feature `periodic`), batches ([`Api::batches`]) and limits
+//! (`Api::periodic`, feature `periodic`), batches ([`Api::batches`]) and limits
 //! ([`Api::limits`]). This is what dashboards and admin tools are built on; workers never need
 //! it.
 //!
