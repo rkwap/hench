@@ -564,7 +564,8 @@ impl Processor {
     /// Pushes an interrupted job (see [`JobError::interrupted`]) to the back of its queue and
     /// acknowledges it: the job as fetched goes through client middleware again, like a new
     /// push, and replaces the fetched one in one step with reliable fetch. If the push is
-    /// rejected (invalid job, failing middleware), the job is handled as a failure instead.
+    /// rejected (invalid job, failing middleware), the job is handled as a failure instead; if
+    /// middleware stops it, the job is dropped, and its batch counts it dead.
     async fn push_back(
         &self,
         work: &UnitOfWork,
@@ -596,9 +597,12 @@ impl Processor {
                     "client middleware stopped pushing an interrupted job back to its queue; the \
                      job is dropped"
                 );
-                let lock = self.lock_op(fetched, &Classified::Success, None);
+                let dropped = Classified::not_pushed_back(job);
+                let report = self.account(fetched, &dropped).await;
+                let lock = self.lock_op(fetched, &dropped, None);
                 self.acknowledge_with(work, lock.as_ref()).await;
                 self.release_permits(fetched).await;
+                self.after_outcome(fetched, &dropped, report, elapsed).await;
                 return;
             }
             Err(error) => {

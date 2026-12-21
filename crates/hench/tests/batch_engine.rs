@@ -334,6 +334,39 @@ async fn interrupted_iterable_members_are_not_outcomes() {
     launcher.stop().await.unwrap();
 }
 
+/// An interrupted member that client middleware stops from being pushed back is dropped: its
+/// batch counts it dead, instead of waiting for it until it expires.
+#[tokio::test]
+async fn an_interrupted_member_not_pushed_back_is_dead() {
+    let redis = TestRedis::start().await;
+    let log = Arc::new(Log::default());
+    let (hench, launcher) = worker(&redis, &log, |builder| {
+        builder.client_middleware(Once::default())
+    })
+    .await;
+    let client = hench.client().clone();
+    let committed = Batch::new(&client)
+        .on_complete::<Callback>(named("done"))
+        .on_death::<Callback>(named("done"))
+        .jobs(|jobs| async move {
+            Work::perform_async(&jobs, work("dropped", "interrupted")).await?;
+            Ok::<_, hench::Error>(())
+        })
+        .await
+        .unwrap();
+    settled_count(&log, "done:complete", 1).await;
+    settled_count(&log, "done:death", 1).await;
+    assert_eq!(log.count("dropped"), 1);
+    let failures = batches(&client)
+        .failures(&committed.bid, 1, 10)
+        .await
+        .unwrap();
+    assert_eq!(failures.items.len(), 1);
+    let error = failures.items[0].error.as_deref().unwrap_or_default();
+    assert!(error.contains("client middleware"), "{error}");
+    launcher.stop().await.unwrap();
+}
+
 /// E8: a member stopping with `hench::Shutdown` at a shutdown is requeued, not counted; after
 /// a restart it is counted once.
 #[tokio::test]
