@@ -615,7 +615,7 @@ impl Executor {
             }
             // What the push would deliver (`None`: client middleware stopped it), run by the
             // next turn of the loop as freshly enqueued.
-            let pushed = client.prepare_push(fetched.clone()).await;
+            let pushed = client.prepare_repush(fetched.clone()).await;
             let Some(pushed) = pushed_back(client, &state, &fetched, pushed)? else {
                 return Ok(Ran::Done);
             };

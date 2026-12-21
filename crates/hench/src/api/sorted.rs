@@ -862,7 +862,7 @@ impl JobSet {
     /// gone and report it missing. If it fails, the job's presence tells whether it moved.
     async fn move_job(&self, value: String, payload: JobPayload) -> Result<Moved> {
         let (class, jid) = (payload.class.clone(), payload.jid.clone());
-        let prepared = AssertUnwindSafe(self.api.client().prepare_push(payload))
+        let prepared = AssertUnwindSafe(self.api.client().prepare_repush(payload))
             .catch_unwind()
             .await;
         let target = match prepared {
