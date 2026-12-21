@@ -1,14 +1,14 @@
 //! Calls of the limiter scripts (`limit/lua/*.lua`) and their replies.
 //!
-//! Every call goes through [`RedisPool::with_retry`]: a dropped connection resends it once
-//! (harmless for concurrency tokens; a rate grant may then charge a unit twice, which only
-//! under-admits), a timeout is never resent. Outside tests, `ARGV[1]` (a fixed time) is always
-//! `''`: the scripts read Redis's clock.
+//! Every call but a points refund goes through [`RedisPool::with_retry`]: a dropped connection
+//! resends it once (harmless for concurrency tokens; a rate grant may then charge a unit twice,
+//! which only under-admits), a timeout is never resent. Outside tests, `ARGV[1]` (a fixed time)
+//! is always `''`: the scripts read Redis's clock.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
-use ::redis::{ErrorKind, RedisError, Value};
+use ::redis::{ErrorKind, RedisError, ScriptInvocation, Value};
 use chrono::Utc;
 
 use crate::error::{Error, Result};
@@ -193,6 +193,22 @@ fn now_arg(now: Option<i64>) -> String {
     now.map(|now| now.to_string()).unwrap_or_default()
 }
 
+/// A call of `script` with `keys` and `args`.
+fn invocation<'a>(
+    script: &'static LuaScript,
+    keys: &'a [String],
+    args: &'a [String],
+) -> ScriptInvocation<'static> {
+    let mut invocation = script.script().prepare_invoke();
+    for key in keys {
+        invocation.key(key);
+    }
+    for arg in args {
+        invocation.arg(arg);
+    }
+    invocation
+}
+
 /// Runs one of the embedded limiter scripts (`EVALSHA`, falling back to the source on
 /// `NOSCRIPT`) with `keys` and `args`, through `with_retry`.
 pub(crate) async fn run_script(
@@ -202,14 +218,7 @@ pub(crate) async fn run_script(
     args: &[String],
 ) -> Result<Value> {
     pool.with_retry(|mut conn| async move {
-        let mut invocation = script.script().prepare_invoke();
-        for key in keys {
-            invocation.key(key);
-        }
-        for arg in args {
-            invocation.arg(arg);
-        }
-        invocation.invoke_async(&mut conn).await
+        invocation(script, keys, args).invoke_async(&mut conn).await
     })
     .await
 }
@@ -401,7 +410,9 @@ pub(crate) fn renew_reply(reply: Value) -> Result<Vec<RenewOutcome>> {
         .collect()
 }
 
-/// [`LIMIT_ADJUST`]: corrects a points grant by `delta` units; returns the level after it.
+/// [`LIMIT_ADJUST`]: corrects a points grant by `delta` units; returns the level after it. A
+/// refund is sent once: after a dropped connection it may have run, and refunding twice would
+/// let later callers over the limit.
 pub(crate) async fn adjust(
     pool: &RedisPool,
     rule: &Rule,
@@ -419,7 +430,14 @@ pub(crate) async fn adjust(
             .map(|ttl| millis(ttl).to_string())
             .unwrap_or_default(),
     ];
-    let reply = run_script(pool, &LIMIT_ADJUST, &keys, &argv).await?;
+    let reply = if delta < 0 {
+        let mut conn = pool.conn().await?;
+        invocation(&LIMIT_ADJUST, &keys, &argv)
+            .invoke_async(&mut conn)
+            .await?
+    } else {
+        run_script(pool, &LIMIT_ADJUST, &keys, &argv).await?
+    };
     let level = text(&reply)?;
     level
         .parse()
