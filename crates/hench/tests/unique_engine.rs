@@ -247,6 +247,39 @@ async fn success_locks_are_kept_through_retries() {
     assert_eq!(lapses(&pool).await, 0);
 }
 
+#[tokio::test]
+async fn the_lock_of_a_job_retried_in_another_queue_names_that_queue() {
+    // Whoever looks for the lock's holder (the CLI, the dashboard) searches the lock's queue.
+    for fetch in [FetchStrategy::Reliable, FetchStrategy::Basic] {
+        let redis = TestRedis::start().await;
+        let client = redis.client().await;
+        let pool = redis.pool().await;
+        let w = workers(&redis, |b| b.fetch(fetch)).await;
+        let jid = Probe::set()
+            .retry_queue("slow")
+            .perform_async(&client, (8, "fail".to_owned()))
+            .await
+            .unwrap()
+            .unwrap();
+        let locks = hench::api::Api::new(pool.clone()).unique_locks();
+        wait_for("the retry", WAIT, || async {
+            zcard(&pool, keys::RETRY).await == 1
+        })
+        .await;
+        w.launcher.stop().await.unwrap();
+        let api = hench::api::Api::new(pool.clone());
+        assert_eq!(api.retries().retry_all().await.unwrap(), 1);
+        assert_eq!(queue_size(&pool, "slow").await, 1);
+        let lock = locks.get(&digest(8)).await.unwrap().unwrap();
+        assert_eq!((&lock.jid, lock.queue.as_str()), (&jid, "slow"));
+        let place = locks.locate(&lock).await.unwrap();
+        assert!(
+            matches!(place, hench::api::HolderPlace::Queued { .. }),
+            "{fetch:?}: {place:?}"
+        );
+    }
+}
+
 /// A job type without retries.
 #[derive(Default)]
 struct NoRetry;
