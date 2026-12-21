@@ -1436,10 +1436,11 @@ and the message), so a `retry: false` batch member's failure summary names its e
   deploy list; `No execution of “X” was recorded in the last hour.` when the class did not
   run. Neither page has the "Live" switch (Sidekiq's metrics pages are not pollable either);
   pages of the last hour re-fetch their content every 60 s in place (keeping the charted classes
-  and their colors), skipped while the tab is hidden or the viewer is busy with the content (a
-  table view open, or the keyboard focus on something in it: a field, a link, a chart explored
-  with the arrow keys). The overview's table view follows the ticked classes (`metrics.js`
-  rebuilds it from the chart's data; rows are the buckets where a charted class took time).
+  and their colors, wide tables scrolled where they were), skipped while the tab is hidden or the
+  viewer is busy with the content (a table view open, selected text, or the keyboard focus on
+  something in it: a field, a link, a chart explored with the arrow keys). The overview's table
+  view follows the ticked classes (`metrics.js` rebuilds it from the chart's data; rows are the
+  buckets where a charted class took time).
 - **Iterable jobs.** The busy page (running jobs) and the retries list show the progress of
   iterable jobs under the time or error (`cursor {"offset":500} · 7 executions · 12.346 s`,
   cursors cut at 100 characters, a `cancelled` chip), from one

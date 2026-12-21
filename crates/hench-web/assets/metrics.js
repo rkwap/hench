@@ -982,26 +982,21 @@
   }
 
   // Pages showing the last hour refresh their content in place every minute (keeping the
-  // classes the viewer charted and their colors), unless the tab is hidden or the viewer is busy with the
-  // content: a table view open, or the keyboard focus on something in it (a field, a link, a
-  // chart being explored with the arrow keys), which swapping the content would destroy.
+  // classes the viewer charted and their colors), unless the tab is hidden or the viewer is busy
+  // with the content, as for the lists' Live refresh (hench.js): a table view open, text being
+  // selected, or the keyboard focus on something in it (a chart being explored with the arrow
+  // keys, too).
   function setupRefresh(root) {
     var seconds = Number(root.getAttribute("data-auto-refresh"));
-    if (!(seconds >= 10) || !window.fetch || !window.DOMParser) {
+    var shared = window.hench;
+    if (!(seconds >= 10) || !shared || !window.fetch || !window.DOMParser) {
       return;
-    }
-    function busy() {
-      if (root.querySelector("details[open]")) {
-        return true;
-      }
-      var active = document.activeElement;
-      return !!(active && active !== root && root.contains(active));
     }
     function schedule() {
       window.setTimeout(refresh, seconds * 1000);
     }
     function refresh() {
-      if (document.hidden || busy()) {
+      if (document.hidden || shared.viewerIsBusy(root)) {
         schedule();
         return;
       }
@@ -1011,7 +1006,7 @@
           return response.ok ? response.text() : null;
         })
         .then(function (html) {
-          if (html === null || busy()) {
+          if (html === null || shared.viewerIsBusy(root)) {
             return;
           }
           var fresh = new DOMParser().parseFromString(html, "text/html").getElementById("metrics-root");
@@ -1027,8 +1022,9 @@
           var nodes = Array.prototype.map.call(fresh.childNodes, function (node) {
             return document.importNode(node, true);
           });
-          root.replaceChildren.apply(root, nodes);
-          init(root, remembered);
+          shared.swap(root, nodes, function () {
+            init(root, remembered);
+          });
         })
         .catch(function () {
           // Network hiccup: try again at the next tick.

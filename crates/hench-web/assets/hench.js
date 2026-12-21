@@ -243,12 +243,14 @@
     return !!(active && active !== main && main.contains(active));
   }
 
-  // Replaces the children of `main`; wide tables stay scrolled sideways where they were.
-  function swap(main, nodes) {
+  // Replaces the children of `main` and sets them up; wide tables stay scrolled sideways where
+  // they were.
+  function swap(main, nodes, setup) {
     var scrolled = Array.prototype.map.call(main.querySelectorAll(".table-wrap"), function (wrap) {
       return wrap.scrollLeft;
     });
     main.replaceChildren.apply(main, nodes);
+    setup();
     Array.prototype.forEach.call(main.querySelectorAll(".table-wrap"), function (wrap, index) {
       wrap.scrollLeft = scrolled[index] || 0;
     });
@@ -309,7 +311,6 @@
           var nodes = Array.prototype.map.call(content.childNodes, function (node) {
             return document.importNode(node, true);
           });
-          swap(main, nodes);
           if (fresh.title) {
             document.title = fresh.title;
           }
@@ -317,8 +318,10 @@
           if (stamp) {
             clockOffset = stamp - Date.now();
           }
-          setupBulkForms(main);
-          refreshTimes(main);
+          swap(main, nodes, function () {
+            setupBulkForms(main);
+            refreshTimes(main);
+          });
         })
         .catch(function () {
           // Network hiccup: try again at the next tick.
@@ -365,8 +368,10 @@
     start();
   }
 
-  // Shared with dashboard.js.
+  // Shared with dashboard.js and metrics.js.
   window.hench = {
+    viewerIsBusy: viewerIsBusy,
+    swap: swap,
     storageGet: storageGet,
     storageSet: storageSet,
     pollKey: POLL_KEY,
