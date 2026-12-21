@@ -361,6 +361,7 @@ pub(crate) fn check_template(job: &JobPayload) -> Result<(), String> {
              feature) when the job is pushed"
         ));
     }
+    job.check_args_depth()?;
     if let Some(retry_for) = job.retry_for
         && retry_for >= 1_000_000_000
     {
@@ -645,6 +646,9 @@ mod tests {
         assert!(check_template(&job).is_ok());
         job.retry_for = Some(1_000_000_000);
         assert!(check_template(&job).unwrap_err().contains("retry_for"));
+        job.retry_for = None;
+        job.args = vec![(0..200).fold(json!(1), |value, _| json!([value]))];
+        assert!(check_template(&job).unwrap_err().contains("levels deep"));
     }
 
     #[test]

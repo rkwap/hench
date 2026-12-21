@@ -408,7 +408,8 @@ testing mode).
   `default_job_options` {queue: "default", retry: true}), validate (Sidekiq's
   `JobUtil#validate` rules; `at` must be finite and no later than 9999-12-31T23:59:59Z,
   253402300799 — `client::MAX_AT`, round 3: a unique push at 1e20 left a lock with no expiry,
-  and pages showing such times panicked; a `spread_interval` must end before then too), run
+  and pages showing such times panicked; a `spread_interval` must end before then too; an
+  argument may nest arrays and objects 125 levels deep, the most `serde_json` reads back), run
   client middleware (it may mutate or halt → `None`), then
   `raw_push`: scheduled (`at` set and in the future) → `ZADD schedule`; otherwise one
   MULTI with `SADD queues` + `LPUSH queue:<q>` (sets `enqueued_at`). `at` ≤ now ⇒ immediate.
