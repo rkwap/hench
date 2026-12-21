@@ -234,9 +234,11 @@ async fn a_lease_taken_by_another_holder_is_lost() {
         .expect("the renewal reports the lease lost");
     assert!(permit.is_lost());
     assert!(!other.is_lost());
+    // One overage for the lost lease, counted when it was lost, not again when it is released.
+    permit.release().await.unwrap();
     let stats = hgetall(&pool, &keys::limit_stats('c', "lost")).await;
     assert_eq!(stats["ov"], "1");
-    drop(permit);
+    assert_eq!(zcard(&pool, &keys::limit_state('c', "lost")).await, 1);
     other.release().await.unwrap();
 }
 
@@ -317,6 +319,23 @@ async fn a_release_dropped_before_it_completes_is_done_in_the_background() {
     let stats = hgetall(&pool, &stats).await;
     assert_eq!(stats["h"], "1");
     assert!(!stats.contains_key("ov"), "{stats:?}");
+}
+
+#[tokio::test]
+async fn a_permit_is_lost_when_its_lease_ends_without_an_answer_from_redis() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let limiter = Limiter::concurrent("unanswered", 1).lease(Duration::from_secs(1));
+    let permit = limiter.acquire(&pool).await.unwrap();
+    pause(&pool, 2_000).await;
+    // Not when the renewal on its way times out, seconds later: another process may have the
+    // slot from the end of the lease on.
+    tokio::time::timeout(Duration::from_secs(4), permit.lost())
+        .await
+        .expect("lost at the end of the lease");
+    // Redis is back, where the late renewal took the lease again: the release gives it back.
+    permit.release().await.unwrap();
+    assert_eq!(zcard(&pool, &keys::limit_state('c', "unanswered")).await, 0);
 }
 
 #[tokio::test]
