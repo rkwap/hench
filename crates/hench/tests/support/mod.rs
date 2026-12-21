@@ -171,6 +171,28 @@ pub async fn del(pool: &RedisPool, key: &str) {
     let _: i64 = cmd(pool, &redis_cmd!("DEL", &key)).await;
 }
 
+/// Expires the heartbeat key of the process `identity`, just abandoned (`Launcher::abandon`). A
+/// beat it had already sent can reach Redis after a deletion of the key and would keep it for a
+/// minute more, so the key is deleted again and again until the test ends.
+pub async fn expire_heartbeat(pool: &RedisPool, identity: &str) {
+    let key = hench::keys::process(identity);
+    del(pool, &key).await;
+    let pool = pool.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let Ok(mut conn) = pool.conn().await else {
+                return;
+            };
+            let deleted: redis_rs::RedisResult<i64> =
+                redis_cmd!("DEL", &key).query_async(&mut conn).await;
+            if deleted.is_err() {
+                return;
+            }
+        }
+    });
+}
+
 /// A payload for `class` with `args` in `queue`.
 pub fn payload(class: &str, args: Vec<Value>, queue: &str) -> JobPayload {
     let mut job = JobPayload::new(class, args);

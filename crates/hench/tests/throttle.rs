@@ -361,7 +361,7 @@ async fn a_crashed_process_frees_its_slots_within_a_lease() {
     .await;
     assert_eq!(zcard(&pool, &keys::limit_state('c', "slow")).await, 2);
     crashed.launcher.abandon();
-    del(&pool, crashed.launcher.identity()).await;
+    expire_heartbeat(&pool, crashed.launcher.identity()).await;
     // Nobody renews the leases: within a lease, no slot is live any more.
     let state = keys::limit_state('c', "slow");
     wait_for("the leases ended", Duration::from_secs(3), || async {

@@ -448,13 +448,9 @@ async fn x4_a_periodic_job_re_run_after_a_crash_creates_its_batch_once() {
     })
     .await;
     first.launcher.abandon();
-    // Another process recovers the job and runs it again (the dead one's heartbeat expires:
-    // shorten it).
-    let () = cmd(
-        &pool,
-        &redis_cmd!("DEL", &keys::process(first.launcher.identity())),
-    )
-    .await;
+    // Another process recovers the job and runs it again (the dead one's heartbeat
+    // expires).
+    expire_heartbeat(&pool, first.launcher.identity()).await;
     let second = worker_sharing(&redis, shared.clone(), |builder| {
         builder
             .register(Nightly)
@@ -890,11 +886,7 @@ async fn x11_a_recovered_unique_member_is_counted_once() {
     })
     .await;
     first.launcher.abandon();
-    let () = cmd(
-        &pool,
-        &redis_cmd!("DEL", &keys::process(first.launcher.identity())),
-    )
-    .await;
+    expire_heartbeat(&pool, first.launcher.identity()).await;
     shared.gate.open();
     let second = worker_sharing(&redis, shared.clone(), |builder| builder).await;
     wait_for("the batch succeeded", Duration::from_secs(20), || async {
