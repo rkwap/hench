@@ -95,7 +95,7 @@ run() {
     sleep 0.05
   done
   local status=0
-  "$work/$1" "redis://127.0.0.1:$port/" "${kind_args[@]}" "$jobs" "$concurrency" >"$work/line" \
+  "$work/$1" "redis://127.0.0.1:$port/" "${kind_args[@]+"${kind_args[@]}"}" "$jobs" "$concurrency" >"$work/line" \
     || status=$?
   kill "$redis_pid"
   wait "$redis_pid" 2>/dev/null || true
