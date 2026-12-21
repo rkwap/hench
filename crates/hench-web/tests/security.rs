@@ -103,6 +103,44 @@ async fn pages_issue_a_token_cookie_and_embed_it_in_forms() {
 }
 
 #[tokio::test]
+async fn other_cookies_may_hold_any_bytes() {
+    // An application on the same host may set `user=José` (UTF-8, or Latin-1 from an old
+    // server): browsers send it in the one Cookie header they have, next to the token.
+    let app = App::new().await;
+    let cookie = |other: &[u8], token: &[u8]| {
+        http::HeaderValue::from_bytes(&[b"user=", other, b"; hench_csrf=", token].concat()).unwrap()
+    };
+    for other in ["José".as_bytes(), b"Jos\xe9"] {
+        let (job, score) = add_retry(&app, &jid()).await;
+        let page = Request::get("/retries")
+            .header("cookie", cookie(other, TOKEN.as_bytes()))
+            .body(Body::empty())
+            .unwrap();
+        let page = app.send(page).await;
+        assert!(page.cookie("hench_csrf").is_none(), "the token is kept");
+        assert_eq!(page.attrs("input[name=_csrf]", "value")[0], TOKEN);
+
+        let key = key(&job, score);
+        let fields = [("key", key.as_str()), ("delete", "1")];
+        let mut post = post_request("/retries", &fields, TOKEN, TOKEN);
+        post.headers_mut()
+            .insert("cookie", cookie(other, TOKEN.as_bytes()));
+        app.send(post).await.assert_status(StatusCode::SEE_OTHER);
+        assert_eq!(zcard(&app, "retry").await, 0);
+    }
+
+    // A token cookie with such bytes is no token, even when the form repeats what it reads as.
+    let broken = [&TOKEN.as_bytes()[..61], b"\xff"].concat();
+    let shown = String::from_utf8_lossy(&broken);
+    assert_eq!(shown.len(), TOKEN.len());
+    let mut post = post_request("/retries", &[("delete", "1")], TOKEN, &shown);
+    post.headers_mut().insert("cookie", cookie(b"x", &broken));
+    let res = app.send(post).await;
+    res.assert_status(StatusCode::FORBIDDEN);
+    assert!(res.cookie("hench_csrf").is_some(), "a new token");
+}
+
+#[tokio::test]
 async fn cross_site_navigations_keep_the_token_of_open_pages() {
     // web-security-4: with a `SameSite=Strict` cookie, a link from another site (chat, a
     // ticket, an SSO redirect) arrived without it; the dashboard issued a new token whose
