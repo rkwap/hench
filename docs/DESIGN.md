@@ -1637,7 +1637,9 @@ and the message), so a `retry: false` batch member's failure summary names its e
   or after the year 10000 are refused; prints the jid (or `{"jid", "at"}`). A raw push by class
   name: `hench` has no registry of the application's job types, so their declared queue and
   options do not apply (queue `default`, the default retries) unless `--queue`/`--retry` give
-  them; without `--queue` it warns on standard error. Its help says so.
+  them; without `--queue` it warns on standard error. Its help says so. A blank `--queue` and
+  control characters in the class or the queue are refused, as by `POST /jobs` (`hench periodic
+  add` too).
 - The binary links the `tls` feature by default (`rediss://`).
 
 ### The pro features in the dashboard, the server and the metrics

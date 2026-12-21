@@ -213,6 +213,16 @@ fn processes_word(count: usize) -> String {
     }
 }
 
+/// Refuses the job names the JSON API refuses: control characters in the class (`field` says
+/// how it was given) or the queue, and a blank queue (`--queue "$QUEUE"` with the variable
+/// unset), which would silently mean `default`.
+pub(crate) fn check_names(field: &str, class: &str, queue: Option<&str>) -> anyhow::Result<()> {
+    json_api::not_blank("--queue", queue)
+        .and_then(|()| json_api::no_controls(field, Some(class)))
+        .and_then(|()| json_api::no_controls("--queue", queue))
+        .map_err(anyhow::Error::msg)
+}
+
 /// `hench enqueue <class> [--args JSON] [--queue Q] [--in DELAY | --at TIME] [--retry R]`.
 ///
 /// A raw push by class name: `hench` has no registry of the application's job types, so the
@@ -220,6 +230,7 @@ fn processes_word(count: usize) -> String {
 /// which is worth a warning: a job type declared for another queue would wait there for a
 /// worker that never comes.
 pub async fn enqueue<W: Write>(api: &Api, args: EnqueueArgs, out: &mut W) -> anyhow::Result<()> {
+    check_names("CLASS", &args.class, args.queue.as_deref())?;
     let mut job = JobPayload::new(args.class, args.args.0);
     match args.queue {
         Some(queue) => job.queue = queue,

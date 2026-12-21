@@ -637,6 +637,31 @@ async fn jobs_can_be_pushed() {
 }
 
 #[tokio::test]
+async fn names_the_json_api_refuses_are_refused_on_the_command_line() {
+    let redis = TestRedis::start().await;
+    let api = Api::new(redis.pool().await);
+    for (class, queue, expected) in [
+        ("X", "", "`--queue` must not be empty"),
+        ("X", " ", "`--queue` must not be empty"),
+        ("X", "q\nx", "`--queue` must not contain control characters"),
+        ("X\u{1b}[31m", "q", "must not contain control characters"),
+    ] {
+        for args in [
+            &["enqueue", class, "--queue", queue][..],
+            &[
+                "periodic", "add", "nightly", "--cron", "@daily", "--class", class, "--queue",
+                queue,
+            ],
+        ] {
+            let error = run(&redis, args).await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
+    }
+    assert!(api.queues().await.unwrap().is_empty());
+    assert_eq!(api.periodic().size().await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn unreachable_redis_is_a_clear_error() {
     let mut redis = TestRedis::start().await;
     redis.stop();

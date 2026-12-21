@@ -906,6 +906,7 @@ async fn remove<W: Write>(api: &Api, args: &RemoveArgs, out: &mut W) -> anyhow::
 
 /// The dynamic schedule `add` describes.
 pub(crate) fn periodic_of(args: &AddArgs) -> anyhow::Result<Periodic> {
+    super::check_names("--class", &args.class, args.queue.as_deref())?;
     let mut periodic = match (&args.cron, args.every) {
         (Some(expression), None) => {
             let periodic = Periodic::cron(&args.name, expression);
