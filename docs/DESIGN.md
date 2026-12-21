@@ -1187,17 +1187,18 @@ Implementation (api lane):
 Removals: every single-job delete and kill (`JobSet::delete_by_value` and what calls it,
 `SortedEntry::kill`, `DeadSet::kill`/`kill_with_error`, `JobRecord::delete`) first counts a
 batch member as dead (`batch::api::before_removal`, reasons `deleted`/`killed`; a member that is
-no longer in its queue or set is left alone, and the call answers `false`), then removes
-the job with the unique module's script when the job holds a lock (`unique::api::delete_from_set`,
-`delete_from_queue`, `kill_from_set`, each `None` when it has nothing to do), then dispatches the
-batch events (`batch::api::after_removal`). Jobs that are neither members nor unique are not even
-parsed (`api::featured_job`). `kill_all` accounts each chunk right after `MOVE_LOWEST` moved it
-(the move chooses the chunk), releases the chunk's locks (`unique::api::release_many`), then
-dispatches. `Queue::clear` and `JobSet::clear` touch neither. The feature factories
-(`Api::unique_locks`, `periodic`, `batches`, `limits`) and the `JobRecord` accessors
-(`unique`, `periodic`, `batch_callback`, `limited`, `throttle`) come with the features
-(`api/<feature>.rs`); `api::events` reads the per-minute counters (minute periods up to 8 h,
-`Error::Config` beyond).
+no longer in its queue or set is left alone, and the call answers `false`), then removes the job
+with the unique module's script when the job holds a lock (`unique::api::delete_from_set`,
+`delete_from_queue`, `kill_from_set`, each `None` when it has nothing to do; `DeadSet::kill` and
+`kill_with_error`, which remove nothing, release the lock with `release_many` once the job is in
+the morgue), then dispatches the batch events (`batch::api::after_removal`). Jobs that are
+neither members nor unique are not even parsed (`api::featured_job`). `kill_all` accounts each
+chunk right after `MOVE_LOWEST` moved it (the move chooses the chunk), releases the chunk's
+locks (`unique::api::release_many`), then dispatches. `Queue::clear` and `JobSet::clear` touch
+neither. The feature factories (`Api::unique_locks`, `periodic`, `batches`, `limits`) and the
+`JobRecord` accessors (`unique`, `periodic`, `batch_callback`, `limited`, `throttle`) come with
+the features (`api/<feature>.rs`); `api::events` reads the per-minute counters (minute periods
+up to 8 h, `Error::Config` beyond).
 
 ## 8. Testing support
 
