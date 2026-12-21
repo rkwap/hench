@@ -595,7 +595,7 @@ Spine details:
   also asks again after a timeout or a dropped or refused connection; every dedicated connection
   (`blocking_conn`: fetchers, the liveness thread) asks afresh, since one is opened after an
   error. A lookup that finds a new address drops the shared connections. Lookups run one at a
-  time and callers waiting for one take its result. No sentinel knowing the service fails at
+  time and callers waiting for one take its result, a failure included. No sentinel knowing the service fails at
   once (`MasterNameNotFoundBySentinel`); a sentinel naming a server that is not a primary (a
   failover under way) or no sentinel answering is transient. `RedisConfig::connection_info`
   refuses Sentinel URLs (they name no single server), and `rediss+sentinel://` (or a

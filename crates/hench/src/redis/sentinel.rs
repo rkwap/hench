@@ -271,6 +271,8 @@ struct Primary {
     addr: Option<ConnectionAddr>,
     /// The number of lookups done.
     lookups: u64,
+    /// Why the last lookup failed, if it did.
+    failure: Option<RedisError>,
 }
 
 /// What a sentinel says about the service.
@@ -341,22 +343,29 @@ impl SentinelTarget {
     }
 
     /// Asks the sentinels for the primary, and remembers it; callers that wait for a lookup
-    /// under way take its result. Returns the primary, and `true` if it is not the one found
+    /// under way take its result, a failure included (else each would wait for the lookups of
+    /// all those before it, while no sentinel answers). Returns the primary, and `true` if it is not the one found
     /// before (a failover moved it).
     pub(super) async fn lookup(&self) -> RedisResult<(Client, bool)> {
         let before = self.lock().lookups;
         let _turn = self.lookup.lock().await;
         {
             let primary = self.lock();
-            if primary.lookups != before
-                && let Some(client) = &primary.client
-            {
-                return Ok((client.clone(), false));
+            if primary.lookups != before {
+                if let Some(client) = &primary.client {
+                    return Ok((client.clone(), false));
+                }
+                if let Some(error) = &primary.failure {
+                    return Err(error.clone());
+                }
             }
         }
-        let client = self.ask().await?;
-        let addr = client.get_connection_info().addr().clone();
+        let found = self.ask().await;
         let mut primary = self.lock();
+        primary.lookups = primary.lookups.wrapping_add(1);
+        primary.failure = found.as_ref().err().cloned();
+        let client = found?;
+        let addr = client.get_connection_info().addr().clone();
         let moved = match &primary.addr {
             None => {
                 tracing::info!(service = %self.service, primary = %addr, "Redis Sentinel names the primary");
@@ -375,7 +384,6 @@ impl SentinelTarget {
         };
         primary.client = Some(client.clone());
         primary.addr = Some(addr);
-        primary.lookups = primary.lookups.wrapping_add(1);
         Ok((client, moved))
     }
 

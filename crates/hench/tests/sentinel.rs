@@ -7,7 +7,7 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use hench::prelude::*;
@@ -108,6 +108,8 @@ async fn named_primary(port: u16) -> Option<u16> {
 struct FakeSentinel {
     port: u16,
     primary: Arc<AtomicU16>,
+    /// Connections accepted, one per question.
+    asked: Arc<AtomicUsize>,
     accept: tokio::task::JoinHandle<()>,
 }
 
@@ -115,10 +117,11 @@ impl FakeSentinel {
     async fn start() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let primary = Arc::new(AtomicU16::new(0));
-        let named = primary.clone();
+        let (primary, asked) = (Arc::new(AtomicU16::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (named, count) = (primary.clone(), asked.clone());
         let accept = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
                 let named = named.clone();
                 tokio::spawn(async move {
                     let (reader, mut writer) = stream.into_split();
@@ -151,6 +154,7 @@ impl FakeSentinel {
         Self {
             port,
             primary,
+            asked,
             accept,
         }
     }
@@ -203,6 +207,28 @@ async fn clients_follow_the_primary_when_the_old_one_goes_silent() {
     })
     .await;
     assert!(queue_size(&new.pool().await, "default").await >= 1);
+}
+
+/// Callers that wait for a lookup under way share its failure: while no sentinel answers, they
+/// fail together instead of asking one after the other.
+#[tokio::test]
+async fn a_failed_lookup_is_shared_by_the_callers_waiting_for_it() {
+    let sentinel = FakeSentinel::start().await;
+    let pool = RedisPool::lazy(sentinel.config()).unwrap();
+    // Polled in turn: the first one asks, and the others wait for it.
+    let results = futures::future::join_all((0..10).map(|_| pool.conn())).await;
+    assert!(
+        results
+            .iter()
+            .all(|result| matches!(result, Err(Error::Redis(error))
+            if error.is_timeout())),
+        "{:?}",
+        results.iter().map(|r| r.as_ref().err()).collect::<Vec<_>>()
+    );
+    assert_eq!(sentinel.asked.load(Ordering::SeqCst), 1);
+    // A later caller asks again.
+    assert!(pool.conn().await.is_err());
+    assert_eq!(sentinel.asked.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
