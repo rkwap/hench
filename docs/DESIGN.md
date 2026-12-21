@@ -2207,7 +2207,8 @@ Redis and fire the same way, from a leaderless poller in every worker.
   poller. A paused or deleted schedule found in the due index leaves it through
   `PERIODIC_UNINDEX`, which checks and removes in one step. Redis outages go through
   `Engine::periodic_outage` (`could not
-  enqueue periodic jobs`); a panic restarts the loop after a second (`periodic poller crashed;
+  enqueue periodic jobs`), as do ticks that client middleware fails (one episode until the try
+  after the lease succeeds); a panic restarts the loop after a second (`periodic poller crashed;
   restarting it`); the loop stops with the engine. Logs: `enqueued periodic job` (info, debug
   under a minute), `periodic job enqueued late` (warn, > 60 s), `periodic ticks were missed`.
 - **Registration** (code schedules): at start, every process that defines schedules or sets

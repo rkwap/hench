@@ -160,6 +160,10 @@ mod running {
         /// Schedules whose `next` was not a tick of their timetable, already warned about (name,
         /// digest).
         disagreed: HashSet<(String, String)>,
+        /// Schedules whose last tick could not be enqueued for a reason of their own (client
+        /// middleware failing, a key of the wrong type), since when: retried when their lease
+        /// ends.
+        failing: HashMap<String, Instant>,
         /// Consecutive failed polls.
         failures: u32,
     }
@@ -205,7 +209,9 @@ mod running {
                     None => break,
                     Some(Ok(Ok(idle))) => {
                         poller.failures = 0;
-                        engine.periodic_outage.succeeded();
+                        if !poller.has_failing() {
+                            engine.periodic_outage.succeeded();
+                        }
                         idle
                     }
                     Some(Ok(Err(error))) => {
@@ -275,6 +281,8 @@ mod running {
         Other,
         /// A definition this process cannot read (left to others, or parked).
         Unreadable,
+        /// The tick could not be enqueued (reported): tried again when the lease ends.
+        Failed,
     }
 
     impl Poller {
@@ -326,8 +334,21 @@ mod running {
                 skip: HashMap::new(),
                 warned: HashSet::new(),
                 disagreed: HashSet::new(),
+                failing: HashMap::new(),
                 failures: 0,
             }
+        }
+
+        /// Whether a schedule that failed waits for its next try: the episode of failures is not
+        /// over because a poll found nothing else to do. Another process may take that try, so a
+        /// failure counts until its lease and a poll have passed.
+        fn has_failing(&mut self) -> bool {
+            let config = &self.engine.config;
+            let retried = config
+                .periodic_lease
+                .saturating_add(config.periodic_poll_interval);
+            self.failing.retain(|_, since| since.elapsed() < retried);
+            !self.failing.is_empty()
         }
 
         fn needs_registration(&self) -> bool {
@@ -612,9 +633,14 @@ mod running {
                     // would hand it back at once.
                     unreadable += 1;
                 } else {
-                    match self.fire(&name, score, leased.now_ms).await? {
+                    let handled = self.fire(&name, score, leased.now_ms).await?;
+                    self.failing.remove(&name);
+                    match handled {
                         Handled::Enqueued => enqueued += 1,
                         Handled::Unreadable => unreadable += 1,
+                        Handled::Failed => {
+                            self.failing.insert(name, Instant::now());
+                        }
                         Handled::Other => {}
                     }
                 }
@@ -1034,7 +1060,7 @@ mod running {
                     engine
                         .periodic_outage
                         .failed_with_job(&engine.config, error, Some(&jobstr));
-                    return Ok(Some(Handled::Other));
+                    return Ok(Some(Handled::Failed));
                 }
             };
             let late_ms = now_ms - tick * 1_000;
@@ -1095,7 +1121,7 @@ mod running {
                     engine
                         .periodic_outage
                         .failed_with_job(&engine.config, error, Some(&jobstr));
-                    return Ok(Some(Handled::Other));
+                    return Ok(Some(Handled::Failed));
                 }
             };
             let quiet = compiled
