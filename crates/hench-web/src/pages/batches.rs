@@ -593,7 +593,8 @@ pub(crate) struct BatchPath {
     bid: String,
 }
 
-/// `GET /batches/{bid}[?failures=N][&children=N]`: 404 for a batch that does not exist.
+/// `GET /batches/{bid}[?failures=N][&children=N]`: 404 for a batch that does not exist; a page
+/// past the end shows the last one.
 pub(crate) async fn detail(ctx: Ctx, Path(BatchPath { bid }): Path<BatchPath>) -> Response {
     let result = render_detail(&ctx, &bid).await;
     super::finish(&ctx, result)
@@ -639,7 +640,14 @@ async fn render_detail(ctx: &Ctx, bid: &str) -> WebResult<Response> {
     };
     let base = batch_url(ctx, bid);
     let (failures_page, children_page) = (number("failures"), number("children"));
-    let failed = batches.failures(bid, failures_page, PER_PAGE).await?;
+    // Past the end (failures were retried or skipped meanwhile): the last page instead, as in
+    // the lists (`failures` answers with the first one).
+    let mut failed = batches.failures(bid, failures_page, PER_PAGE).await?;
+    if failed.number < failures_page && failed.total > 0 {
+        let last = usize::try_from(failed.total_pages()).unwrap_or(usize::MAX);
+        failed = batches.failures(bid, last, PER_PAGE).await?;
+    }
+    let failures_page = failed.number;
     let pending_jids = batches.pending_jids(bid, PER_PAGE).await?;
     let located = locate(api, &failed.items).await?;
     let failures: Vec<FailureRow> = failed
@@ -649,6 +657,7 @@ async fn render_detail(ctx: &Ctx, bid: &str) -> WebResult<Response> {
         .map(|(member, key)| failure_row(ctx, member, key))
         .collect();
     let all_children = batches.children(bid).await?;
+    let children_page = children_page.min(all_children.len().div_ceil(PER_PAGE).max(1));
     let children: Vec<BatchRow> = all_children
         .iter()
         .skip((children_page - 1).saturating_mul(PER_PAGE))
