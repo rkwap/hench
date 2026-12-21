@@ -373,6 +373,30 @@ async fn shutdown_closes_what_is_left_after_its_timeout() {
 }
 
 #[tokio::test]
+async fn limits_at_their_maximum_mean_no_limit() {
+    // Adding them to the current time overflowed: a connection, and the shutdown, panicked.
+    let server = Server::start(&[], no_redis(), |limits| {
+        *limits = Limits {
+            max_connections: usize::MAX,
+            header_timeout: Duration::MAX,
+            body_timeout: Duration::MAX,
+            write_timeout: Duration::MAX,
+            shutdown_timeout: Duration::MAX,
+        };
+    })
+    .await;
+    let mut stream = server.connect().await;
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let (status, _) = read_response(&mut stream).await;
+    assert!(status.starts_with("HTTP/1.1 503"), "{status}");
+    server.signal();
+    server.stopped_within(Duration::from_secs(10)).await;
+}
+
+#[tokio::test]
 async fn a_second_signal_stops_the_server_at_once() {
     let server = Server::start(&[], no_redis(), |limits| {
         limits.header_timeout = Duration::from_secs(60);
