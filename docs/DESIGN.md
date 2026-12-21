@@ -2229,7 +2229,8 @@ Redis and fire the same way, from a leaderless poller in every worker.
   table's keys (not its `on_conflict`: a schedule's ticks drop duplicates); arguments that do
   not fit the job type are refused.
 - **API.** `Api::periodic() -> PeriodicSet`: `size`, `summary(late_after)` (`PeriodicSummary`:
-  total, active, late, next due; indexes only), `page(n, size)` (by name), `entries()`, `get`,
+  total, active, late, next due; indexes only), `page(n, size)` (by name), `entries()` (by name;
+  removing schedules meanwhile skips no other), `get`,
   `history(name, n)`, `upsert(&Periodic) -> Upserted::{Created, Updated, Rescheduled,
   Unchanged}` (dynamic; a code schedule's name is refused; compare-and-set on the digest with
   back-off, then the last upsert wins), `remove` (dynamic only), `remove_any`, `pause`, `unpause`
