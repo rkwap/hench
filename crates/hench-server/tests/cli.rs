@@ -748,6 +748,68 @@ async fn the_binary_prints_stats() {
     assert!(String::from_utf8_lossy(&failed.stderr).contains("hench: no live process"));
 }
 
+#[tokio::test]
+async fn a_reader_that_stops_early_is_not_a_failure() {
+    // `hench queues | head -1` said "Broken pipe" and failed, and so did `hench enqueue` with
+    // the job pushed.
+    let redis = TestRedis::start().await;
+    let api = seed(&redis).await;
+    for args in [
+        &["queues"][..],
+        &["queues", "--json"],
+        &["enqueue", "X", "--queue", "piped"],
+    ] {
+        let mut child = tokio::process::Command::new(binary())
+            .args(args)
+            .env("HENCH_REDIS_URL", redis.url())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        // Closed before the command has connected to Redis.
+        drop(child.stdout.take());
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+    assert_eq!(api.queue("piped").size().await.unwrap(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn output_that_cannot_be_written_is_a_failure_and_logs_are_not() {
+    let redis = TestRedis::start().await;
+    let api = seed(&redis).await;
+    let full = || -> Stdio {
+        let device = std::fs::File::options().write(true).open("/dev/full");
+        device.unwrap().into()
+    };
+    // Not `Command::output`, which pipes both streams whatever they were set to.
+    let hench = |args: &[&str], stdout: Stdio, stderr: Stdio| {
+        tokio::process::Command::new(binary())
+            .args(args)
+            .env("HENCH_REDIS_URL", redis.url())
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+            .unwrap()
+            .wait_with_output()
+    };
+    // Output lost to a full disk is an error.
+    let output = hench(&["queues"], full(), Stdio::piped()).await.unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("No space left"), "{stderr}");
+    // Error messages and logs that cannot be written do not panic: the exit code still says
+    // what happened, and the job (whose push logs a warning first) is still pushed.
+    for (args, code) in [(&["quiet", "nobody"][..], 1), (&["enqueue", "X"], 0)] {
+        let output = hench(args, Stdio::piped(), full()).await.unwrap();
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
+    }
+    assert_eq!(api.queue("default").size().await.unwrap(), 1);
+}
+
 /// Sends a bare HTTP/1.1 request and returns the status line and the body.
 async fn http_get(address: &str, path: &str) -> (String, String) {
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
