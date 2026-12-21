@@ -241,6 +241,68 @@ async fn hostile_text_is_escaped_and_long_text_cut() {
 }
 
 #[tokio::test]
+async fn pages_past_the_end_of_a_batch_s_lists_show_the_last_one() {
+    let app = App::new().await;
+    let bid = Batch::new(&client(&app))
+        .jobs(|jobs| async move {
+            Member::perform_async(&jobs, ("ok".to_owned(),)).await?;
+            Ok::<_, hench::Error>(())
+        })
+        .await
+        .unwrap()
+        .bid;
+    // 27 failures and 27 child batches: two pages of each.
+    let mut pipe = hench::redis_rs::pipe();
+    for index in 0..27 {
+        let child = format!("{index:024x}");
+        pipe.hset(
+            hench::keys::batch_failed(&bid),
+            format!("jid-{index:02}"),
+            serde_json::json!({"class": "Mail", "at": 1_000 - index}).to_string(),
+        )
+        .sadd(hench::keys::batch_kids(&bid), &child)
+        .hset(hench::keys::batch(&child), "v", 1)
+        .hset(hench::keys::batch(&child), "created_at", index);
+    }
+    let mut conn = app.pool.conn().await.unwrap();
+    let () = pipe.query_async(&mut conn).await.unwrap();
+
+    let failures = "section[aria-labelledby=failures-heading]";
+    let children = "section[aria-labelledby=children-heading]";
+    let rows = |res: &common::Res, section: &str| res.texts(&format!("{section} tbody th"));
+    let page = |res: &common::Res, section: &str| {
+        res.texts(&format!("{section} .pager-current"))
+            .first()
+            .cloned()
+    };
+    let last = app
+        .get(&format!("/batches/{bid}?failures=2&children=2"))
+        .await;
+    for query in [
+        "failures=9&children=9",
+        "failures=99999999999&children=99999999999",
+    ] {
+        let res = app.get(&format!("/batches/{bid}?{query}")).await;
+        res.assert_status(StatusCode::OK);
+        for section in [failures, children] {
+            assert_eq!(rows(&res, section).len(), 2, "{query} {section}");
+            assert_eq!(rows(&res, section), rows(&last, section));
+            assert_eq!(page(&res, section).as_deref(), Some("Page 2 of 2"));
+        }
+        // Each pager keeps the other list where it is shown.
+        let links = res.attrs(&format!("{children} .pager a[rel=prev]"), "href");
+        assert_eq!(links[0], format!("/batches/{bid}?failures=2&children=1"));
+    }
+    // A batch without failures or children has nothing to go back to.
+    let child = app
+        .get(&format!("/batches/{:024x}?failures=3&children=3", 1))
+        .await;
+    child.assert_status(StatusCode::OK);
+    assert_eq!(child.texts(&format!("{failures} .empty")).len(), 1);
+    assert_eq!(child.texts(&format!("{children} .empty")).len(), 1);
+}
+
+#[tokio::test]
 async fn a_batch_page_shows_its_facts_failures_children_and_pending_jobs() {
     let app = App::new().await;
     let (_hench, launcher, _done) = worker(&app).await;
