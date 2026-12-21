@@ -8,23 +8,27 @@ const { chromium } = require('playwright');
 const { check, done, eventually } = require('./support');
 
 // Answers the page's polls of /stats with the counters of `stats` (which a test changes), and
-// polls on demand: `page.clock` stands still in between.
+// polls on demand: the page's clock is paused, so that it polls once as it loads, then once per
+// `refresh()`.
 async function controlled(browser, base) {
   const page = await browser.newPage();
   const stats = { processed: 100, failed: 0 };
   await page.route('**/stats', (route) => route.fulfill({
     json: { hench: stats, redis: {}, server_utc_time: '12:00:00 UTC', server_time: '2026-01-01T12:00:00Z' },
   }));
-  await page.clock.install();
+  await page.clock.install({ time: new Date('2026-01-01T12:00:00Z') });
+  await page.clock.pauseAt(new Date('2026-01-01T12:00:01Z'));
   await page.goto(base);
-  // Waits until the page shows the counters' latest values, polling as the seconds pass.
+  const shown = async () => {
+    const total = stats.processed.toLocaleString('en');
+    check(await eventually(page, `document.querySelector('[data-total="processed"]').textContent === '${total}'`), `the page shows ${total} processed`);
+  };
   const refresh = async () => {
     await page.clock.runFor(1_000);
-    const shown = `document.querySelector('[data-total="processed"]').textContent === '${stats.processed.toLocaleString('en')}'`;
-    check(await eventually(page, shown), `a refresh shows ${stats.processed} processed`);
+    await shown();
   };
-  await refresh();
-  return { page, stats, refresh };
+  await shown();
+  return { page, stats, shown, refresh };
 }
 
 (async () => {
@@ -106,12 +110,12 @@ async function controlled(browser, base) {
         point: document.querySelector('#live-chart .chart-tooltip:not([hidden]) strong')?.textContent,
       }));
       let state = await explored();
-      check(state.focused && state.point === '3', `the second point is explored (${JSON.stringify(state)})`);
+      check(state.focused && state.point === '5', `the second point is explored (${JSON.stringify(state)})`);
       stats.processed = 111;
       await refresh();
       state = await explored();
       check(state.focused, 'a refresh leaves the focus on the chart');
-      check(state.point === '3', `the tooltip stays on its point (${state.point})`);
+      check(state.point === '5', `the tooltip stays on its point (${state.point})`);
       await page.keyboard.press('End');
       state = await explored();
       check(state.point === '1', `the keyboard reaches the new point (${state.point})`);
@@ -120,7 +124,7 @@ async function controlled(browser, base) {
 
     // Jobs that ran while the tab was hidden, then while the refresh failed.
     {
-      const { page, stats, refresh } = await controlled(browser, fast);
+      const { page, stats, shown, refresh } = await controlled(browser, fast);
       const latest = () => page.evaluate(() => document.getElementById('live-status').textContent);
       stats.processed = 102;
       await refresh();
@@ -134,11 +138,17 @@ async function controlled(browser, base) {
       await page.clock.runFor(3_000);
       stats.processed = 50_000;
       await hide(false);
-      check(await eventually(page, `document.querySelector('[data-total="processed"]').textContent === '50,000'`), 'the totals are up to date once the tab is shown again');
+      await shown();
       check((await latest()).includes(' 2 processed'), `the jobs of the hidden time are no point of the chart (${await latest()})`);
       stats.processed = 50_004;
       await refresh();
       check((await latest()).includes(' 4 processed'), `the chart goes on from there (${await latest()})`);
+      stats.processed = 50_014;
+      await refresh();
+      const ticks = await page.$$eval('#live-chart text.tick[text-anchor=end]', (texts) => texts.map((text) => text.textContent).filter((text) => !text.includes(':')));
+      check(ticks.length > 2 && ticks.every((tick) => /^\d+$/.test(tick)), `the axis counts whole jobs (${ticks})`);
+      stats.processed = 50_018;
+      await refresh();
 
       await page.route('**/stats', (route) => route.abort(), { times: 1 });
       await page.clock.runFor(1_000);

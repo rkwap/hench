@@ -1,8 +1,10 @@
 // At phone width names stay readable: job classes and queue names are not broken every few
-// letters (`overflow-wrap: anywhere` squeezed their columns to a few pixels; web-functional-11).
+// letters (`overflow-wrap: anywhere` squeezed their columns to a few pixels; web-functional-11),
+// nor are limit names and batch ids.
 // Muted labels on the secondary surface reach WCAG AA contrast (4.5:1) in both themes
 // (web-functional-15). The header's tabs are in sight at every width, or fade out.
-// Usage: node layout.js <dashboard URL with retries, a queue and an embedded process>
+// Usage: node layout.js <dashboard URL with retries, a queue, an embedded process, a limit and a
+// batch>
 const { chromium } = require('playwright');
 const { check, done, contrast } = require('./support');
 
@@ -31,12 +33,17 @@ async function contrasts(page, selector) {
   const browser = await chromium.launch();
   try {
     const phone = await browser.newPage({ viewport: { width: 390, height: 900 }, colorScheme: 'light' });
-    for (const [path, selector] of [['/retries', 'tbody .job-class'], ['/queues', 'tbody .queue-name'], ['/queues/maintenance', 'tbody .job-class']]) {
+    for (const [path, selector] of [['/retries', 'tbody .job-class'], ['/queues', 'tbody .queue-name'], ['/queues/maintenance', 'tbody .job-class'], ['/limits', 'tbody .limit-name'], ['/batches', 'tbody .batch-bid']]) {
       await phone.goto(base + path);
       const names = await phone.evaluate((selector) =>
         Array.from(document.querySelectorAll(selector)).map((node) => ({
           text: node.textContent.trim(),
-          lines: node.getClientRects().length,
+          // Of its text: a block has one box, however many lines are in it.
+          lines: (() => {
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            return new Set(Array.from(range.getClientRects()).map((box) => Math.round(box.top))).size;
+          })(),
         })), selector);
       check(names.length > 0, `${path} lists names`);
       for (const name of names) {
