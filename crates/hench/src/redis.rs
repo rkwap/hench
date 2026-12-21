@@ -881,12 +881,13 @@ pub(crate) enum RetryAction {
 const FAILOVER_CODES: [&str; 3] = ["READONLY", "NOREPLICAS", "UNBLOCKED"];
 
 /// Error codes with which a server refuses commands for a while (loading its data, busy, its
-/// primary down): worth trying again when connecting.
+/// primary down): worth trying again when connecting, or when an earlier send of the same command
+/// may have been applied.
 const TRANSIENT_CODES: [&str; 5] = ["LOADING", "BUSY", "MASTERDOWN", "TRYAGAIN", "CLUSTERDOWN"];
 
 /// `true` for connection errors that trying again may fix: the server cannot be reached or
 /// is not ready. Others (authentication, an unknown database, a client configuration) cannot.
-fn is_transient(error: &RedisError) -> bool {
+pub(crate) fn is_transient(error: &RedisError) -> bool {
     error.is_io_error()
         || error.is_timeout()
         || error.is_connection_dropped()

@@ -24,7 +24,7 @@ use crate::client::{Client, ClientMode, PushResult, Stored};
 use crate::error::{Error, Result};
 use crate::payload::{JobPayload, now_millis, now_secs_f64};
 use crate::pro::{Classified, Fetched};
-use crate::redis::{RedisPool, RetryAction, retry_action};
+use crate::redis::{RedisPool, RetryAction, is_transient, retry_action};
 use crate::testing::InlineExecutor;
 use crate::unique::{OnConflict, UniqueOption};
 
@@ -354,7 +354,8 @@ fn committed(plan: &Plan, duplicates: Vec<(String, String)>) -> Committed {
 /// it) and an error before anything could reach Redis are definite; a timeout, or a connection
 /// lost after the request left, may have applied the commit, so it is sent again (the commit id
 /// makes the repeat a no-op), with backoff, until `timeout` passes
-/// ([`BatchError::Unconfirmed`]). A failover's refusal (`READONLY`) is sent again on the new
+/// ([`BatchError::Unconfirmed`]), also past a server that is not ready to answer meanwhile
+/// (`LOADING` after a restart, `BUSY`). A failover's refusal (`READONLY`) is sent again on the new
 /// primary. Returns the reply, and whether an earlier send may have applied the commit (an
 /// `already` reply then means that it did).
 async fn send(
@@ -378,6 +379,9 @@ async fn send(
                         return Err(refusal);
                     }
                     match sent(&error) {
+                        // A server not ready to run this send (loading its data, busy) says
+                        // nothing about an earlier one, which it may have applied.
+                        Sent::Definite if maybe_applied && is_transient(&error) => {}
                         Sent::Definite => return Err(Error::Redis(error)),
                         Sent::Unknown => maybe_applied = true,
                         Sent::Failover => redis.reconnect(),

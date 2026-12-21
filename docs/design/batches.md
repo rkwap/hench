@@ -967,7 +967,9 @@ Every script that can change a batch's counts calls it: success, failure, skip, 
     (`already_applied = false`); to the first attempt, `already_applied = true`. No definite reply
     in time gives `BatchError::Unconfirmed { bid, commit_id }`, and the caller may commit again
     with that `commit_id`.
-  - Definite refusals (`OOM`, errors) return at once, like `push`.
+  - Definite refusals (`OOM`, errors) return at once, like `push`. After an unknown outcome, a
+    server that is not ready (`LOADING`, `BUSY`, ...) is asked again: it says nothing about the
+    earlier send.
 
 #### 2.5.4 Accounting scripts (processor and API; prototypes `succeeded.lua`, `failed.lua`, `skipped.lua`)
 
