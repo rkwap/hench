@@ -1542,6 +1542,8 @@ and the message), so a `retry: false` batch member's failure summary names its e
   `REDIS_PROVIDER`, `REDIS_URL`, `redis://127.0.0.1:6379`). One-shot commands connect with a
   single reconnection attempt so an unreachable Redis fails fast with "cannot reach Redis at
   <redacted URL>"; errors print `hench: <error>` and exit 1 (usage errors: clap, exit 2).
+  Output that cannot be written is an error too, except to a reader that stopped early
+  (`hench queues | head -1`), which exits 0.
   Logs go to standard error (`HENCH_LOG`, else `RUST_LOG`; default `info` for `web`, `warn`
   otherwise); command output goes to standard output.
 - `hench web [--bind 127.0.0.1:7420] [--username U --password P] [--read-only] [--prefix
