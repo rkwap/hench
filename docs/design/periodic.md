@@ -616,10 +616,11 @@ the `Periodic` applied (`JobOptions::apply_overrides`), then `J::options()` fill
 options make the job unique (or throttled) and no explicit key was set, `job::<J>(args)` evaluates
 `J::unique_key(&args)` (and `J::throttle_key(&args)`) at definition time and stores the result as the
 template's explicit `unique.key` (and `throttle.key`), because the fire-time normalization
-(`Client::prepare_push`) is untyped and would otherwise hash all the arguments. The firing process's
-`default_job_options` and client middleware still apply at push time (`Client::prepare_push`),
-exactly as for scheduled jobs; normalization then computes the digest and the throttle field from the
-template.
+(`Client::prepare_push`) is untyped and would otherwise hash all the arguments. For the same reason the
+uniqueness and the throttle of the defining client's `default_job_options` join the merge when `J` has a
+key for them (`Periodic::apply_default_options`). The firing process's `default_job_options` and client
+middleware still apply at push time (`Client::prepare_push`), as for any first push; normalization then
+computes the digest and the throttle field from the template.
 
 Name rules: 1–200 bytes, no control characters, no leading or trailing whitespace, and not `.`
 or `..` (the dashboard and the JSON API name schedules in URL paths, where those are dot
