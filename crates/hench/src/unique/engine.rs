@@ -115,7 +115,7 @@ pub(crate) async fn ack(fetcher: &Fetcher, work: &UnitOfWork, op: &LockOp) -> Re
     }
     let lock = &op.lock;
     let (inprogress, events, fetched) = (fetcher.inprogress_key(), events_key(), work.job());
-    let (_acked, status): (i64, i64) = fetcher
+    let (acked, status): (i64, i64) = fetcher
         .redis()
         .with_retry(|mut conn| {
             let events = &events;
@@ -139,7 +139,10 @@ pub(crate) async fn ack(fetcher: &Fetcher, work: &UnitOfWork, op: &LockOp) -> Re
             }
         })
         .await?;
-    note_status(lock, op.action, status, "acknowledged");
+    // 0: no longer in progress (acknowledged before, the reply lost): no lock work was done.
+    if acked == 1 {
+        note_status(lock, op.action, status, "acknowledged");
+    }
     Ok(())
 }
 
