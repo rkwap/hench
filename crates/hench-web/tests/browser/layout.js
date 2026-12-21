@@ -1,7 +1,7 @@
 // At phone width names stay readable: job classes and queue names are not broken every few
 // letters (`overflow-wrap: anywhere` squeezed their columns to a few pixels; web-functional-11).
 // Muted labels on the secondary surface reach WCAG AA contrast (4.5:1) in both themes
-// (web-functional-15).
+// (web-functional-15). The header's tabs are in sight at every width, or fade out.
 // Usage: node layout.js <dashboard URL with retries, a queue and an embedded process>
 const { chromium } = require('playwright');
 const { check, done, contrast } = require('./support');
@@ -45,6 +45,31 @@ async function contrasts(page, selector) {
       const overflow = await phone.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       check(overflow <= 0, `${path}: the page itself does not scroll sideways (${overflow} px)`);
     }
+
+    // The header's tabs: all in sight on tablets and small windows (they were cut off without a
+    // trace between 861 and 1200 px), and never stuck under the fading edge that says there are
+    // more of them.
+    const tabs = await browser.newPage();
+    for (const width of [1280, 1201, 1200, 1024, 960, 390]) {
+      await tabs.setViewportSize({ width, height: 900 });
+      await tabs.goto(base + '/busy');
+      const state = await tabs.evaluate(() => {
+        const nav = document.querySelector('.nav');
+        const edge = nav.getBoundingClientRect().right - 28;
+        const covered = () => Array.from(nav.querySelectorAll('a'))
+          .filter((tab) => tab.getBoundingClientRect().right > edge + 1)
+          .map((tab) => tab.textContent.trim());
+        const first = covered();
+        nav.scrollLeft = nav.scrollWidth;
+        return { first, scrolled: covered(), mask: getComputedStyle(nav).maskImage };
+      });
+      if (width >= 960) {
+        check(state.first.length === 0, `${width} px: every tab is in sight (not ${JSON.stringify(state.first)})`);
+      }
+      check(state.scrolled.length === 0, `${width} px: the tabs scroll into full view (not ${JSON.stringify(state.scrolled)})`);
+      check(/gradient/.test(state.mask), `${width} px: tabs that do not fit fade out (${state.mask})`);
+    }
+    await tabs.close();
 
     for (const scheme of ['light', 'dark']) {
       const page = await browser.newPage({ colorScheme: scheme });
