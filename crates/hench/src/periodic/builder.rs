@@ -136,7 +136,8 @@ impl Periodic {
 
     /// The job: `J` with these arguments; `J::options()` apply under the options set here.
     ///
-    /// When the merged options make the job unique (or throttled) without an explicit key,
+    /// When the merged options (the defining client's `default_job_options`, under the job
+    /// type's, under those set here) make the job unique (or throttled) without an explicit key,
     /// [`Job::unique_key`] (and [`Job::throttle_key`]) of these arguments is stored as the
     /// template's key, so that every process fires the same lock (and throttle key) as a typed
     /// push.
@@ -199,6 +200,31 @@ impl Periodic {
         self.typed_unique_key = unique_key;
         self.typed_throttle_key = throttle_key;
         Ok(())
+    }
+
+    /// Applies the uniqueness and the throttle of `defaults`, the default job options of the
+    /// client defining the schedule, under the rest where the job type has a key for them: the
+    /// firing process merges its own defaults into the template, but cannot compute typed keys (it
+    /// would lock, or throttle, on all the arguments). A default `on_conflict` is left out, as in
+    /// [`Periodic::apply_job_type`].
+    pub(crate) fn apply_default_options(&mut self, defaults: &JobOptions) {
+        let Some(options) = &mut self.class_options else {
+            return;
+        };
+        let mut lower = JobOptions::new();
+        if self.typed_unique_key.is_some()
+            && let Some(UniqueOption::Enabled(unique)) = &defaults.unique
+        {
+            let mut unique = unique.clone();
+            unique.on_conflict = None;
+            lower.unique = Some(unique.into());
+        }
+        if self.typed_throttle_key.is_some()
+            && let Some(throttle @ ThrottleOption::Enabled { .. }) = &defaults.throttle
+        {
+            lower.throttle = Some(throttle.clone());
+        }
+        *options = lower.merge(options);
     }
 
     /// Job options for the enqueued jobs, over those set before (they win over the job type's
@@ -423,8 +449,10 @@ impl Periodic {
     /// uniqueness), as the poller would: for tests, with fake or inline clients. Returns the
     /// jid, or `None` when middleware stopped the push or the job is a duplicate.
     pub async fn enqueue(&self, client: &Client, tick: SystemTime) -> Result<Option<String>> {
-        self.validate()?;
-        client.push(self.payload(tick)?).await
+        let mut periodic = self.clone();
+        periodic.apply_default_options(client.default_job_options());
+        periodic.validate()?;
+        client.push(periodic.payload(tick)?).await
     }
 
     /// The error of this schedule, for `reason`.

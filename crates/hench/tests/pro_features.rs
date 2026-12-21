@@ -328,6 +328,64 @@ async fn x2_periodic_templates_carry_the_typed_keys() {
     assert_feature_keys_expire(&redis).await;
 }
 
+/// The typed keys also apply when only the client's default job options make the jobs unique and
+/// throttled: a tick and a typed push of the same key share their lock and throttle key.
+#[tokio::test]
+async fn periodic_templates_carry_the_typed_keys_the_default_options_call_for() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    init_logging();
+    let defaults = JobOptions::new()
+        .unique_for(Duration::from_secs(60))
+        .on_conflict(OnConflict::Error)
+        .throttle("x2");
+    let schedule =
+        |name: &str| Periodic::every(name, Duration::from_secs(1)).job::<Pro>(args("ok", "acme"));
+    let assert_typed = |job: &JobPayload| {
+        let unique = job.unique.as_ref().and_then(|unique| unique.settings());
+        assert_eq!(unique.and_then(|u| u.digest.clone()), Some(digest("acme")));
+        let throttle = job.throttle.as_ref().unwrap();
+        assert_eq!(
+            (throttle.name(), throttle.key()),
+            (Some("x2"), Some("acme"))
+        );
+    };
+    // A schedule of a worker.
+    let hench = redis
+        .builder()
+        .await
+        .queues(["elsewhere"])
+        .throttle(Throttle::new("x2").concurrency(1))
+        .default_job_options(defaults.clone())
+        .periodic(schedule("code"))
+        .build()
+        .await
+        .unwrap();
+    let launcher = hench.start().await.unwrap();
+    wait_for("a tick", WAIT, || async {
+        queue_size(&pool, "default").await == 1
+    })
+    .await;
+    launcher.stop().await.unwrap();
+    assert_typed(&queue_jobs(&pool, "default").await[0]);
+    // A schedule created through the API.
+    let client = redis
+        .client()
+        .await
+        .with_default_job_options(defaults.clone());
+    let api = hench::api::Api::from_client(client);
+    api.periodic().upsert(&schedule("dynamic")).await.unwrap();
+    let stored = hgetall(&pool, &keys::periodic("dynamic")).await;
+    let template: Value = serde_json::from_str(&stored["job"]).unwrap();
+    assert_eq!(template["unique"]["key"], json!(["acme"]));
+    assert_eq!(template["throttle"]["key"], json!("acme"));
+    // A tick pushed by hand to a testing client.
+    let fake = Client::fake().with_default_job_options(defaults);
+    let tick = std::time::SystemTime::now();
+    schedule("tested").enqueue(&fake, tick).await.unwrap();
+    assert_typed(&fake.jobs::<Pro>()[0]);
+}
+
 /// A periodic job that defines a batch per tick, idempotently: `Batch::with_bid` with its jid.
 #[derive(Default)]
 struct Nightly;

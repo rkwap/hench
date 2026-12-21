@@ -650,6 +650,8 @@ mod set {
         /// timetable after the last minute (and after the last tick handled); a paused schedule
         /// stays paused.
         pub async fn upsert(&self, periodic: &Periodic) -> Result<Upserted> {
+            let mut periodic = periodic.clone();
+            periodic.apply_default_options(self.api.client().default_job_options());
             let definition = periodic.definition()?;
             let redis = self.redis();
             let key = keys::periodic(&definition.name);

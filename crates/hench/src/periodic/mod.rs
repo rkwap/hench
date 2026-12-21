@@ -113,7 +113,8 @@ pub(crate) fn validate_all(config: &Config) -> Result<()> {
 /// code: its options (queue, retries, uniqueness, throttle) under the table's keys, and its
 /// typed unique and throttle keys. Called by `build` once the registry is complete; each
 /// schedule is checked again. A class this process does not register keeps the table's keys
-/// alone (the poller warns about it).
+/// alone (the poller warns about it). Then every schedule takes the uniqueness and throttle of
+/// the default job options that call for its typed keys.
 pub(crate) fn apply_registered_jobs(
     config: &mut Config,
     registry: &crate::job::Registry,
@@ -139,6 +140,10 @@ pub(crate) fn apply_registered_jobs(
             )),
             other => other,
         })?;
+    }
+    #[cfg(feature = "periodic")]
+    for periodic in &mut config.periodic {
+        periodic.apply_default_options(&config.default_job_options);
     }
     #[cfg(not(feature = "periodic"))]
     let _ = (config, registry);
