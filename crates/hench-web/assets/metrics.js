@@ -872,6 +872,8 @@
 
   // The metrics page: the chart shows the classes ticked in the table. `remembered` keeps the
   // viewer's choice across refreshes (class names), else the boxes ticked by the server win.
+  // `remembered`: the color slots of the classes charted before a refresh, by name (null when
+  // the page opens): each keeps its color, whatever its place in the refreshed table.
   function setupOverview(root, remembered) {
     var figure = root.querySelector("#metrics-chart");
     var data = figure && readData(figure);
@@ -883,8 +885,14 @@
     toggles.forEach(function (toggle) {
       var index = Number(toggle.value);
       var series = chart.series[index];
-      var wanted = remembered ? series && remembered.indexOf(series.name) >= 0 : toggle.checked;
-      toggle.checked = !!(wanted && series && chart.showSeries(index));
+      if (remembered) {
+        toggle.checked = !!series && Object.prototype.hasOwnProperty.call(remembered, series.name);
+        if (toggle.checked) {
+          chart.slots[index] = remembered[series.name];
+        }
+      } else {
+        toggle.checked = !!(toggle.checked && series && chart.showSeries(index));
+      }
     });
 
     function sync() {
@@ -921,10 +929,12 @@
     sync();
     chart.render();
     renderTable(table, chart);
-    chart.visibleNames = function () {
-      return chart.visible().map(function (index) {
-        return chart.series[index].name;
+    chart.slotsByName = function () {
+      var slots = Object.create(null);
+      chart.visible().forEach(function (index) {
+        slots[chart.series[index].name] = chart.slots[index];
       });
+      return slots;
     };
     return chart;
   }
@@ -972,7 +982,7 @@
   }
 
   // Pages showing the last hour refresh their content in place every minute (keeping the
-  // classes the viewer charted), unless the tab is hidden or the viewer is busy with the
+  // classes the viewer charted and their colors), unless the tab is hidden or the viewer is busy with the
   // content: a table view open, or the keyboard focus on something in it (a field, a link, a
   // chart being explored with the arrow keys), which swapping the content would destroy.
   function setupRefresh(root) {
@@ -1010,8 +1020,8 @@
           }
           var remembered = null;
           charts.forEach(function (chart) {
-            if (chart.visibleNames) {
-              remembered = chart.visibleNames();
+            if (chart.slotsByName) {
+              remembered = chart.slotsByName();
             }
           });
           var nodes = Array.prototype.map.call(fresh.childNodes, function (node) {
