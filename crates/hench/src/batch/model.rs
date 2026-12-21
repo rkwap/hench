@@ -365,7 +365,7 @@ impl Model {
                 {
                     batch.failed.insert(jid.to_owned(), summary.clone());
                     let mut died = false;
-                    if *retry {
+                    if retry.is_some() {
                         batch.dead.remove(jid);
                     } else {
                         batch.dead.insert(jid.to_owned());
@@ -631,7 +631,7 @@ pub(crate) fn account(client: &Client, fetched: &Fetched, classified: &Classifie
                 &member.bid,
                 &member.jid,
                 &Outcome::Failed {
-                    retry: false,
+                    retry: None,
                     summary,
                 },
                 now,

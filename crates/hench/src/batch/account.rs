@@ -134,7 +134,7 @@ pub(crate) fn failure(verdict: &Verdict, now: i64) -> Outcome {
         ),
     };
     Outcome::Failed {
-        retry: reason == Reason::Retry,
+        retry: next_at,
         summary: summary(job, reason, error.as_ref(), next_at, now),
     }
 }
@@ -302,7 +302,7 @@ mod tests {
             let Outcome::Failed { retry, summary } = failure(&verdict, 1) else {
                 panic!("a failure");
             };
-            assert_eq!(retry, expected_retry);
+            assert_eq!(retry, expected_retry.then_some(10.0));
             let summary: Value = serde_json::from_str(&summary).unwrap();
             assert_eq!(summary["reason"], reason);
             assert_eq!(summary.get("next_at").is_some(), expected_retry);

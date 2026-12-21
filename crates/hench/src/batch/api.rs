@@ -41,7 +41,7 @@ pub(crate) async fn before_removal(
             continue;
         };
         let outcome = Outcome::Failed {
-            retry: false,
+            retry: None,
             summary: summary(job, reason, None, None, now),
         };
         match scripts::account(redis, &member.bid, &member.jid, &outcome).await {

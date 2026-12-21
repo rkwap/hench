@@ -422,7 +422,8 @@ the same step, `complete` comes first.
 
 - **Unfinished batches.** Each key gets the expiry of the batch hash. It is `batch_ttl` (default
   30 days, per batch with `Batch::expires_in`) at the commit, extended for scheduled members to
-  `latest run-at + batch_ttl`. Activity refreshes it at most once an hour and never shortens it:
+  `latest run-at + batch_ttl`; a member's failure extends it the same way to its retry's run-at.
+  Activity refreshes it at most once an hour and never shortens it:
   the accounting and dispatch scripts call `hb_touch`. (Round 3: once a quarter of `batch_ttl`, an
   hour at most, went by, as the hash's remaining lifetime shows: with the shortest `ttl`, 1 hour,
   the hourly rule never refreshed anything.) When a batch is refreshed, its ancestors
@@ -1003,7 +1004,7 @@ return {applied, undispatched, touched, unpack(fired)}
 | Script | Extra ARGV | Steps (each only if the jid is still pending) |
 |---|---|---|
 | `BATCH_SUCCEEDED` | none | `SREM pending` (the guard); `HDEL failed`; `SREM dead`; `hb_evaluate`; `hb_touch` |
-| `BATCH_FAILED` | `[3]` kind `retry`/`dead`, `[4]` summary JSON | `SISMEMBER pending` (the guard); `HSET failed jid summary` (kept current); for `dead`: `SADD dead`, `HSETNX death_at`, and if first, outbox entry and `death` fired; `hb_evaluate` (`complete` may fire); `hb_touch` |
+| `BATCH_FAILED` | `[3]` kind `retry`/`dead`, `[4]` summary JSON, `[5]` the retry's run-at (`''` for `dead`) | `SISMEMBER pending` (the guard); `HSET failed jid summary` (kept current); for `dead`: `SADD dead`, `HSETNX death_at`, and if first, outbox entry and `death` fired; `hb_evaluate` (`complete` may fire); `hb_touch`, past the retry |
 | `BATCH_SKIPPED` | `[3]` mode `cancel`/`operator` | `cancel`: return `{-1, 0, 0}` unless `cancelled_at` is set (verified atomically, so a stray `JobError::batch_cancelled()` cannot drop a member of a live batch); `SREM pending` (guard); `HDEL failed`; `SREM dead`; `HINCRBY skipped 1`; `hb_evaluate`; `hb_touch` |
 
 #### 2.5.5 `BATCH_DISPATCH` (processor, API, maintenance; prototype `dispatch.lua`)
@@ -1302,7 +1303,7 @@ cluster-wide.
 | A batch key of the wrong type | accounting fails (reported); the outcome is still written; the batch shows a pending member that an operator can skip |
 | A callback queue key of the wrong type | dispatch refused before any write; the outbox entry stays; maintenance retries and reports through rate-limited notices until fixed |
 | Parent expired or deleted when a child dispatches | callbacks pushed, not registered; parent effects skipped |
-| Batch expired before its members ran (scheduled beyond `expires_in`) | accounting finds no batch: no-op; no callbacks. Commits extend the expiry to the latest scheduled member, and activity refreshes it, so this needs a member scheduled after the commit's horizon (for example by client middleware at retry time) or 30 days without any activity |
+| Batch expired before its members ran (scheduled beyond `expires_in`) | accounting finds no batch: no-op; no callbacks. Commits extend the expiry to the latest scheduled member, activity refreshes it, and a failure extends it to the member's retry, so this needs a member rescheduled further (through the API, or by client middleware at retry time) or 30 days without any activity |
 | Members processed by a hench version without batch support (rolling deploy) | they are never counted: the batch stays pending until it expires. Deploy workers before defining batches; the heartbeat `info`'s `"features"` map gains `"batches": 1` and the dashboard warns when a live process lacks it (R6) |
 
 ### 2.9 Interplay with the rest of hench
