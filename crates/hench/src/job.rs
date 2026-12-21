@@ -1208,6 +1208,9 @@ impl<J: Job> JobSetter<J> {
                     .to_owned(),
             ));
         }
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut values = Vec::with_capacity(jobs.len());
         let mut times = Vec::with_capacity(jobs.len());
         let mut keys = Vec::with_capacity(jobs.len());
