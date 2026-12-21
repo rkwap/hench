@@ -241,19 +241,15 @@ fn web_arguments_are_parsed_and_validated() {
             .allowed_hosts
             .is_none()
     );
-    // Blank entries name no host.
-    let blank = &[
-        "web",
-        "--username",
-        "a",
-        "--password",
-        "b",
-        "--allowed-host",
-    ];
-    let hosts = |value| config_of(&[&blank[..], &[value]].concat()).allowed_hosts;
-    assert!(hosts("").is_none());
-    let trailing = hosts("x.example, ,").expect("one name is listed");
+    // Blank entries name no host; a list of nothing else is refused, not taken for "every host".
+    let trailing = config_of(&["web", "--allowed-host", "x.example, ,"]);
+    let trailing = trailing.allowed_hosts.expect("one name is listed");
     assert!(trailing.allows("x.example") && !trailing.allows("y.example"));
+    let Command::Web(blank) = parse(&["web", "--allowed-host", " "]).unwrap().command else {
+        panic!("not web")
+    };
+    let refused = ServerConfig::from_args(&blank).unwrap_err().to_string();
+    assert!(refused.contains("names no host"), "{refused}");
     // Malformed values.
     for args in [
         &["web", "--bind", "nowhere"][..],
@@ -1141,7 +1137,7 @@ async fn switches_and_hosts_in_the_environment_take_the_usual_values() {
         let variables = [
             ("HENCH_WEB_API", off),
             ("HENCH_WEB_READ_ONLY", off),
-            ("HENCH_WEB_ALLOWED_HOSTS", ""),
+            ("HENCH_WEB_ALLOWED_HOSTS", "jobs.example.com,"),
         ];
         // The API would be refused first.
         let args = ["--bind", "192.0.2.1:7420"];
