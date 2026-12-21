@@ -758,12 +758,8 @@ async fn a_crashed_job_is_recovered_with_its_lock() {
     .await;
     first.launcher.abandon();
     assert_eq!(push(&client, 19, "ok", UniqueUntil::Success).await, None);
-    // Another process recovers it (the dead one's heartbeat expires: shorten it).
-    let () = cmd(
-        &pool,
-        &redis_cmd!("DEL", &keys::process(first.launcher.identity())),
-    )
-    .await;
+    // Another process recovers it (the dead one's heartbeat expires).
+    expire_heartbeat(&pool, first.launcher.identity()).await;
     let second = workers(&redis, |b| b).await;
     second.shared.gate.open();
     wait_for("the recovered job ran", Duration::from_secs(20), || async {

@@ -112,7 +112,7 @@ async fn reliable_fetch_recovers_the_jobs_of_a_crashed_process() {
     assert_eq!(llen(&pool, &keys::inprogress(&dead)).await, 1);
     assert!(smembers(&pool, keys::INPROGRESS).await.contains(&dead));
     // ...and its heartbeat expires.
-    del(&pool, &dead).await;
+    expire_heartbeat(&pool, &dead).await;
 
     let (_hench, survivor) = process(&redis, Behaviour::Finish, &runs, &tally, 2).await;
     wait_for("the recovered job to run", WAIT, || async {
@@ -159,7 +159,7 @@ async fn no_job_is_lost_when_a_process_crashes_mid_stream() {
     Crashy::perform_bulk(hench.client(), args).await.unwrap();
     wait_for("some progress", WAIT, || async { tally.total() > 100 }).await;
     crashing.abandon();
-    del(&pool, crashing.identity()).await;
+    expire_heartbeat(&pool, crashing.identity()).await;
     wait_for("every job to run", Duration::from_secs(60), || async {
         tally.runs().iter().all(|count| *count >= 1)
     })

@@ -97,7 +97,7 @@ async fn a_member_of_a_crashed_process_is_counted_once() {
     log.wait_count("y", 1).await;
     crashed.abandon();
     // Its heartbeat expires.
-    del(&pool, crashed.identity()).await;
+    expire_heartbeat(&pool, crashed.identity()).await;
     let (_hench, survivor) = worker(&redis, &log, |builder| builder).await;
     log.wait_count("ok:success", 1).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
