@@ -367,7 +367,8 @@ async fn send(
     bid: &str,
     commit_id: &str,
 ) -> Result<(CommitReply, bool)> {
-    let deadline = Instant::now() + timeout;
+    // `None`: beyond what the clock can tell (`Duration::MAX`), so never.
+    let deadline = Instant::now().checked_add(timeout);
     let mut pause = MIN_RESEND_PAUSE;
     let mut maybe_applied = false;
     loop {
@@ -395,8 +396,10 @@ async fn send(
             Err(error) if !maybe_applied => return Err(error),
             Err(error) => error,
         };
-        let now = Instant::now();
-        if now >= deadline {
+        let left = deadline.map_or(Duration::MAX, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+        if left.is_zero() {
             return Err(if maybe_applied {
                 Error::Batch(BatchError::Unconfirmed {
                     bid: bid.to_owned(),
@@ -412,7 +415,7 @@ async fn send(
             commit_id,
             "a batch commit did not get a definite reply; sending it again"
         );
-        tokio::time::sleep(pause.min(deadline - now)).await;
+        tokio::time::sleep(pause.min(left)).await;
         pause = (pause * 2).min(MAX_RESEND_PAUSE);
     }
 }

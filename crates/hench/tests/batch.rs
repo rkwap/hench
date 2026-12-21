@@ -435,6 +435,23 @@ async fn a_lost_commit_reply_is_resent_and_applied_once() {
     assert_eq!((status.total, status.pending), (3, 3));
 }
 
+/// A commit timeout beyond what the clock can tell means no deadline (computing it used to
+/// panic): a lost reply is resent as usual.
+#[tokio::test]
+async fn a_commit_timeout_may_be_endless() {
+    init_logging();
+    let redis = TestRedis::start().await;
+    let proxy = ReplyDropper::start(redis.socket_path(), COMMIT_REPLY).await;
+    let pool = RedisPool::from_config(RedisConfig::new(proxy.url()))
+        .await
+        .unwrap();
+    let mut defaults = BatchDefaults::default();
+    defaults.commit_timeout = Duration::MAX;
+    let client = Client::new(pool).with_batch_defaults(defaults);
+    Batch::new(&client).commit().await.unwrap();
+    assert_eq!(proxy.dropped(), 1, "the first reply was lost");
+}
+
 /// A server that is not ready when the commit is sent again (it restarted: `LOADING`) says
 /// nothing about the first send, which it had applied: the commit is resent until it is
 /// confirmed, instead of failing as if nothing was written.
