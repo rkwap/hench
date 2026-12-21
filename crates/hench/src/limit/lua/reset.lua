@@ -1,5 +1,6 @@
 -- LIMIT_RESET: deletes the state and the counters of limit identities, freeing every slot
--- (holders keep running; their releases and renewals find nothing and count an overage).
+-- (holders keep running: their next renewal takes a free slot back, and a release that finds
+-- nothing counts an overage).
 --
 -- KEYS: per identity i: [2i-1] its state, [2i] its stats hash; then [2n+1] the `limits` index.
 -- ARGV: [1] n, then per identity its index member (<kind>:<id>).
