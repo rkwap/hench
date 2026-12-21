@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use hench::prelude::*;
 use hench::test_util::TestRedis;
-use hench::{Error, redis_rs};
+use hench::{Error, RedisConfig, redis_rs};
 use serde_json::json;
 use support::*;
 
@@ -301,6 +301,64 @@ async fn a_job_that_gave_its_lock_up_is_not_reported_as_a_lapse() {
     let lapses: Vec<&str> = output
         .lines()
         .filter(|line| line.contains(GivesItsLockUp::NAME) && line.contains("no longer held"))
+        .collect();
+    assert!(lapses.is_empty(), "{lapses:#?}");
+}
+
+/// A unique job that arms its proxy: the next acknowledgement's reply is lost.
+#[derive(Default)]
+struct LosesItsReply;
+
+impl Job for LosesItsReply {
+    const NAME: &'static str = "logging::LosesItsReply";
+    type Args = ();
+
+    fn options() -> JobOptions {
+        JobOptions::new().unique_for(std::time::Duration::from_secs(60))
+    }
+
+    async fn perform(&self, ctx: &JobContext, (): ()) -> Result<(), JobError> {
+        ctx.data::<ReplyDropper>()?.arm();
+        Ok(())
+    }
+}
+
+/// An acknowledgement sent again after its reply was lost finds the job gone, and its lock with
+/// it: that is no lapse, the first one released the lock.
+#[tokio::test]
+async fn a_repeated_acknowledgement_is_not_reported_as_a_lapse() {
+    logs();
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    // The reply of `ACK_UNIQUE`: `{1, 1}`.
+    let proxy = Arc::new(ReplyDropper::start(redis.socket_path(), b"*2\r\n:1\r\n:1\r\n").await);
+    let hench = redis
+        .builder()
+        .await
+        .redis_config(RedisConfig::new(proxy.url()))
+        .auto_register(false)
+        .register(LosesItsReply)
+        .data_arc(proxy.clone())
+        .build()
+        .await
+        .unwrap();
+    let launcher = hench.start().await.unwrap();
+    let before = proxy.dropped();
+    LosesItsReply::perform_async(&redis.client().await, ())
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for("the reply lost", WAIT, || async {
+        proxy.dropped() > before
+    })
+    .await;
+    launcher.stop().await.unwrap();
+    let locks: Vec<String> = cmd(&pool, &redis_cmd!("KEYS", "unique:*")).await;
+    assert!(locks.is_empty(), "{locks:?}");
+    let output = logs();
+    let lapses: Vec<&str> = output
+        .lines()
+        .filter(|line| line.contains(LosesItsReply::NAME) && line.contains("no longer held"))
         .collect();
     assert!(lapses.is_empty(), "{lapses:#?}");
 }
