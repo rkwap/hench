@@ -189,6 +189,25 @@ pub(crate) async fn rescore_holding(
     Ok(moved == 1)
 }
 
+/// After [`MOVE_OUT`] put a job (`json`, as stored) in the schedule at `at`, client middleware
+/// having postponed it: extends the lock it holds to cover the new wait ([`rescore_holding`],
+/// which finds nothing to do if the job is no longer there). The job has moved: a failure is
+/// only logged, and leaves the lock with the time to live it had.
+pub(crate) async fn hold_postponed(redis: &RedisPool, at: f64, json: &str) {
+    let job = JobPayload::from_slice(json.as_bytes()).ok();
+    let Some(lock) = job.as_ref().and_then(lock_to_extend) else {
+        return;
+    };
+    if let Err(error) = rescore_holding(redis, keys::SCHEDULE, json.as_bytes(), at, &lock).await {
+        tracing::warn!(
+            %error,
+            jid = %lock.jid,
+            digest = %lock.digest,
+            "could not extend the unique lock of a job client middleware postponed"
+        );
+    }
+}
+
 /// SCAN_CONTAINING (read only): the members of a sorted set from rank ARGV[1] to rank ARGV[2]
 /// (by score) that contain the text ARGV[3] (a plain substring, no pattern), each followed by
 /// its score; and how many members those ranks held. Redis does the matching, so only the
@@ -914,7 +933,7 @@ impl JobSet {
                 .await?)
         }
         .await;
-        match attempt {
+        let moved = match attempt {
             Ok(0) => Ok(Moved::Missing),
             // Rescheduled by client middleware within this (scheduled) set.
             Ok(2) => Ok(Moved::Pushed),
@@ -941,7 +960,12 @@ impl JobSet {
                 }
                 None => Err(error),
             },
+        };
+        if let (Target::Schedule { at, json }, Ok(Moved::Pushed | Moved::Gone)) = (&target, &moved)
+        {
+            hold_postponed(self.api.redis(), *at, json).await;
         }
+        moved
     }
 
     /// `Some(true)` if `value` is in the set, `Some(false)` if not, `None` if Redis cannot
