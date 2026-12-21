@@ -870,6 +870,41 @@ async fn under_oom_grants_are_refused_whole_and_refusals_still_answer() {
     ));
 }
 
+#[tokio::test]
+async fn under_oom_the_leases_of_running_holders_are_renewed() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let held = rule("c=1", "oom-held");
+    let gone = rule("c=1", "oom-gone");
+    let rules = std::slice::from_ref(&held);
+    assert!(granted(&acquire(&pool, &args(rules, "a", 1, T0)).await));
+    // A longer expiry (of another holder's longer lease) is kept.
+    command::<()>(&pool, ::redis::cmd("PEXPIRE").arg(&held.state).arg(90_000)).await;
+    command::<()>(
+        &pool,
+        ::redis::cmd("CONFIG").arg("SET").arg("maxmemory").arg("1"),
+    )
+    .await;
+    for (at, leases, expected) in [
+        (20_000, [lease(&held, "a", T0)], RenewOutcome::Renewed),
+        // A lease that Redis lost is taken back, too.
+        (20_000, [lease(&gone, "b", T0)], RenewOutcome::Restored),
+    ] {
+        let renewed = scripts::renew(&pool, &leases, Some(T0 + at)).await.unwrap();
+        assert_eq!(renewed, [expected]);
+    }
+    let ttl = pttl(&pool, &held.state).await;
+    assert!(ttl > 30_000, "{ttl}");
+    command::<()>(
+        &pool,
+        ::redis::cmd("CONFIG").arg("SET").arg("maxmemory").arg("0"),
+    )
+    .await;
+    // The slot is still the holder's after its first lease.
+    let other = acquire(&pool, &args(rules, "c", 1, T0 + 40_000)).await;
+    assert!(!granted(&other), "{other:?}");
+}
+
 /// One step of a parity sequence.
 enum Step {
     Acquire(&'static str, u32, i64, bool),
