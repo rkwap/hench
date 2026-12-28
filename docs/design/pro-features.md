@@ -167,7 +167,8 @@ designed around.
   no key built in Lua); Redis 6.2 commands only (no `PEXPIRE GT`, no script flags); `TIME` read once per
   script, from Redis (test overrides only where a design provides one); checks before writes, and **the
   first write is the one whose refusal under `OOM` leaves a consistent state** (Redis checks memory only
-  before a script's first write); bookkeeping (`HINCRBY` counters, stats) under `pcall`; index trims (a
+  before a script's first write); bookkeeping (`HINCRBY` counters, stats) under `pcall` (`h_note`
+  where it is the only write: a demoted primary must not answer from its old data); index trims (a
   removal, which would make later writes bypass the memory limit) last; write before remove; compare the
   holder (jid, token) before every release or extension; never shorten a TTL; scripts are idempotent or
   guarded so that `with_retry`'s resend after a dropped connection is harmless (or sent once, with the
@@ -528,7 +529,7 @@ the new payload fields, options and keys have their unit tests.**
 | Module | Contents |
 |---|---|
 | `crate::canonical` | `canonical_json`, `sha256_b64url`; golden vectors (§2.6). |
-| `crate::lua` | `prelude.lua` (`h_now_ms`, `h_score`, `h_err`, `h_extend_at_least`), the script builder (prelude + libraries + body → `LazyLock<Script>`), the `SCRIPT LOAD` and forbidden-command tests, the `lua-replicate-commands` start-up check. |
+| `crate::lua` | `prelude.lua` (`h_now_ms`, `h_score`, `h_err`, `h_try`, `h_note`, `h_extend_at_least`), the script builder (prelude + libraries + body → `LazyLock<Script>`), the `SCRIPT LOAD` and forbidden-command tests, the `lua-replicate-commands` start-up check. |
 | `crate::pro` (crate-internal glue) | `Fetched` (per-execution feature state from the job as fetched), the `Gate` and `Classified` enums, `on_beat`, `spawn_background`, `info`, `validate`; it only calls the feature modules' hook functions in the fixed order of §3.2. |
 | `crate::api::events` | the per-minute counter reader (minute periods ≤ 8 h) used by `UniqueLocks::events`, `Limits::events` and the Batches summary. |
 | `unique/`, `periodic/`, `batch/`, `limit/` | each with `types.rs` complete (payload and option types, public enums, `BatchError`, `OverLimit`, and the definition types the spine names: `Unique`, `UniqueOption`, `PushOutcome`, `Throttle`, `Limit`, `Interval`, `PeriodicMeta`, `BatchCallback`) and hook files with no-op bodies (below). `unique/lua/lib.lua` complete: the lab prototype plus `hu_check`/`hu_push_one` (the frozen interface). |

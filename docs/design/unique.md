@@ -612,7 +612,8 @@ about 44 MB.
    removal from the in-progress list**, so an unexpected error (a `unique:<digest>` key of the wrong
    type) can never abort a script between its write and its removal (which would leave a failed job both
    in the retry set and in progress). The helper's failure is returned as the lock status (`-2`) and
-   counted as a lapse; the outcome itself is complete.
+   counted as a lapse; the outcome itself is complete. An error of the server's (`READONLY`), which
+   comes before any write, fails the script (`h_try`).
 10. **Conventions shared by the four features** (cross-feature review): scripts live in `.lua` files
     under `crates/hench/src/unique/lua/`, embedded with `include_str!` and assembled by the crate-wide
     script builder after the shared prelude (`crate::lua`); `TIME` is read once per script; generic names
@@ -709,7 +710,7 @@ local function hu_push_one(lock, index, events, digest, jid, class, ttl_ms, now_
   if not ok then return {-1, hu_err(state)} end
   if state == 'self' then return {2, jid} end
   if state ~= 'free' then
-    pcall(hu_count, events, class, 'd')
+    h_note(hu_count, events, class, 'd')
     return {0, state}
   end
   write()

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use hench::batch::Batch;
 use hench::prelude::*;
 use hench::test_util::TestRedis;
 use hench::{Error, Hench, RedisConfig, redis_rs};
@@ -180,6 +181,88 @@ async fn clients_follow_the_primary_when_the_old_one_goes_silent() {
     })
     .await;
     assert!(queue_size(&new.pool().await, "default").await >= 1);
+}
+
+/// What a process that is not a worker writes, in ways that report errors one by one inside a
+/// single reply: the jobs of a unique push, the releases of locks, the deletions of a batch's
+/// descendants.
+const WRITES: [&str; 4] = ["unique push", "unique bulk push", "release", "batch delete"];
+
+/// The batch deleted.
+const ROOT: &str = "00000000000000000000000a";
+
+/// What a demoted primary could answer from old data: that a job is a duplicate, that a limit is
+/// reached.
+const ANSWERS: [&str; 2] = ["unique push over an old lock", "limit reached before"];
+
+/// Prepares and then runs one of the [`WRITES`] or [`ANSWERS`] with `client`: `true` if it was
+/// done.
+async fn write(client: &Client, what: &str, prepare: bool) -> hench::Result<bool> {
+    let api = hench::api::Api::from_client(client.clone());
+    let unique = |jid: &str, arg: &str| {
+        let mut job = JobPayload::new("Mail", vec![arg.into()]);
+        job.jid = jid.to_owned();
+        job.unique = Some(Unique::new(Duration::from_secs(60)).into());
+        job
+    };
+    match (what, prepare) {
+        ("unique push", false) => Ok(client.push(unique("a", "x")).await?.is_some()),
+        ("unique bulk push", false) => {
+            let bulk = BulkPush::from_template(unique("", ""), vec![vec!["x".into()]; 1]);
+            Ok(client.push_bulk(bulk).await?[0].is_some())
+        }
+        ("unique push over an old lock", true) | ("release", true) => {
+            Ok(client.push(unique("held", "x")).await?.is_some())
+        }
+        ("unique push over an old lock", false) => {
+            Ok(client.push(unique("new", "x")).await?.is_some())
+        }
+        ("limit reached before", _) => {
+            let limiter = Limiter::window("mail", 1, Duration::from_secs(600));
+            Ok(limiter.try_acquire(client.redis()).await.is_ok())
+        }
+        ("release", false) => {
+            let digest = hench::unique::digest("Mail", Some("default"), &["x"].into())?;
+            api.unique_locks().force_release(&digest).await
+        }
+        ("batch delete", true) => {
+            let root = Batch::with_bid(client, ROOT)?;
+            root.jobs(|jobs| async move {
+                Batch::with_bid(&jobs, "00000000000000000000000b")?
+                    .commit()
+                    .await?;
+                Ok::<_, Error>(true)
+            })
+            .await
+            .map(|committed| committed.value)
+        }
+        ("batch delete", false) => api.batches().delete(ROOT, true).await,
+        _ => Ok(client.redis().ping().await.is_ok()),
+    }
+}
+
+/// A demoted primary keeps the connections it has and refuses their writes (`READONLY`): the
+/// first refusal sends a process to the sentinels, and what it asked to the new primary.
+#[tokio::test]
+async fn what_a_demoted_primary_refuses_goes_to_the_new_one() {
+    for what in WRITES.into_iter().chain(ANSWERS) {
+        let (old, new) = (TestRedis::start().await, TestRedis::start().await);
+        let old_proxy = Proxy::start(old.socket_path()).await;
+        let new_proxy = Proxy::start(new.socket_path()).await;
+        let sentinel = FakeSentinel::start().await;
+        sentinel.name(&old_proxy);
+        let pool = RedisPool::from_config(sentinel.config()).await.unwrap();
+        let client = Client::new(pool);
+        assert!(write(&client, what, true).await.unwrap(), "{what}");
+        if WRITES.contains(&what) {
+            assert!(write(&new.client().await, what, true).await.unwrap());
+        }
+        let demote = redis_cmd!("REPLICAOF", "127.0.0.1", 1);
+        let () = cmd(&old.pool().await, &demote).await;
+        sentinel.name(&new_proxy);
+        let done = write(&client, what, false).await;
+        assert!(matches!(done, Ok(true)), "{what}: {done:?}");
+    }
 }
 
 /// Callers that wait for a lookup under way share its failure: while no sentinel answers, they

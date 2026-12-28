@@ -445,8 +445,10 @@ Implementation notes (spine):
   detected structurally (also inside an aborted `MULTI`, and in the text with which Redis 6.2
   reports an error raised inside a script, whose own code is `ERR`: `redis::has_code`, used
   wherever hench looks at a code), replace the shared connection and
-  retry once; dropped/refused connections retry once on the auto-reconnecting connection;
-  timeouts are never retried (the command may have run), but replace the shared connection
+  retry once (a script or a pipeline that reports errors one by one inside its reply fails with
+  this one: `UNIQUE_PUSH`, `run_pipelined`, the Lua helper `h_try`; so does one that would answer
+  from the old data of a demoted primary that a job is a duplicate or a limit reached: `h_note`);
+  dropped/refused connections retry once on the auto-reconnecting connection; timeouts are never retried (the command may have run), but replace the shared connection
   too (§5).
 - Raw `push` applies only `default_job_options` (as Sidekiq does for string classes); typed
   pushes apply `Job::options()` too. `default_job_options(opts)` (builder, `Testing`,
@@ -2750,7 +2752,9 @@ The conventions shared by the four features (`docs/design/pro-features.md` §2),
 - **Lua** (`crate::lua`): scripts are `.lua` files assembled as `<prelude> + <feature lib>
   [+ unique lib] + <body>` into `LuaScript` (a `redis::Script` built once). The prelude
   defines `h_now_ms` (Redis `TIME` in ms), `h_score` (ms as a seconds score string), `h_err`
-  (a `pcall` error's text) and `h_extend_at_least` (never shortens a TTL). Names are
+  (a `pcall` error's text), `h_try` (`pcall` for a key of another type: other errors fail the
+  script), `h_note` (`pcall` for bookkeeping that is the only write of an answer: `READONLY` and
+  `NOREPLICAS` fail the script) and `h_extend_at_least` (never shortens a TTL). Names are
   feature-prefixed (`UNIQUE_PUSH`, `PERIODIC_FIRE`, `BATCH_COMMIT`, `LIMIT_ACQUIRE`, ...),
   helpers too (`hu_`, `hp_`, `hb_`, `hl_`). Rules: declared keys only, Redis 6.2 commands only,
   `TIME` once, checks before writes with the first write the one whose refusal under `OOM`

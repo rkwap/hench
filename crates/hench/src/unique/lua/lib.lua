@@ -27,7 +27,8 @@ local function hu_trim(index, now_ms, limit)
 end
 
 -- Counts `event` (d duplicate, r replaced, z lapsed) for `class` in the minute's hash `events`.
--- Always call it through pcall: HINCRBY is refused under OOM and must never abort a script.
+-- Always call it through pcall (or h_note): HINCRBY is refused under OOM and must never abort a
+-- script.
 local function hu_count(events, class, event)
   redis.call('HINCRBY', events, class .. '|' .. event, 1)
   redis.call('EXPIRE', events, 28800)
@@ -118,7 +119,7 @@ local function hu_push_one(lock, index, events, digest, jid, class, ttl_ms, now_
   if not ok then return {-1, hu_err(state)} end
   if state == 'self' then return {2, jid} end
   if state ~= 'free' then
-    pcall(hu_count, events, class, 'd')
+    h_note(hu_count, events, class, 'd')
     return {0, state}
   end
   write()

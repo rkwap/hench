@@ -105,7 +105,8 @@ local function hl_grant(kind, state, limit, period, cost, token, now, extra)
   return 0
 end
 
--- Bookkeeping of a use of a limit (under pcall: it never fails a call, and runs under OOM):
+-- Bookkeeping of a use of a limit (under pcall: it never fails a call, and runs under OOM; the
+-- first write, the only one of a refusal, with h_note):
 -- the counter `field`, the signature and the last use, the expiry of the stats (`ttl` ms after
 -- the last use, never shortened) and the index entry scored by that expiry. Returns the
 -- signature stored before when it differed from `sig`.
@@ -113,7 +114,7 @@ local function hl_touch(stats, index, member, sig, ttl, now, field)
   local previous = nil
   local ok, stored = pcall(redis.call, 'HGET', stats, 'p')
   if ok and type(stored) == 'string' and stored ~= sig then previous = stored end
-  pcall(redis.call, 'HINCRBY', stats, field, 1)
+  h_note(redis.call, 'HINCRBY', stats, field, 1)
   pcall(redis.call, 'HSET', stats, 'p', sig, 'last', now)
   pcall(h_extend_at_least, stats, ttl)
   pcall(redis.call, 'ZADD', index, 'GT', h_score(now + ttl), member)

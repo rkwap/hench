@@ -140,7 +140,7 @@ if ARGV[6] == '1' then
   record = score
   fields = {'m', ARGV[1]}
 end
-local held, status = pcall(hu_hold, KEYS[2], KEYS[3], ARGV[4], ARGV[3], ttl, now_ms, fields, record)
+local held, status = h_try(hu_hold, KEYS[2], KEYS[3], ARGV[4], ARGV[3], ttl, now_ms, fields, record)
 if not held then status = -2 end
 return {1, status}
 ";

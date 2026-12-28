@@ -61,6 +61,9 @@ Fixes from a review of the whole repository. The data in Redis stays compatible 
     is replaced after a timeout. Workers and clients stayed stuck on it, also behind Sentinel.
   - A password refused while reconnecting is tried again instead of failing every later command.
   - While no sentinel answers, concurrent callers fail together, not one after the other.
+  - A process that only pushes unique jobs, releases locks or deletes batches finds the new
+    primary after a failover: it got `READONLY` for good, or answers from the old data ("not held",
+    "duplicate"). With basic fetch, the lock of a job that ends just after a failover is released.
   - On Redis 6.2, `READONLY`, `OOM`, `MISCONF` and `NOREPLICAS` errors raised inside scripts are
     recognized: workers reconnect after a failover and wait out an outage, as on Redis 7.
 - **Workers and clients**

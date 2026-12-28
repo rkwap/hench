@@ -1026,9 +1026,16 @@ fn needs_new_connection(error: &RedisError) -> bool {
     }
 }
 
+/// `true` for the refusal of a server that is no longer the primary. The pool finds the new one
+/// after an operation that fails with it: an operation whose reply reports errors (a pipeline, a
+/// script that catches them) must fail with this one.
+pub(crate) fn is_failover(error: &RedisError) -> bool {
+    has_code(error, &FAILOVER_CODES)
+}
+
 /// Classifies a Redis error for [`RedisPool::with_retry`].
 pub(crate) fn retry_action(error: &RedisError) -> Option<RetryAction> {
-    if has_code(error, &FAILOVER_CODES) {
+    if is_failover(error) {
         Some(RetryAction::Reconnect)
     } else if error.is_connection_dropped() || error.is_connection_refusal() {
         Some(RetryAction::Retry)

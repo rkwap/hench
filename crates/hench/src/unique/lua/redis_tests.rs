@@ -337,6 +337,33 @@ async fn settle_holds_through_a_retry_and_releases_at_death() {
     assert_eq!(lapses(&pool).await, 1);
 }
 
+/// The lock work of basic fetch is a script of its own: a server that is no longer the primary
+/// fails it, instead of being taken for a key of the wrong type (the lock would then outlive the
+/// job on the new primary).
+#[tokio::test]
+async fn a_demoted_primary_fails_the_lock_work_of_basic_fetch() {
+    for op in ["release", "hold"] {
+        let redis = TestRedis::start().await;
+        let pool = redis.pool().await;
+        take(&pool, JID).await;
+        let mut demote = ::redis::cmd("REPLICAOF");
+        demote.arg("127.0.0.1").arg(1);
+        let () = command(&pool, &demote).await;
+        let mut invocation = UNIQUE_LOCK_OP.script().prepare_invoke();
+        for key in [LOCK, INDEX, EVENTS] {
+            invocation.key(key);
+        }
+        for arg in lock_args(op, JID, "success") {
+            invocation.arg(arg);
+        }
+        invocation.arg("").arg("").arg("");
+        let mut conn = pool.conn().await.unwrap();
+        let refused: ::redis::RedisResult<i64> = invocation.invoke_async(&mut conn).await;
+        let error = refused.unwrap_err();
+        assert!(crate::redis::is_failover(&error), "{op}: {error}");
+    }
+}
+
 #[tokio::test]
 async fn out_of_memory_refuses_an_outcome_before_any_write() {
     // The outcome's write is the script's first: refused under OOM, the job stays in
