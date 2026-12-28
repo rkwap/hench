@@ -517,8 +517,7 @@ _(newest first: date, scope, findings fixed)_
   - Dashboard: ticks restored on another row by the Back button; every action refused beside a
     non-ASCII cookie.
   - Known and left: with `shared_connections` above 1, the release of a dropped `acquire` can
-    overtake its grant (the lease then ends by itself); if every operation is cancelled before the
-    response timeout, the pool never learns that its connection is silent; croner drops `L` from a
+    overtake its grant (the lease then ends by itself); croner drops `L` from a
     list that also has `LW`; Firefox and Safari are not tested.
 
 - 2026-11-15, worker memory, after a production report of 200–300 MB "idle" workers (41 MB

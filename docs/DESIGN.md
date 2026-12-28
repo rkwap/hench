@@ -567,7 +567,10 @@ Spine details:
   An error that would last on the shared connection replaces it: a failover, a timeout (the
   other end may be gone without a word, or hung, and redis-rs keeps the connection for as long
   as the kernel does; Sidekiq closes its socket too) and a refused password (which redis-rs
-  never tries again). Connections carry a generation, so operations that fail together replace
+  never tries again). An operation given up before its answer (a health check's shorter timeout,
+  an HTTP request that went away) leaves a `PING` in the background to find that out, one at a
+  time: on its connection, or on one to the primary that the sentinels name if it was still asking
+  them. Connections carry a generation, so operations that fail together replace
   them once. This lives in the crate-internal `run_once(..)`, which `with_retry` and everything
   sent only once go through; the pool does not see the errors of commands sent on `conn()`.
   `RedisConfig` defaults: connection and response timeouts 3 s (Sidekiq's), 6 reconnection

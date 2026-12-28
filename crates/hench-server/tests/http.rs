@@ -1,6 +1,7 @@
 //! `hench web`'s HTTP surface, driven through its router: Basic authentication, the JSON
 //! API, the health check and serving under a prefix.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -11,11 +12,13 @@ use clap::Parser;
 use hench::api::Api;
 use hench::redis_rs;
 use hench::test_util::TestRedis;
+use hench::{RedisConfig, RedisPool};
 use hench_server::cli::{Cli, Command};
 use hench_server::server::{ServerConfig, app, manager};
 use http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tower::ServiceExt;
 
 /// The router of `hench web <args>` on a private Redis.
@@ -777,6 +780,60 @@ async fn health_checks_report_redis_outages() {
         .await
         .expect("the health check answers");
     assert_eq!(res.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// A TCP proxy in front of the Redis at `socket`: its URL, and what makes the connections open at
+/// that moment silent for good, without closing them (a load balancer that forgot them).
+async fn silencing_proxy(socket: &std::path::Path) -> (String, Arc<Notify>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("redis://{}", listener.local_addr().unwrap());
+    let (socket, silence) = (socket.to_owned(), Arc::new(Notify::new()));
+    let silenced = silence.clone();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut server = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            let silenced = silenced.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                    () = silenced.notified() => std::future::pending().await,
+                }
+            });
+        }
+    });
+    (url, silence)
+}
+
+/// The health checks answer before a command on a silent connection times out: they see Redis
+/// again all the same, with no other request to notice.
+#[tokio::test]
+async fn health_checks_recover_from_a_silent_connection() {
+    let redis = TestRedis::start().await;
+    let (url, silence) = silencing_proxy(redis.socket_path()).await;
+    let Command::Web(web) = Cli::try_parse_from(["hench", "web"]).unwrap().command else {
+        panic!("not `hench web`");
+    };
+    let config = ServerConfig::from_args(&web).unwrap();
+    for (method, path) in [("GET", "/healthz"), ("HEAD", "/")] {
+        let to_redis = RedisConfig::new(&url).response_timeout(Duration::from_secs(2));
+        let pool = RedisPool::from_config(to_redis).await.unwrap();
+        let router = app(&config, manager(pool));
+        let status = async || {
+            let request = Request::builder().method(method).uri(path);
+            let request = request.body(Body::empty()).unwrap();
+            send(&router, request).await.status
+        };
+        assert_eq!(status().await, StatusCode::OK, "{method} {path}");
+        silence.notify_waiters();
+        assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE);
+        let recovered = async {
+            while status().await != StatusCode::OK {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let recovered = tokio::time::timeout(Duration::from_secs(15), recovered).await;
+        assert!(recovered.is_ok(), "{method} {path} still answers 503");
+    }
 }
 
 /// Posts the form of the dashboard page `page` to `path`, with the token the page gave out.

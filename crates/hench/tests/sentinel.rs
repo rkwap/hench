@@ -144,14 +144,20 @@ impl FakeSentinel {
 
     /// A pool of this sentinel's service, with short timeouts.
     fn config(&self) -> RedisConfig {
-        RedisConfig::new(format!(
-            "redis+sentinel://127.0.0.1:{}/mymaster",
-            self.server.port()
-        ))
+        config_of(&[self])
+    }
+}
+
+/// A pool of the service of `sentinels`, asked in this order, with short timeouts.
+fn config_of(sentinels: &[&FakeSentinel]) -> RedisConfig {
+    let hosts: Vec<String> = sentinels
+        .iter()
+        .map(|sentinel| format!("127.0.0.1:{}", sentinel.server.port()))
+        .collect();
+    RedisConfig::new(format!("redis+sentinel://{}/mymaster", hosts.join(",")))
         .connection_timeout(Duration::from_millis(200))
         .response_timeout(Duration::from_millis(200))
         .reconnect_retries(0)
-    }
 }
 
 /// The primary's host dies (nothing answers, and no connection is closed): a process that only
@@ -263,6 +269,28 @@ async fn what_a_demoted_primary_refuses_goes_to_the_new_one() {
         let done = write(&client, what, false).await;
         assert!(matches!(done, Ok(true)), "{what}: {done:?}");
     }
+}
+
+/// The same when the primary dies with the first sentinel on its host, and every caller gives up
+/// before the lookup is past that one (as a health check does): the lookup goes on without them.
+#[tokio::test]
+async fn callers_that_give_up_early_follow_the_primary_too() {
+    let (old, new) = (TestRedis::start().await, TestRedis::start().await);
+    let old_proxy = Proxy::start(old.socket_path()).await;
+    let new_proxy = Proxy::start(new.socket_path()).await;
+    let (beside, other) = (FakeSentinel::start().await, FakeSentinel::start().await);
+    beside.name(&old_proxy);
+    let config = config_of(&[&beside, &other]);
+    let pool = RedisPool::from_config(config).await.unwrap();
+    old_proxy.set_partitioned(true);
+    old_proxy.silence_open_connections();
+    beside.primary.store(0, Ordering::SeqCst);
+    other.name(&new_proxy);
+    wait_for("an answer in time", WAIT, || async {
+        let answer = tokio::time::timeout(Duration::from_millis(100), pool.ping()).await;
+        answer.is_ok_and(|answer| answer.is_ok())
+    })
+    .await;
 }
 
 /// Callers that wait for a lookup under way share its failure: while no sentinel answers, they

@@ -356,6 +356,73 @@ async fn a_silent_connection_is_replaced_after_a_timeout() {
     .await;
 }
 
+/// The same when every caller gives up before the response timeout, as a health check does: the
+/// connection is checked in the background.
+#[tokio::test]
+async fn a_silent_connection_is_replaced_though_every_caller_gives_up() {
+    let redis = TestRedis::start().await;
+    let proxy = Proxy::start(redis.socket_path()).await;
+    let config = RedisConfig::new(proxy.url()).response_timeout(Duration::from_millis(500));
+    let pool = RedisPool::from_config(config).await.unwrap();
+    let answers = async || {
+        let answer = tokio::time::timeout(Duration::from_millis(100), pool.ping()).await;
+        answer.is_ok_and(|answer| answer.is_ok())
+    };
+    assert!(answers().await);
+    proxy.silence_open_connections();
+    assert!(!answers().await);
+    wait_until(Duration::from_secs(10), &answers).await;
+}
+
+/// A check that the end of its runtime cut short is over: the pool may go on in another one.
+#[test]
+fn a_runtime_that_ends_during_a_check_leaves_the_next_ones_possible() {
+    let runtime = || {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(1).enable_all().build().unwrap()
+    };
+    let servers = runtime();
+    let (redis, proxy) = servers.block_on(async {
+        let redis = TestRedis::start().await;
+        let proxy = Proxy::start(redis.socket_path()).await;
+        (redis, proxy)
+    });
+    let config = RedisConfig::new(proxy.url()).response_timeout(Duration::from_millis(300));
+    let pool = RedisPool::lazy(config).unwrap();
+    let answers = async || {
+        let answer = tokio::time::timeout(Duration::from_millis(50), pool.ping()).await;
+        answer.is_ok_and(|answer| answer.is_ok())
+    };
+    for _ in 0..2 {
+        // The connection of the runtime before is gone with it, then a silent one is replaced...
+        runtime().block_on(async {
+            wait_until(Duration::from_secs(10), &answers).await;
+            proxy.silence_open_connections();
+            wait_until(Duration::from_secs(10), &answers).await;
+            // ...and another one is being checked when this runtime ends.
+            proxy.silence_open_connections();
+            assert!(!answers().await);
+        });
+    }
+    servers.block_on(async { drop((redis, proxy)) });
+}
+
+/// A caller that gives up on a connection that works leaves it in use.
+#[tokio::test]
+async fn an_operation_given_up_keeps_a_connection_that_answers() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let id = || async { cmd::<i64>(&pool, redis_rs::cmd("CLIENT").arg("ID").clone()).await };
+    let before = id().await;
+    for _ in 0..3 {
+        let mut ping = Box::pin(pool.ping());
+        assert!(futures::poll!(&mut ping).is_pending());
+        drop(ping);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(id().await, before);
+}
+
 /// A password refused while reconnecting (a new primary that does not know the user yet) does
 /// not stick to the connection: commands work once the server knows the user.
 #[tokio::test]

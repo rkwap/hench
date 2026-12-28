@@ -58,7 +58,8 @@ Fixes from a review of the whole repository. The data in Redis stays compatible 
 
 - **Redis connections**
   - A connection that went silent (a dead host, a hung server, a load balancer that forgot it)
-    is replaced after a timeout. Workers and clients stayed stuck on it, also behind Sentinel.
+    is replaced after a timeout, also when every caller gives up sooner, as the health checks of
+    `hench web` do. Workers, clients and probes stayed stuck on it, also behind Sentinel.
   - A password refused while reconnecting is tried again instead of failing every later command.
   - While no sentinel answers, concurrent callers fail together, not one after the other.
   - A process that only pushes unique jobs, releases locks or deletes batches finds the new

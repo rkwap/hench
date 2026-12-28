@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -594,6 +594,8 @@ struct Connected {
     next: AtomicUsize,
     /// The generation of the shared connections opened now; it advances when they are replaced.
     generation: AtomicU64,
+    /// Whether a [`Check`] is under way.
+    checking: AtomicBool,
 }
 
 /// A shared connection.
@@ -603,6 +605,76 @@ struct Shared {
     /// Tells it from the connections that replace it, so that operations failing together
     /// replace it once, instead of each dropping the connection another one just opened.
     generation: u64,
+}
+
+/// An operation waiting for an answer. Dropped before it comes (its caller gives up sooner than
+/// the response timeout), it leaves a [`Check`] behind: if every caller did that, no operation
+/// would ever tell the pool that its connection went silent, nor finish asking the sentinels for
+/// the new primary.
+struct Unanswered<'a> {
+    pool: &'a RedisPool,
+    /// `None` once it came.
+    answer: Option<Answer>,
+}
+
+/// The answer an operation waits for.
+enum Answer {
+    /// The sentinels', which name the primary.
+    Primary,
+    /// The one to what it sent on this connection.
+    On(Shared),
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if let Some(answer) = self.answer.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            && let Some(check) = Check::begin(self.pool)
+        {
+            runtime.spawn(check.run(answer));
+        }
+    }
+}
+
+/// The check that an operation given up leaves behind, one at a time in a pool: over when it is
+/// dropped, by the end of its runtime too.
+struct Check(RedisPool);
+
+impl Check {
+    /// `None` while another one is under way.
+    fn begin(pool: &RedisPool) -> Option<Self> {
+        let Backend::Redis(connected) = &pool.inner.backend else {
+            return None;
+        };
+        (!connected.checking.swap(true, Ordering::SeqCst)).then(|| Self(pool.clone()))
+    }
+
+    /// Waits for an answer as the operation, which gave up waiting for `answer`, would have.
+    async fn run(self, answer: Answer) {
+        let Self(pool) = &self;
+        let checked = match answer {
+            Answer::Primary => pool.ping().await,
+            Answer::On(mut shared) => {
+                let ping = ::redis::cmd("PING");
+                let pong = ping.query_async::<()>(&mut shared.manager).await;
+                pong.map_err(|error| {
+                    pool.learn(&error, shared.generation);
+                    error.into()
+                })
+            }
+        };
+        if let Err(error) = checked {
+            tracing::debug!(%error, "an operation given up had no answer to come");
+        }
+    }
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        if let Backend::Redis(connected) = &self.0.inner.backend {
+            connected.checking.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 /// The server a pool talks to.
@@ -750,6 +822,7 @@ impl RedisPool {
                     shared: (0..shared).map(|_| RwLock::new(None)).collect(),
                     next: AtomicUsize::new(0),
                     generation: AtomicU64::new(0),
+                    checking: AtomicBool::new(false),
                 })),
             }),
         })
@@ -809,7 +882,13 @@ impl RedisPool {
         if let Some(shared) = slot.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
             return Ok(shared.clone());
         }
-        let client = connected.client(false).await?;
+        let mut unanswered = Unanswered {
+            pool: self,
+            answer: Some(Answer::Primary),
+        };
+        let client = connected.client(false).await;
+        unanswered.answer = None;
+        let client = client?;
         let mut slot = slot.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(shared) = slot.as_ref() {
             return Ok(shared.clone());
@@ -868,23 +947,37 @@ impl RedisPool {
     /// Runs `operation` once on the shared connection: for what must not be sent twice
     /// ([`RedisPool::with_retry`] otherwise). Like it, replaces the connection after an error
     /// that would last on it (see [`needs_new_connection`]), which a caller of
-    /// [`RedisPool::conn`] would have to do itself. The outer error means that nothing was sent.
+    /// [`RedisPool::conn`] would have to do itself; an operation dropped before its answer has the
+    /// connection checked ([`Unanswered`]). The outer error means that nothing was sent.
     pub(crate) async fn run_once<T, F, Fut>(&self, operation: F) -> Result<RedisResult<T>>
     where
         F: FnOnce(RedisConnection) -> Fut,
         Fut: Future<Output = RedisResult<T>>,
     {
         let shared = self.shared().await?;
-        let result = operation(shared.manager).await;
-        if let Err(error) = &result
-            && let Backend::Redis(connected) = &self.inner.backend
+        let generation = shared.generation;
+        let answer = operation(shared.manager.clone());
+        let mut unanswered = Unanswered {
+            pool: self,
+            answer: Some(Answer::On(shared)),
+        };
+        let result = answer.await;
+        unanswered.answer = None;
+        if let Err(error) = &result {
+            self.learn(error, generation);
+        }
+        Ok(result)
+    }
+
+    /// Replaces the shared connection of `generation` if `error`, which it gave, would last on it.
+    fn learn(&self, error: &RedisError, generation: u64) {
+        if let Backend::Redis(connected) = &self.inner.backend
             && (needs_new_connection(error)
                 // The primary may have moved.
                 || (connected.is_sentinel() && retry_action(error).is_some()))
         {
-            connected.replace_shared(shared.generation);
+            connected.replace_shared(generation);
         }
-        Ok(result)
     }
 
     /// Runs `operation` on the shared connection, retrying it once after a failover error
@@ -893,9 +986,9 @@ impl RedisPool {
     /// (Redis may have run the operation); after a timeout or a refused password, the next
     /// operation gets a new connection, since this one may never answer again. Behind Redis
     /// Sentinel, the sentinels are then asked for the primary again, and also before a retry (a
-    /// dropped or refused connection may mean that the primary moved too). (An operation
-    /// cancelled before the response timeout tells the pool nothing: to wait for less, lower
-    /// [`RedisConfig::response_timeout`].)
+    /// dropped or refused connection may mean that the primary moved too). When the caller gives up
+    /// before the response timeout (its future is dropped), a `PING` in the background finds out
+    /// whether the connection still answers, or goes on asking the sentinels.
     ///
     /// The operation may run twice, so it should be idempotent or tolerate duplicates (a job
     /// pushed twice is acceptable: jobs are delivered at least once).
