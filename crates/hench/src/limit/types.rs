@@ -130,7 +130,7 @@ pub enum LimitKind {
     Window,
     /// Fixed buckets (HASH).
     Bucket,
-    /// Leaky buckets and points budgets (STRING, a theoretical arrival time).
+    /// Leaky buckets and points budgets (STRING, the time the bucket is empty).
     Leaky,
 }
 

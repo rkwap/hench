@@ -239,53 +239,104 @@ async fn leaky_buckets_burst_then_drip() {
     assert!(ttl > 60_000 && ttl <= 61_000, "{ttl}");
 }
 
-/// Takes single units of leaky buckets at one instant until each refuses: the units granted
-/// per limit (`KEYS[1]` a scratch state, `ARGV` the time, the period, then the limits).
-static BURSTS: LuaScript = LuaScript::new(
-    "BURSTS",
+/// Takes the units of leaky buckets one by one, at each of a few instants, until each refuses:
+/// per limit and instant, the units granted and the wait of the refusal (`KEYS[1]` a scratch
+/// state, `ARGV` the period, the number of instants, the instants, then the limits).
+static DRAINS: LuaScript = LuaScript::new(
+    "DRAINS",
     &[
         PRELUDE,
         LIB,
         r"
-local state, now, period, out = KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2]), {}
-for i = 3, #ARGV do
-  local limit, units = tonumber(ARGV[i]), 0
+local state, period, instants, out = KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[2]), {}
+for i = 3 + instants, #ARGV do
+  local limit = tonumber(ARGV[i])
   redis.call('DEL', state)
-  while units <= 2 * limit do
-    local ok, _, level = hl_check('g', state, limit, period, 1, '', now)
-    if not ok then break end
-    hl_grant('g', state, limit, period, 1, '', now, level)
-    units = units + 1
+  for j = 3, 2 + instants do
+    local now, units, wait = tonumber(ARGV[j]), 0, nil
+    while not wait and units <= 2 * limit do
+      local ok, ms, extra = hl_check('g', state, limit, period, 1, '', now)
+      if ok then
+        hl_grant('g', state, limit, period, 1, '', now, extra)
+        units = units + 1
+      else
+        wait = ms
+      end
+    end
+    out[#out + 1] = units
+    out[#out + 1] = wait or -1
   end
-  out[#out + 1] = units
 end
 return out",
     ],
 );
 
+/// What [`DRAINS`] should answer, in whole numbers: a unit is `period` parts, `limit` of which
+/// drain in a millisecond.
+fn drains(period: i64, instants: &[i64], limits: &[u32]) -> Vec<i64> {
+    let mut out = Vec::new();
+    for limit in limits.iter().map(|limit| i64::from(*limit)) {
+        let (mut level, mut last) = (0, instants[0]);
+        for at in instants {
+            level = (level - (at - last) * limit).max(0);
+            last = *at;
+            let units = (limit * period - level) / period;
+            level += units * period;
+            let missing = level + period - limit * period;
+            out.extend([units, (missing + limit - 1) / limit]);
+        }
+    }
+    out
+}
+
 #[tokio::test]
-async fn a_leaky_burst_is_the_whole_bucket_and_no_more() {
+async fn a_leaky_burst_is_the_whole_bucket_and_no_unit_comes_early() {
     let redis = TestRedis::start().await;
     let pool = redis.pool().await;
-    let bursts = async |period: i64, limits: &[u32]| -> Vec<u32> {
-        let mut call = BURSTS.script().prepare_invoke();
-        call.key("scratch").arg(T0).arg(period).arg(limits);
+    // A full burst at once, then what drains in between.
+    let instants = [0, 1, 2, 3, 5, 5, 9, 60, 1_000, 1_001, 1_143, 1_907, 5_000].map(|at| T0 + at);
+    let small: Vec<u32> = (1..=200).collect();
+    let cases: [(i64, &[u32]); 7] = [
+        // Periods that most limits do not divide.
+        (100, &small),
+        (1_000, &small),
+        (60_000, &small),
+        (3_600_000, &small),
+        (3_600_000, &[1_700, 7_000]),
+        // Units a millisecond apart or less.
+        (1_000, &[800, 999, 1_000, 1_001, 1_024, 6_007]),
+        (997, &[15_000, 16_001, 70_000]),
+    ];
+    for (period, limits) in cases {
+        let mut call = DRAINS.script().prepare_invoke();
+        call.key("scratch").arg(period).arg(instants.len());
+        call.arg(&instants).arg(limits);
         let mut conn = pool.conn().await.unwrap();
-        call.invoke_async(&mut conn).await.unwrap()
-    };
-    // Periods that most limits do not divide.
-    let limits: Vec<u32> = (1..=200).collect();
-    for period in [100, 1_000, 60_000, 3_600_000] {
-        assert_eq!(bursts(period, &limits).await, limits, "in {period} ms");
-    }
-    assert_eq!(bursts(3_600_000, &[1_700, 7_000]).await, [1_700, 7_000]);
-    // Units less than a few microseconds apart: a slightly short burst, never a unit too many.
-    let limits = [15_000, 16_000, 30_000, 70_000];
-    for (limit, units) in limits.iter().zip(bursts(1_000, &limits).await) {
-        assert!(
-            units <= *limit && units >= limit / 10 * 9,
-            "{units} of {limit}"
-        );
+        let got: Vec<i64> = call.invoke_async(&mut conn).await.unwrap();
+        let expected = drains(period, &instants, limits);
+        for ((limit, got), expected) in limits
+            .iter()
+            .zip(got.chunks(2 * instants.len()))
+            .zip(expected.chunks(2 * instants.len()))
+        {
+            assert_eq!(got, expected, "{limit} in {period} ms");
+        }
+        // The in-memory table takes them the same way.
+        for (limit, expected) in limits.iter().zip(expected.chunks(2 * instants.len())) {
+            let rules = [rule(&format!("l={limit}/{period}ms"), "memory")];
+            let table = LimitTable::default();
+            for (at, expected) in instants.iter().zip(expected.chunks(2)) {
+                let mut units = 0;
+                let wait = loop {
+                    let reply = table.acquire(&args(&rules, "", 1, *at));
+                    if !granted(&reply) {
+                        break i64::try_from(wait(&reply)).unwrap();
+                    }
+                    units += 1;
+                };
+                assert_eq!([units, wait], expected, "{limit} in {period} ms, in memory");
+            }
+        }
     }
     // The refusal after the burst says when the next unit frees, and it does.
     let rules = [rule("l=7/1s", "sevenths")];
@@ -305,6 +356,33 @@ async fn a_leaky_burst_is_the_whole_bucket_and_no_more() {
         assert_eq!(granted(&reply), free, "at {at} ms: {reply:?}");
         assert_eq!(table.acquire(&call), reply);
     }
+}
+
+/// Workers of 0.1 share the state: a number of milliseconds, which they round to three decimals
+/// at every call.
+#[tokio::test]
+async fn a_leaky_state_is_shared_with_earlier_versions() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let rules = [rule("l=6/1s", "shared")];
+    let state = rules[0].state.as_str();
+    // Five units taken by a worker of 0.1.1.
+    let _: () = command(
+        &pool,
+        ::redis::cmd("SET").arg(state).arg("1800000000833.335"),
+    )
+    .await;
+    let call = args(&rules, "", 1, T0);
+    assert!(granted(&acquire(&pool, &call).await), "the sixth");
+    assert_eq!(wait(&acquire(&pool, &call).await), 167);
+    let stored: String = command(&pool, ::redis::cmd("GET").arg(state)).await;
+    assert_eq!(stored.parse(), Ok(T0 as f64 + 1_000.0), "{stored}");
+    // Between two milliseconds.
+    assert!(granted(
+        &acquire(&pool, &args(&rules, "", 1, T0 + 167)).await
+    ));
+    let stored: String = command(&pool, ::redis::cmd("GET").arg(state)).await;
+    assert_eq!(stored, "1800000001166.666666666667");
 }
 
 #[tokio::test]

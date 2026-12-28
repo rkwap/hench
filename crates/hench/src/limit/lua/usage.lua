@@ -62,14 +62,9 @@ for i = 1, n do
       used = tostring(count)
       if count >= limit then free_in = (bucket + 1) * period - now else free_in = 0 end
     elseif kind == 'g' then
-      local level = hl_level(state, now)
-      used = string.format('%.3f', level * limit / (period * 1000))
-      level = level + hl_drain(limit, period, 1)
-      if level < hl_room(limit, period) then
-        free_in = 0
-      else
-        free_in = math.ceil(level / 1000 - period)
-      end
+      local level = hl_level(state, limit, now)
+      used = string.format('%.3f', level / period)
+      free_in = math.max(0, math.ceil((level + period - limit * period) / limit))
     end
   end
   out[i] = {used, free_in, fields, now}

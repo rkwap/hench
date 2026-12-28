@@ -112,8 +112,8 @@ Fixes from a review of the whole repository. The data in Redis stays compatible 
     before Redis answered.
   - The leases of running holders are renewed while Redis is over `maxmemory`; they lapsed and
     let others over the limit.
-  - `leaky` and `points` limits grant a full burst (`leaky=6/1s` granted 5), and never more than
-    the limit at very high rates.
+  - `leaky` and `points` limits count exactly: a burst is the whole limit (`leaky=6/1s` granted
+    5) and no unit comes back early, at any rate.
   - `Permit::lost` resolves as soon as the lease ends when Redis cannot be reached; a lost lease
     counts one overage, not two; a points refund is never applied twice.
   - Reading the usage of a large window no longer holds Redis for milliseconds.

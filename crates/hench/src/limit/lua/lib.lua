@@ -4,7 +4,7 @@
 --   c  concurrency: ZSET token -> lease end (ms, Redis time)
 --   w  sliding window: LIST of grant times (ms), newest first, at most `limit` entries
 --   b  fixed bucket: HASH b = bucket index (floor(ms / interval)), n = units used in it
---   g  leaky bucket or points budget: STRING, the theoretical arrival time (ms, 3 decimals)
+--   g  leaky bucket or points budget: STRING, the time the bucket is empty (ms, 12 decimals)
 -- Its counters, signature and wait line live in limit-stats:<kind>:<id> (a HASH).
 --
 -- ARGV[1] of every script is '' (the time comes from Redis) or a fixed time in ms (tests only).
@@ -21,26 +21,27 @@ local function hl_flag(flags, letter)
   return string.find(flags or '', letter, 1, true) ~= nil
 end
 
--- The level of a leaky bucket (the time it takes to drain) in whole microseconds, the
--- precision its arrival time is stored with; the room it has; and what `cost` units add.
--- What a call adds is rounded up, so that rounding never admits a unit too many; the room
--- includes what rounding up may have added to a full burst (at most `limit` calls, each by less
--- than a microsecond), but never a whole unit.
-local function hl_level(state, now)
-  local tat = tonumber(redis.call('GET', state) or now) or now
-  return math.max(0, math.floor((tat - now) * 1000 + 0.5))
+-- The level of a leaky bucket of `limit` units that drains in `period` ms, in whole parts: a
+-- unit is `period` parts, `limit` of which drain in a ms. Nothing is rounded (up to 2^53 parts:
+-- ten million units a week), so a burst is the whole bucket and no unit comes early. The state
+-- is the time the bucket is empty, whose decimals say which part of the last ms is left.
+local function hl_level(state, limit, now)
+  local ms, part = string.match(redis.call('GET', state) or '', '^(%d+)(%.?%d*)$')
+  if not ms then return 0 end
+  part = math.floor((tonumber('0' .. part) or 0) * limit + 0.5)
+  return math.max(0, (tonumber(ms) - now) * limit + part)
 end
-local function hl_room(limit, period)
-  return period * 1000 + math.min(limit, period * 1000 / limit)
-end
-local function hl_drain(limit, period, cost)
-  return math.ceil(cost * period * 1000 / limit)
+local function hl_set_level(state, limit, now, level)
+  local part = math.fmod(level, limit)
+  local empty = string.format('%.0f', now + (level - part) / limit)
+    .. string.sub(string.format('%.12f', part / limit), 2)
+  redis.call('SET', state, empty, 'PX', math.ceil(level / limit) + 1000)
 end
 
 -- Read-only check of one limit for `cost` units at `now`. Returns ok, wait (ms until the
 -- limit could grant: exact for rate kinds, 0 for concurrency, which the caller estimates; -1
 -- when `cost` can never be granted), and what the grant needs (the units used in the bucket,
--- the new arrival time of a leaky bucket, 'held' when the token already holds a live lease).
+-- the new level of a leaky bucket, 'held' when the token already holds a live lease).
 local function hl_check(kind, state, limit, period, cost, token, now)
   if kind == 'c' then
     if token ~= '' then
@@ -67,10 +68,10 @@ local function hl_check(kind, state, limit, period, cost, token, now)
     return false, (bucket + 1) * period - now, used
   elseif kind == 'g' then
     if cost > limit then return false, -1, nil end
-    local level = hl_level(state, now) + hl_drain(limit, period, cost)
-    local new_tat = now + level / 1000
-    if level < hl_room(limit, period) then return true, 0, new_tat end
-    return false, math.ceil(level / 1000 - period), new_tat
+    local level = hl_level(state, limit, now) + cost * period
+    local over = level - limit * period
+    if over <= 0 then return true, 0, level end
+    return false, math.ceil(over / limit), nil
   end
   return error('unknown limit kind ' .. tostring(kind))
 end
@@ -99,7 +100,7 @@ local function hl_grant(kind, state, limit, period, cost, token, now, extra)
     redis.call('HSET', state, 'b', bucket, 'n', extra + cost)
     h_extend_at_least(state, (bucket + 1) * period - now + 1000)
   elseif kind == 'g' then
-    redis.call('SET', state, string.format('%.3f', extra), 'PX', math.ceil(extra - now) + 1000)
+    hl_set_level(state, limit, now, extra)
   end
   return 0
 end

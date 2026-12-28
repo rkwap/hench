@@ -276,7 +276,7 @@ Guarantees (single Redis primary, no data loss):
 | Concurrency N, lease L | ZSET token → lease end | the token already holds a live lease (idempotent), or `ZCOUNT (now, +inf) + 1 ≤ N` | `ZADD token now+L`; extend key TTL to ≥ L; purge leases ended before now (counted as reclaimed) | one spacing (avg hold / N) | ≥ the longest lease, extended by grants and renewals; `DEL` when empty |
 | Window N per P (sliding) | LIST of grant times, newest first, at most N entries | entry at index `N − c` is missing or `≤ now − P` | `LPUSH now` c times; `LTRIM 0 N−1`; `PEXPIRE P + 1 s` | `entry[N−c] + P − now` (exact) | P + 1 s after the last grant |
 | Bucket N per I (UTC-aligned) | HASH `b` (index `floor(now/I)`), `n` (units) | `used + c ≤ N` (`used` = 0 if `b` is another bucket) | `HSET b, n`; `PEXPIRE` to the bucket's end + 1 s | end of the bucket − now | end of the bucket + 1 s |
-| Leaky N drained in D (GCRA) | STRING `tat` (ms, 3 decimals) | `max(tat, now) + c·D/N − now ≤ D` (in whole µs, `c·D/N` rounded up; the bound allows for that rounding over a full burst, always by less than one unit) | `SET tat' PX (tat' − now + 1 s)` | `tat' − D − now` (exact) | until the bucket is empty + 1 s |
+| Leaky N drained in D (GCRA) | STRING, the time the bucket is empty (ms, 12 decimals) | `level + c·D ≤ N·D`, where `level = max(0, (empty − now)·N)` counts whole parts: a unit is D of them, N of which drain in a ms (nothing is rounded, up to 2^53 parts: ten million units a week) | `SET now + (level + c·D)/N`, `PX` until then + 1 s | `⌈(level + c·D − N·D)/N⌉` (exact) | until the bucket is empty + 1 s |
 | Points C refilled in R | same as leaky (N = C, D = R) | same, with `c` = estimate | same | same | same; `ADJUST` refunds or charges `actual − estimate` |
 
 - `c > N` can never be granted: the call fails with `Error::Config` (not `OverLimit`, which would loop).
@@ -288,7 +288,7 @@ Guarantees (single Redis primary, no data loss):
   Day | Every(d)`); a day bucket resets at 00:00 UTC.
 - Concurrency counts live leases only (`ZCOUNT (now, +inf)`), so a check needs no write; ended leases are
   purged by the next grant (after the grant's own write: OOM rule, §2.9).
-- Points correction (`Permit::points_used(actual)`): `tat ← max(tat, now) + (actual − estimate)·R/C`;
+- Points correction (`Permit::points_used(actual)`): `level ← max(0, level + (actual − estimate)·R)`;
   a refund never goes below "empty"; an extra charge may go above "full" (debt that later callers wait out).
 
 ### 2.4 Rust API
@@ -763,7 +763,7 @@ All keys come from `hench::keys` helpers; un-namespaced like every hench key. Th
 | `limit:c:<id>` (`keys::limit_state('c', id)`) | ZSET | member = permit token (`<jid>~<16 hex>` for engine-held permits since round 3, 16 random hex otherwise), score = lease end (ms, Redis clock) | extended to at least the longest lease by grants and renewals; deleted when the last lease is released |
 | `limit:w:<id>` | LIST | grant times (ms), newest first, at most `limit` entries | `period + 1 s` after the last grant |
 | `limit:b:<id>` | HASH | `b` bucket index (`floor(ms / interval)`), `n` units used | end of the bucket + 1 s |
-| `limit:g:<id>` | STRING | theoretical arrival time (ms, 3 decimals) of the leaky or points bucket | until the bucket is empty + 1 s |
+| `limit:g:<id>` | STRING | the time the leaky or points bucket is empty (ms, 12 decimals; 3 before 0.1.2, which read each other) | until the bucket is empty + 1 s |
 | `limit-stats:<k>:<id>` (`keys::limit_stats`) | HASH | `p` signature (`w\|100\|1000`), `last` (ms), counters `g` granted, `r` refused, `w`/`wms` grants after waiting and total wait (ms), `h`/`hms` releases and total hold (ms), `rc` reclaimed leases, `ov` overages (lease lost, release after the lease ended), `restored`, `adj` points corrections; `line` wait-line end (ms) | `stats_ttl` (24 h) after the last use |
 | `limits` (`keys::LIMITS`) | ZSET | member = `<k>:<id>`, score = its stats' expiry (epoch s) | none; members expire by score and are trimmed (10 per grant, and by API reads) |
 | `l\|YYYYMMDD\|H:MM` (`keys::limit_minute(at)`) | HASH | `<name>\|g`, `<name>\|r` for the minute (per name, not per key; UTC, client clock like `metrics_minute`) | 8 h (`keys::FEATURE_MINUTE_TTL`) |
