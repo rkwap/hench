@@ -506,11 +506,14 @@ _(newest first: date, scope, findings fixed)_
     fit.
   - CI runs the suite on Redis 6.2.19 and 7.2.7 too (`redis-versions`); a dozen tests no longer
     depend on the machine's speed.
+  - Checked once by hand, with a WebDriver script that is not committed: the dashboard in Firefox 162
+    and in WebKitGTK 2.52.6 (Safari's engine). The header, sideways scrolling, the live chart with
+    its pauses, the themes and the bulk actions behave as in Chromium.
   - Known and left: a due job rescheduled to less than a minute ahead while the scheduler pushes it
     cannot be told from a leased one, and runs at once; a refusal by a limit without statistics
     writes nothing, so a demoted primary is noticed at the next grant; the keyboard reaches the
-    header's switches before its tabs, also where they share a row; Firefox and Safari are not
-    tested.
+    header's switches before its tabs, also where they share a row; the committed browser tests
+    drive Chromium only, and Safari itself is not tested.
 
 - 2026-12-21, whole-repository review (round 5) at `68cac60`: ten areas (runtime, client and
   configuration, data API and testing, periodic, batches, limits, unique jobs, dashboard, the
