@@ -138,7 +138,8 @@ Fixes from a review of the whole repository. The data in Redis stays compatible 
     action then changed.
   - A cookie with a non-ASCII value, set by the host application, no longer makes every action
     answer `403`.
-  - Every tab is in sight between 861 and 1200 px.
+  - The tabs get a row of their own wherever they do not fit beside the title and the switches,
+    whatever the font: on tablets and small windows the last ones were cut off.
   - Lists keep their order, state, filter and page size across pages, filters and actions, also
     behind a proxy that rewrites `Host`; pages past the end of a batch's lists show the last
     one.

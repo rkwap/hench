@@ -54,31 +54,68 @@ async function contrasts(page, selector) {
       check(overflow <= 0, `${path}: the page itself does not scroll sideways (${overflow} px)`);
     }
 
-    // The header's tabs: all in sight on tablets and small windows (they were cut off without a
-    // trace between 861 and 1200 px), and never stuck under the fading edge that says there are
-    // more of them.
+    // The header's tabs: all in sight wherever a row of their own holds them, whatever the width
+    // of the font (a fixed breakpoint cut some off beside the switches), and never stuck under the
+    // fading edge that says there are more of them.
     const tabs = await browser.newPage();
-    for (const width of [1280, 1201, 1200, 1024, 960, 390]) {
-      await tabs.setViewportSize({ width, height: 900 });
-      await tabs.goto(base + '/busy');
-      const state = await tabs.evaluate(() => {
-        const nav = document.querySelector('.nav');
-        const edge = nav.getBoundingClientRect().right - 28;
-        const covered = () => Array.from(nav.querySelectorAll('a'))
-          .filter((tab) => tab.getBoundingClientRect().right > edge + 1)
-          .map((tab) => tab.textContent.trim());
-        const first = covered();
-        nav.scrollLeft = nav.scrollWidth;
-        return { first, scrolled: covered(), mask: getComputedStyle(nav).maskImage };
-      });
-      if (width >= 960) {
-        check(state.first.length === 0, `${width} px: every tab is in sight (not ${JSON.stringify(state.first)})`);
+    for (const spacing of ['normal', '0.03em', '0.08em']) {
+      for (const width of [1600, 1440, 1366, 1280, 1240, 1201, 1200, 1024, 960, 390]) {
+        await tabs.setViewportSize({ width, height: 900 });
+        await tabs.goto(base + '/busy');
+        const state = await tabs.evaluate((spacing) => {
+          document.body.style.letterSpacing = spacing;
+          const nav = document.querySelector('.nav');
+          const row = document.querySelector('.app-header-inner');
+          const { paddingLeft, paddingRight } = getComputedStyle(row);
+          const edge = nav.getBoundingClientRect().right - 28;
+          const covered = () => Array.from(nav.querySelectorAll('a'))
+            .filter((tab) => tab.getBoundingClientRect().right > edge + 1)
+            .map((tab) => tab.textContent.trim());
+          const first = covered();
+          nav.scrollLeft = nav.scrollWidth;
+          return {
+            first,
+            scrolled: covered(),
+            mask: getComputedStyle(nav).maskImage,
+            whole: nav.clientWidth >= row.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight) - 1,
+          };
+        }, spacing);
+        const at = `${width} px, letters ${spacing}`;
+        check(state.first.length === 0 || state.whole, `${at}: every tab is in sight, or they have a whole row (not ${JSON.stringify(state.first)})`);
+        if (spacing === 'normal' && width >= 960) {
+          check(state.first.length === 0, `${at}: every tab is in sight (not ${JSON.stringify(state.first)})`);
+        }
+        check(state.scrolled.length === 0, `${at}: the tabs scroll into full view (not ${JSON.stringify(state.scrolled)})`);
+        check(/gradient/.test(state.mask), `${at}: tabs that do not fit fade out (${state.mask})`);
       }
-      check(state.scrolled.length === 0, `${width} px: the tabs scroll into full view (not ${JSON.stringify(state.scrolled)})`);
-      check(/gradient/.test(state.mask), `${width} px: tabs that do not fit fade out (${state.mask})`);
+    }
+    // The header grows with the default font: nothing is cut off at its top, nor covers the tabs.
+    for (const size of ['24px', '48px']) {
+      await tabs.setViewportSize({ width: 1000, height: 900 });
+      await tabs.goto(base + '/busy');
+      const [top, bottom] = await tabs.evaluate((size) => {
+        document.documentElement.style.fontSize = size;
+        const nav = document.querySelector('.nav').getBoundingClientRect();
+        const boxes = Array.from(document.querySelectorAll('.brand-name, .tool-button')).map((node) => node.getBoundingClientRect());
+        return [Math.min(...boxes.map((box) => box.top)), nav.top - Math.max(...boxes.map((box) => box.bottom))];
+      }, size);
+      check(top >= 0 && bottom >= 0, `a ${size} font: the title and the switches are whole, above the tabs (${top}, ${bottom})`);
+    }
+    // They stay where they are when the scripts show the switches beside them.
+    for (const path of ['/', '/busy']) {
+      const tops = [];
+      for (const scripts of [false, true]) {
+        const context = await browser.newContext({ javaScriptEnabled: scripts, viewport: { width: 1201, height: 900 } });
+        const page = await context.newPage();
+        await page.goto(base + path);
+        tops.push((await page.locator('.nav').boundingBox()).y);
+        await context.close();
+      }
+      check(tops[0] === tops[1], `${path}: the tabs do not move once the scripts run (${tops})`);
     }
     // The focus ring of a tab is drawn whole, inside their scrolling box.
-    await tabs.focus('.brand');
+    await tabs.goto(base + '/busy');
+    await tabs.focus('#theme-toggle');
     await tabs.keyboard.press('Tab');
     const ring = await tabs.evaluate(() => {
       const tab = document.activeElement;

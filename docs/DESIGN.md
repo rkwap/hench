@@ -1395,7 +1395,10 @@ and the message), so a `retry: false` batch member's failure summary names its e
   routes built from it missed nine routes). Entry keys are `"{score}-{jid}"` (`SortedEntry::key`,
   `api::parse_key`); a key with an empty jid addresses the jid-less entries at that score (such
   as invalid JSON), which can therefore be deleted (Sidekiq cannot).
-- **Pages.** Every page but the error pages shows the totals strip (processed, failed, busy,
+- **Pages.** In the header, the title and the switches (Live, theme) float, so that the tabs move
+  to a row of their own, by themselves, where they do not fit in between (no breakpoint: the font,
+  the tabs and the switches vary). Floats come first in the page, so the keyboard reaches the
+  switches before the tabs, also where all are in one row. Every page but the error pages shows the totals strip (processed, failed, busy,
   enqueued, retries, scheduled, dead). Dashboard: a live SVG chart of the jobs processed and
   failed between two polls of `/stats` (60 points; interval slider 1–60 s, the range the
   server accepts, so it always shows the interval in use, remembered in `localStorage`; paused

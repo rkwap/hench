@@ -262,19 +262,22 @@ time {
   border-bottom: 1px solid var(--border);
 }
 
+/* The title and the switches float, so that the tabs go below them where they do not fit in
+   between, whatever the font, the tabs and the switches. */
 .app-header-inner {
   max-width: 1440px;
   margin: 0 auto;
-  padding: 10px 20px;
-  display: flex;
-  align-items: center;
-  gap: 18px;
+  padding: 10px 20px 2px;
+  display: flow-root;
 }
 
 .brand {
-  display: inline-flex;
+  float: left;
+  display: flex;
   align-items: center;
   gap: 10px;
+  min-height: 36px;
+  margin: 0 18px 8px 0;
   color: var(--text);
   font-weight: 700;
   font-size: 1.1rem;
@@ -306,8 +309,9 @@ time {
 
 /* The tabs scroll sideways when they do not fit: the fading edge says that there are more. */
 .nav {
-  flex: 1;
-  min-width: 0;
+  width: max-content;
+  max-width: 100%;
+  margin-bottom: 8px;
   overflow-x: auto;
   scrollbar-width: none;
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
@@ -354,9 +358,12 @@ time {
 }
 
 .header-tools {
+  float: right;
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 36px;
+  margin: 0 0 8px 12px;
 }
 
 .tool-button {
@@ -373,6 +380,12 @@ time {
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+}
+
+/* Until the scripts show a switch, its place is kept: the tabs do not move then. */
+.tool-button[hidden] {
+  display: inline-flex !important;
+  visibility: hidden;
 }
 
 .tool-button:hover {
@@ -1615,26 +1628,9 @@ h1 .job-class {
 
 /* ------------------------------------------------------------ responsive */
 
-/* The tabs get a row of their own where they do not fit next to the title and the switches. */
-@media (max-width: 1200px) {
-  .app-header-inner {
-    flex-wrap: wrap;
-    gap: 8px 12px;
-  }
-
-  .nav {
-    order: 3;
-    flex-basis: 100%;
-  }
-
-  .header-tools {
-    margin-left: auto;
-  }
-}
-
 @media (max-width: 860px) {
   .app-header-inner {
-    padding: 10px 16px;
+    padding: 10px 16px 2px;
   }
 
   .page {
