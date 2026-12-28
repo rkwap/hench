@@ -633,7 +633,13 @@ mod running {
                     // would hand it back at once.
                     unreadable += 1;
                 } else {
-                    let handled = self.fire(&name, score, leased.now_ms).await?;
+                    let lease_ms = i64::try_from(config.periodic_lease.as_millis());
+                    let until = leased.now_ms.saturating_add(lease_ms.unwrap_or(i64::MAX));
+                    let lease = Lease {
+                        score,
+                        until: until as f64 / 1_000.0,
+                    };
+                    let handled = self.fire(&name, lease, leased.now_ms).await?;
                     self.failing.remove(&name);
                     match handled {
                         Handled::Enqueued => enqueued += 1,
@@ -698,9 +704,9 @@ mod running {
 
         /// Handles a leased schedule (`docs/design/periodic.md` §2.6, "fire"). Fails only when
         /// Redis is unavailable (the schedule's score is restored first when possible).
-        async fn fire(&mut self, name: &str, leased_score: f64, now_ms: i64) -> Result<Handled> {
+        async fn fire(&mut self, name: &str, lease: Lease, now_ms: i64) -> Result<Handled> {
             for _ in 0..CHANGED_RETRIES {
-                if let Some(handled) = self.fire_once(name, leased_score, now_ms).await? {
+                if let Some(handled) = self.fire_once(name, lease, now_ms).await? {
                     return Ok(handled);
                 }
                 // The definition changed meanwhile: read it again.
@@ -716,7 +722,7 @@ mod running {
         async fn fire_once(
             &mut self,
             name: &str,
-            leased_score: f64,
+            lease: Lease,
             now_ms: i64,
         ) -> Result<Option<Handled>> {
             let redis = self.engine.redis.clone();
@@ -731,7 +737,7 @@ mod running {
             let compiled = match self.compiled(name, &fields) {
                 Ok(compiled) => compiled,
                 Err(unreadable) => {
-                    self.unreadable(name, &digest, &unreadable, leased_score, now_ms)
+                    self.unreadable(name, &digest, &unreadable, lease, now_ms)
                         .await?;
                     return Ok(Some(Handled::Unreadable));
                 }
@@ -753,7 +759,7 @@ mod running {
             };
             if stored_next > now {
                 // Rescheduled meanwhile: due later.
-                store::rescore(&redis, name, stored_next as f64).await?;
+                store::end_lease(&redis, name, lease.until, stored_next as f64).await?;
                 return Ok(Some(Handled::Other));
             }
             // A `next` at or before the last tick fired (a timetable changed right after a tick)
@@ -851,7 +857,7 @@ mod running {
                 name,
                 expected: &expected,
                 digest: &digest,
-                leased_score,
+                lease,
                 now_ms,
             };
             self.enqueue_tick(&target, &compiled, &planned, tick).await
@@ -897,7 +903,7 @@ mod running {
             name: &str,
             digest: &str,
             unreadable: &Unreadable,
-            leased_score: f64,
+            lease: Lease,
             now_ms: i64,
         ) -> Result<()> {
             let redis = &self.engine.redis;
@@ -906,11 +912,11 @@ mod running {
             match unreadable {
                 Unreadable::Newer(_) | Unreadable::UnknownZone(_) => {
                     self.skip.insert(name.to_owned(), Instant::now() + SKIP_FOR);
-                    store::rescore(redis, name, leased_score).await?;
+                    store::end_lease(redis, name, lease.until, lease.score).await?;
                 }
                 Unreadable::Invalid(_) => {
                     let later = now_ms as f64 / 1_000.0 + INVALID_DELAY_SECS;
-                    store::rescore(redis, name, later).await?;
+                    store::end_lease(redis, name, lease.until, later).await?;
                 }
             }
             if self.warned.insert((name.to_owned(), digest.to_owned())) {
@@ -1013,7 +1019,7 @@ mod running {
                 name,
                 expected,
                 digest,
-                leased_score,
+                lease,
                 now_ms,
             } = *target;
             let engine = self.engine.clone();
@@ -1034,8 +1040,8 @@ mod running {
                     // The template can never be pushed: recorded, tried again in an hour.
                     let reason = format!("the job cannot be pushed: {error}");
                     store::set_error(redis, name, &reason, now_ms).await?;
-                    store::rescore(redis, name, now_ms as f64 / 1_000.0 + INVALID_DELAY_SECS)
-                        .await?;
+                    let later = now_ms as f64 / 1_000.0 + INVALID_DELAY_SECS;
+                    store::end_lease(redis, name, lease.until, later).await?;
                     engine.config.handle_error(
                         &error.into_job_error(),
                         &ErrorContext::new("periodic job is invalid").with_jobstr(&jobstr),
@@ -1044,7 +1050,8 @@ mod running {
                 }
                 Err(error) if is_unavailable(&error) => {
                     // Redis cannot serve now: give the schedule its score back; the poll stops.
-                    if let Err(restore) = store::rescore(redis, name, leased_score).await {
+                    let restored = store::end_lease(redis, name, lease.until, lease.score).await;
+                    if let Err(restore) = restored {
                         tracing::debug!(
                             error = %restore,
                             "could not give a periodic schedule its score back"
@@ -1105,7 +1112,8 @@ mod running {
             let fired = match store::fire(redis, &fire, &events_key()).await {
                 Ok(fired) => fired,
                 Err(error) if is_unavailable(&error) => {
-                    if let Err(restore) = store::rescore(redis, name, leased_score).await {
+                    let restored = store::end_lease(redis, name, lease.until, lease.score).await;
+                    if let Err(restore) = restored {
                         tracing::debug!(
                             error = %restore,
                             "could not give a periodic schedule its score back"
@@ -1222,13 +1230,22 @@ mod running {
         }
     }
 
+    /// The scores of a leased schedule in the due index.
+    #[derive(Clone, Copy)]
+    struct Lease {
+        /// Before the lease.
+        score: f64,
+        /// While it is leased: when the lease ends.
+        until: f64,
+    }
+
     /// The schedule a fire is for, as read.
     #[derive(Clone, Copy)]
     struct Target<'a> {
         name: &'a str,
         expected: &'a str,
         digest: &'a str,
-        leased_score: f64,
+        lease: Lease,
         now_ms: i64,
     }
 

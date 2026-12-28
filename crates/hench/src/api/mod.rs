@@ -96,7 +96,7 @@ pub use self::record::JobRecord;
 pub(crate) use self::sorted::MOVE_LOWEST;
 pub use self::sorted::{DeadSet, JobSet, RetrySet, ScheduledSet, SortedEntry, parse_key};
 pub(crate) use self::sorted::{
-    MOVE_OUT, MOVE_TO_MORGUE, hold_postponed, lock_to_extend, rescore_holding,
+    MOVE_OUT, MOVE_TO_MORGUE, Rescore, hold_postponed, lock_to_extend, rescore_holding,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub(crate) use self::sorted::{RESCORE_UNIQUE, SCAN_CONTAINING};

@@ -18,6 +18,7 @@ use crate::periodic::lua::{
     PERIODIC_REMOVE, PERIODIC_SYNC, PERIODIC_UNINDEX, PERIODIC_UNPAUSE, PERIODIC_UPSERT,
 };
 use crate::redis::RedisPool;
+use crate::scheduled::END_LEASE_SCRIPT;
 use crate::unique::push::{PushLock, script_error};
 
 /// A schedule's hash, as `HGETALL` returns it.
@@ -91,20 +92,17 @@ pub(crate) async fn read(redis: &RedisPool, name: &str) -> Result<Fields> {
         .await
 }
 
-/// Sets the score of `name` in the due index, only if it is there (`ZADD XX`): gives a leased
-/// schedule its score back, or defers it.
-pub(crate) async fn rescore(redis: &RedisPool, name: &str, score: f64) -> Result<()> {
-    redis
-        .with_retry(|mut conn| async move {
-            ::redis::cmd("ZADD")
-                .arg(keys::PERIODIC)
-                .arg("XX")
-                .arg(score)
-                .arg(name)
-                .query_async::<()>(&mut conn)
-                .await
-        })
-        .await
+/// Ends the lease of `name`, due in the index at `until` meanwhile, by giving it `score`: the one
+/// it had, or a later one. A schedule changed since (a new definition, a resume) keeps the time
+/// that gave it ([`END_LEASE_SCRIPT`]).
+pub(crate) async fn end_lease(redis: &RedisPool, name: &str, until: f64, score: f64) -> Result<()> {
+    let mut invocation = END_LEASE_SCRIPT.prepare_invoke();
+    invocation
+        .key(keys::PERIODIC)
+        .arg(name)
+        .arg(until)
+        .arg(score);
+    send(redis, &invocation).await
 }
 
 /// Removes `name` from the due index if it is still deleted or paused (`PERIODIC_UNINDEX`: the

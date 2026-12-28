@@ -447,8 +447,12 @@ pub struct Proxy {
     accepted: Arc<AtomicUsize>,
     /// How many of them, the oldest first, are silenced for good.
     silenced: Arc<AtomicUsize>,
+    held: Held,
     accept: tokio::task::JoinHandle<()>,
 }
+
+/// The requests a [`Proxy`] holds: those containing the marker, until the gate opens.
+type Held = Arc<Mutex<Option<(String, Arc<Gate>)>>>;
 
 /// Writes all of `data` to a socket using only readiness-based I/O.
 macro_rules! write_all {
@@ -483,14 +487,15 @@ impl Proxy {
         let flag = blackhole.clone();
         let accepted = Arc::new(AtomicUsize::new(0));
         let silenced = Arc::new(AtomicUsize::new(0));
-        let (count, silent) = (accepted.clone(), silenced.clone());
+        let held = Held::default();
+        let (count, silent, holding) = (accepted.clone(), silenced.clone(), held.clone());
         let accept = tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let index = count.fetch_add(1, Ordering::SeqCst);
                 let Ok(server) = tokio::net::UnixStream::connect(&target).await else {
                     continue;
                 };
-                let (flag, silent) = (flag.clone(), silent.clone());
+                let (flag, silent, holding) = (flag.clone(), silent.clone(), holding.clone());
                 let silent = move || index < silent.load(Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut buffer = vec![0_u8; 16 * 1024];
@@ -509,6 +514,17 @@ impl Proxy {
                                 match client.try_read(&mut buffer) {
                                     Ok(0) => return,
                                     Ok(n) => {
+                                        let gate = holding.lock().unwrap().as_ref().and_then(
+                                            |(marker, gate)| {
+                                                buffer[..n]
+                                                    .windows(marker.len())
+                                                    .any(|bytes| bytes == marker.as_bytes())
+                                                    .then(|| gate.clone())
+                                            },
+                                        );
+                                        if let Some(gate) = gate {
+                                            gate.pass().await;
+                                        }
                                         if write_all!(server, &buffer[..n]).is_err() {
                                             return;
                                         }
@@ -545,6 +561,7 @@ impl Proxy {
             blackhole,
             accepted,
             silenced,
+            held,
             accept,
         }
     }
@@ -559,6 +576,14 @@ impl Proxy {
     pub fn silence_open_connections(&self) {
         self.silenced
             .store(self.accepted.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    /// Holds the requests containing `marker` (and what follows them on their connection) until
+    /// the gate returned opens: another client can act in between.
+    pub fn hold_requests(&self, marker: &str) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.held.lock().unwrap() = Some((marker.to_owned(), gate.clone()));
+        gate
     }
 
     /// Starts (`true`) or heals (`false`) a partition.

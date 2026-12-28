@@ -16,7 +16,8 @@
 //!    rejected push).
 //! 3. One script ([`MOVE_OUT`]) pushes it to its queue (or the schedule, if middleware
 //!    scheduled it) and only then removes it from its set, provided it is still there; so a
-//!    script repeated after a lost reply, or racing another mover (the API), moves it once.
+//!    script repeated after a lost reply, or racing another mover (the API), moves it once. A
+//!    job rescheduled meanwhile stays where it was put.
 //!
 //! A lost reply, a crash, an abort at the end of a shutdown or a panic at any point therefore
 //! leaves the job in its set, due again when its lease ends at the latest. A job that cannot be
@@ -49,7 +50,7 @@ use ::redis::Script;
 use futures::FutureExt;
 
 use crate::api::{
-    MOVE_OUT, MOVE_TO_MORGUE, cleanup_processes, hold_postponed, live_process_count,
+    MOVE_OUT, MOVE_TO_MORGUE, Rescore, cleanup_processes, hold_postponed, live_process_count,
     lock_to_extend, rescore_holding,
 };
 use crate::batch::api::{Removal, after_removal, before_removal};
@@ -76,6 +77,19 @@ return due
 ";
 
 pub(crate) static LEASE_DUE_SCRIPT: LazyLock<Script> = LazyLock::new(|| Script::new(LEASE_DUE));
+
+/// Ends the lease of a member of a sorted set by giving it another score, if it is still leased:
+/// one that left the set is not brought back, and one rescheduled since (by an operator, or by
+/// another scheduler once the lease was over) stays where it was put. KEYS: the sorted set. ARGV:
+/// the member, the score of the lease, the new score.
+const END_LEASE: &str = r"
+local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if score and tonumber(score) == tonumber(ARGV[2]) then
+  redis.call('ZADD', KEYS[1], 'XX', ARGV[3], ARGV[1])
+end
+";
+
+pub(crate) static END_LEASE_SCRIPT: LazyLock<Script> = LazyLock::new(|| Script::new(END_LEASE));
 
 /// The sorted sets polled, in order.
 const SETS: [&str; 2] = [keys::RETRY, keys::SCHEDULE];
@@ -306,10 +320,10 @@ async fn poll(engine: &Engine) -> Result<Poll> {
     for set in SETS {
         let mut failures = 0;
         while !engine.quiet.is_cancelled() {
-            let Some((member, score)) = lease_due(&engine.redis, set).await? else {
+            let Some(due) = lease_due(&engine.redis, set).await? else {
                 break;
             };
-            match push(engine, set, &member, score).await? {
+            match push(engine, set, &due).await? {
                 Pushed::Yes => poll.enqueued += 1,
                 Pushed::Dropped => {}
                 Pushed::Deferred => {
@@ -331,7 +345,8 @@ async fn poll(engine: &Engine) -> Result<Poll> {
 
 /// Pushes a leased job through the client and moves it out of `set`. Fails only if a job
 /// that cannot be enqueued could not be moved to the morgue (it stays in `set`, leased).
-async fn push(engine: &Engine, set: &'static str, member: &[u8], score: f64) -> Result<Pushed> {
+async fn push(engine: &Engine, set: &'static str, due: &Leased) -> Result<Pushed> {
+    let member = due.member.as_slice();
     let job = match JobPayload::from_slice(member) {
         Ok(job) => job,
         Err(error) => {
@@ -353,8 +368,8 @@ async fn push(engine: &Engine, set: &'static str, member: &[u8], score: f64) -> 
                 .transpose()
         });
     let moved = match (prepared, &featured) {
-        (Ok(None), Some(job)) => drop_featured(engine, set, member, job).await,
-        (Ok(stored), _) => move_out(&engine.redis, set, member, stored.as_ref()).await,
+        (Ok(None), Some(job)) => drop_featured(engine, set, due, job).await,
+        (Ok(stored), _) => move_out(&engine.redis, set, due, stored.as_ref()).await,
         (Err(error), _) => Err(error),
     };
     match moved {
@@ -367,7 +382,7 @@ async fn push(engine: &Engine, set: &'static str, member: &[u8], score: f64) -> 
             Ok(Pushed::Dropped)
         }
         Ok(Moved::Gone) => {
-            tracing::debug!(set, "a due job was moved by someone else");
+            tracing::debug!(set, "a due job was moved, or rescheduled, by someone else");
             Ok(Pushed::Dropped)
         }
         Err(error @ (Error::InvalidJob(_) | Error::Json(_))) => {
@@ -377,10 +392,10 @@ async fn push(engine: &Engine, set: &'static str, member: &[u8], score: f64) -> 
         }
         // Redis cannot serve anything right now (unreachable, out of memory, ...): give the
         // job its score back (or leave the lease to end) and the rest of the set to the next
-        // poll. Whether or not a lost reply hides a move that happened, `XX` cannot bring a
-        // moved job back.
+        // poll. Whether or not a lost reply hides a move that happened, a job that left the set
+        // is not brought back.
         Err(error) if is_unavailable(&error) => {
-            if let Err(restore) = rescore(&engine.redis, set, member, score).await {
+            if let Err(restore) = end_lease(&engine.redis, set, due, due.score).await {
                 tracing::debug!(error = %restore, "could not give a due job its score back");
             }
             let jobstr = String::from_utf8_lossy(member);
@@ -397,10 +412,19 @@ async fn push(engine: &Engine, set: &'static str, member: &[u8], score: f64) -> 
             // A unique job keeps its lock while it waits the extra minute (its time to live was
             // computed for its original run time).
             let deferred = match featured.as_ref().and_then(lock_to_extend) {
-                Some(lock) => rescore_holding(&engine.redis, set, member, later, &lock)
+                Some(lock) => {
+                    let (from, to) = (due.until, later);
+                    rescore_holding(
+                        &engine.redis,
+                        set,
+                        member,
+                        Rescore::From { from, to },
+                        &lock,
+                    )
                     .await
-                    .map(|_| ()),
-                None => rescore(&engine.redis, set, member, later).await,
+                    .map(|_| ())
+                }
+                None => end_lease(&engine.redis, set, due, later).await,
             };
             if let Err(defer) = deferred {
                 tracing::debug!(error = %defer, "could not defer a due job; its lease defers it");
@@ -423,10 +447,19 @@ fn report(engine: &Engine, error: Error, context: &str, member: &[u8]) {
     );
 }
 
-/// Leases the earliest due member of `set` (see [`LEASE_DUE`]), returning it with its
-/// original score. Repeating the script after a lost reply leases the next one; the first is
-/// due again when its lease ends.
-async fn lease_due(redis: &RedisPool, set: &str) -> Result<Option<(Vec<u8>, f64)>> {
+/// A due member of a sorted set, leased by this scheduler.
+struct Leased {
+    /// The job, as stored.
+    member: Vec<u8>,
+    /// The score it was due at.
+    score: f64,
+    /// Its score while it is leased: when the lease ends.
+    until: f64,
+}
+
+/// Leases the earliest due member of `set` (see [`LEASE_DUE`]). Repeating the script after a lost
+/// reply leases the next one; the first is due again when its lease ends.
+async fn lease_due(redis: &RedisPool, set: &str) -> Result<Option<Leased>> {
     let now = now_secs_f64();
     let until = now + LEASE.as_secs_f64();
     let leased: Option<(Vec<u8>, String)> = redis
@@ -439,7 +472,11 @@ async fn lease_due(redis: &RedisPool, set: &str) -> Result<Option<(Vec<u8>, f64)
                 .await
         })
         .await?;
-    Ok(leased.map(|(member, score)| (member, score.parse().unwrap_or(now))))
+    Ok(leased.map(|(member, score)| Leased {
+        member,
+        score: score.parse().unwrap_or(now),
+        until,
+    }))
 }
 
 /// What [`move_out`] did.
@@ -449,19 +486,22 @@ enum Moved {
     /// Client middleware stopped the push: the job was only removed from its set.
     Halted,
     /// The job was no longer in its set (moved by the API, or by this very script before a
-    /// lost reply).
+    /// lost reply), or it was rescheduled meanwhile.
     Gone,
 }
 
-/// Moves `member` out of `set` with [`MOVE_OUT`]: to where `stored` says, or nowhere (`None`:
+/// Moves `due` out of `set` with [`MOVE_OUT`]: to where `stored` says, or nowhere (`None`:
 /// client middleware stopped the push). Nothing happens unless the member is still in the set,
-/// so repeating the script after a dropped connection moves the job once.
+/// so repeating the script after a dropped connection moves the job once. Nor is a job pushed
+/// that was rescheduled meanwhile: one whose time is later than a lease could make it (this one,
+/// or another scheduler's if this one is over).
 async fn move_out(
     redis: &RedisPool,
     set: &str,
-    member: &[u8],
+    due: &Leased,
     stored: Option<&Stored>,
 ) -> Result<Moved> {
+    let latest = stored.map(|_| due.until.max(now_secs_f64() + LEASE.as_secs_f64()));
     let (mode, target, job, extra) = match stored {
         Some(Stored::Queued { queue, json }) => {
             ("queue", keys::queue(queue), json.as_str(), queue.clone())
@@ -481,16 +521,17 @@ async fn move_out(
                 .key(set)
                 .key(target)
                 .key(keys::QUEUES)
-                .arg(member)
+                .arg(&due.member)
                 .arg(mode)
                 .arg(job)
                 .arg(extra)
+                .arg(latest)
                 .invoke_async(&mut conn)
                 .await
         })
         .await?;
-    if let Some(Stored::Scheduled { at, json }) = stored {
-        hold_postponed(redis, *at, json).await;
+    if let Some(Stored::Scheduled { json, .. }) = stored {
+        hold_postponed(redis, json).await;
     }
     Ok(match moved {
         0 => Moved::Gone,
@@ -499,7 +540,7 @@ async fn move_out(
     })
 }
 
-/// Removes `member`, a job of a feature (`job`) that client middleware stopped, from `set` as
+/// Removes `due`, a job of a feature (`job`) that client middleware stopped, from `set` as
 /// the API deletes one: its batch counts it dead (reason `deleted`) before the removal, its
 /// unique lock is released in the same script as the removal (`REMOVE_UNIQUE`, the holder
 /// compared), and the batch's events are dispatched after. A job holding no lock that follows
@@ -507,18 +548,18 @@ async fn move_out(
 async fn drop_featured(
     engine: &Engine,
     set: &str,
-    member: &[u8],
+    due: &Leased,
     job: &JobPayload,
 ) -> Result<Moved> {
-    let Ok(value) = std::str::from_utf8(member) else {
-        return move_out(&engine.redis, set, member, None).await;
+    let Ok(value) = std::str::from_utf8(&due.member) else {
+        return move_out(&engine.redis, set, due, None).await;
     };
     let reports = before_removal(&engine.redis, std::slice::from_ref(job), Removal::Deleted).await;
     let moved = match crate::unique::api::delete_from_set(&engine.redis, set, value, job).await {
         Some(Ok(true)) => Ok(Moved::Halted),
         Some(Ok(false)) => Ok(Moved::Gone),
         Some(Err(error)) => Err(error),
-        None => move_out(&engine.redis, set, member, None).await,
+        None => move_out(&engine.redis, set, due, None).await,
     };
     after_removal(&engine.redis, reports).await;
     moved
@@ -573,17 +614,17 @@ async fn move_to_morgue(engine: &Engine, set: &str, member: &[u8]) -> Result<()>
     Ok(())
 }
 
-/// Sets the score of `member` in `set`, if it is still there (`ZADD XX`: never brings back a
-/// job that was moved meanwhile).
-async fn rescore(redis: &RedisPool, set: &str, member: &[u8], score: f64) -> Result<()> {
+/// Ends the lease of `due` in `set` by giving it the score `score`, unless it was moved or
+/// rescheduled meanwhile ([`END_LEASE`]).
+async fn end_lease(redis: &RedisPool, set: &str, due: &Leased, score: f64) -> Result<()> {
     redis
         .with_retry(|mut conn| async move {
-            ::redis::cmd("ZADD")
-                .arg(set)
-                .arg("XX")
+            END_LEASE_SCRIPT
+                .key(set)
+                .arg(&due.member)
+                .arg(due.until)
                 .arg(score)
-                .arg(member)
-                .exec_async(&mut conn)
+                .invoke_async(&mut conn)
                 .await
         })
         .await

@@ -13,8 +13,8 @@
 //! trims last, and idempotence (or a guard) so that a resend after a lost reply is harmless.
 //!
 //! The scripts that existed before the pro features (fetch, settle, push back, the scheduler's
-//! lease, the API's moves, the counter flushes) stay where they are, byte for byte: jobs that
-//! use no feature run exactly the commands they ran before (a test pins their SHA-1s).
+//! lease, the API's moves, the counter flushes) stay where they are, and no feature changes
+//! them: jobs that use none run exactly the commands they ran before (a test pins their SHA-1s).
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -321,7 +321,8 @@ mod tests {
 
     /// The scripts of hench before the pro features, by SHA-1 of their source: jobs that use no
     /// feature must keep running exactly these (see also `tests/featureless.rs`, which pins the
-    /// commands themselves).
+    /// commands themselves). `MOVE_OUT` changed since, for every job: the scheduler leaves one
+    /// rescheduled meanwhile where it was put.
     #[test]
     fn scripts_from_before_the_features_are_unchanged() {
         let pinned: [(&str, &Script, &str); 13] = [
@@ -378,7 +379,7 @@ mod tests {
             (
                 "MOVE_OUT",
                 &crate::api::MOVE_OUT,
-                "e1cfc2f17257a913e7ddd42c4a94cfcf3d7589a9",
+                "907e790469ef49e6cff04c9b2ca4ff4d8f9f5545",
             ),
             (
                 "MOVE_LOWEST",

@@ -69,6 +69,8 @@ Fixes from a review of the whole repository. The data in Redis stays compatible 
     poller.
   - Jobs pushed with `.not_unique()` or `.no_throttle()` keep that choice when they are
     scheduled, retried or moved, whatever the client's `default_job_options`.
+  - A due job rescheduled while the scheduler was busy with it keeps its new time, and so does a
+    periodic schedule given a new definition.
   - systemd watchdog keep-alives go on through the last cleanups and the `exit` callbacks.
   - `[production] concurrency` and `queues` win over a top-level `[capsules.default]`.
   - `#[hench::job]` accepts options that come through `macro_rules!` fragments.

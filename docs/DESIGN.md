@@ -830,9 +830,10 @@ Spine details:
   score; then `Client::prepare_repush` (normalization and client middleware, under
   `catch_unwind`: a panic is a rejected push) and one script, the API's `MOVE_OUT` (§7), that
   pushes the job to its queue (or the schedule, if middleware scheduled it) and only then
-  `ZREM`s it, provided it is still in the set (so a script repeated after a dropped connection,
-  or racing an API move, moves it once; middleware stopping the push only removes it, like
-  Sidekiq, and a batch member or a unique job is then deleted as the API deletes one: counted
+  `ZREM`s it, provided it is still in the set, no later than a lease puts it (so a script
+  repeated after a dropped connection, or racing an API move, moves it once, and a job
+  rescheduled meanwhile stays where it was put; middleware stopping the push only removes it,
+  like Sidekiq, and a batch member or a unique job is then deleted as the API deletes one: counted
   dead in its batch first, its lock released in the removal's script, `REMOVE_UNIQUE`; round
   3). A lost reply, a crash, a panic or the end of a shutdown at any point therefore
   leaves the job in its set, due again when its lease ends at the latest (the shutdown drops a
@@ -841,11 +842,13 @@ Spine details:
   the morgue through the API's `MOVE_TO_MORGUE` (reported; a batch member or a unique job is
   killed as the API kills one, `KILL_UNIQUE`, so that its batch counts it dead and its lock is
   released). A push failing because Redis is
-  unavailable (see the processor) gives the member its original score back (`ZADD XX`; if that
+  unavailable (see the processor) gives the member its original score back (if that
   fails too, the lease ends a minute later) and leaves the rest of that set for the next poll;
   any other push error (client middleware failing or panicking, or a Redis error specific to
   the job's keys such as `WRONGTYPE`) scores it a minute later (a unique job holding its lock
-  keeps it for that minute: `RESCORE_UNIQUE`, the API's `reschedule`) and moves on, so a job that keeps
+  keeps it for that minute: `RESCORE_UNIQUE`, the API's `reschedule`) and moves on. Both change
+  the score only while it is still the lease's (`END_LEASE`), so that a job rescheduled
+  meanwhile keeps its new time. A job that keeps
   failing cannot block the set — after ten such failures in a set the rest of that set waits
   for the next poll, bounding the work while middleware fails for every job without starving
   the other set (Sidekiq would lose the job in all these cases). Failures are reported (with
@@ -2034,8 +2037,9 @@ the scripts that write its outcome, never by middleware around them.
   outcome write, the lock work under `pcall` counting `z` for a `Success` job that does not hold
   its lock, the removal last), `UNIQUE_LOCK_OP` (basic fetch), `UNIQUE_RELEASE`, `UNIQUE_RENEW`,
   `REMOVE_UNIQUE`, `KILL_UNIQUE` (API delete/kill: removal and release in one script, sent once,
-  presence checked on error), `RESCORE_UNIQUE` (`api/sorted.rs`: `reschedule` and the
-  scheduler's deferral; `ZADD XX`, then a hold only while the job holds its lock),
+  presence checked on error), `RESCORE_UNIQUE` (`api/sorted.rs`: `reschedule`, the
+  scheduler's deferral from the score of its lease, and a hold that leaves the job where it
+  waits; `ZADD XX`, then a hold only while the job holds its lock),
   `UNIQUE_RELEASE_MANY` (`kill_all` chunks, `release_all`),
   `UNIQUE_TIDY` (index entries whose lock is gone). Each is tested on a real `redis-server`
   (`unique::lua` tests): resends, `OOM`, wrong-type keys, concurrency, trims.
@@ -2063,7 +2067,8 @@ the scripts that write its outcome, never by middleware around them.
   its lock extends the lock to `for` beyond the new time (`RESCORE_UNIQUE`: never shortened,
   never taken back once lapsed, `at` recorded in the schedule so that a debounce push finds the
   job), and so does a move (the scheduler's or the API's) that client middleware postpones to a
-  later time; retries, moves to queues and `clear` leave locks alone (round 3: drops kept locks
+  later time (a second step, which extends the lock to wherever the job waits by then and never
+  moves it: it may have been rescheduled since); retries, moves to queues and `clear` leave locks alone (round 3: drops kept locks
   and reschedules let them lapse before the job ran, unique-2 and unique-5).
 - **Testing.** Fake and inline clients enforce locks in a per-client `UniqueTable` (shared with
   clones and collecting clients), a Rust port of the scripts' decisions: duplicates `None`,

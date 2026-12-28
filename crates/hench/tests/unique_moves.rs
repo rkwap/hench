@@ -402,6 +402,189 @@ async fn a_moved_job_that_middleware_postpones_keeps_its_lock_while_it_waits() {
     );
 }
 
+/// The postponed job is moved, then its lock is extended, in two steps: a job an operator
+/// reschedules in between, or that was moved on since, stays where it was put.
+#[tokio::test]
+async fn extending_the_lock_of_a_postponed_job_does_not_undo_a_reschedule() {
+    let (_, rescore) = hench::test_util::feature_scripts()
+        .into_iter()
+        .find(|(name, _)| *name == "RESCORE_UNIQUE")
+        .unwrap();
+    for by_scheduler in [false, true] {
+        let redis = TestRedis::start().await;
+        let (client, pool) = (redis.client().await, redis.pool().await);
+        let proxy = Proxy::start(redis.socket_path()).await;
+        let gatekeeper = Gatekeeper::default();
+        let jid = Keyed::set()
+            .delay(Duration::from_secs(600))
+            .perform_async(&client, (1, "ok".to_owned()))
+            .await
+            .unwrap()
+            .unwrap();
+        gatekeeper.closed.store(true, Ordering::SeqCst);
+        let hench = redis
+            .builder()
+            .await
+            .redis_config(hench::RedisConfig::new(proxy.url()))
+            .register(Keyed)
+            .client_middleware(gatekeeper)
+            .build()
+            .await
+            .unwrap();
+        // The operator reaches Redis directly.
+        let operator = Api::new(pool.clone());
+        let mut waiting = operator.scheduled().find_job(&jid).await.unwrap().unwrap();
+        let mut launcher = None;
+        let held = if by_scheduler {
+            assert!(waiting.reschedule(SystemTime::now()).await.unwrap());
+            let held = proxy.hold_requests(&rescore);
+            launcher = Some(hench.start().await.unwrap());
+            held
+        } else {
+            proxy.hold_requests(&rescore)
+        };
+        let moving = tokio::spawn({
+            let api = Api::from_client(hench.client().clone());
+            let jid = jid.clone();
+            async move {
+                if !by_scheduler {
+                    let entry = api.scheduled().find_job(&jid).await.unwrap().unwrap();
+                    assert!(entry.add_to_queue().await.unwrap());
+                }
+            }
+        });
+        // Middleware postponed the job by an hour; the operator makes it two.
+        wait_for("the job moved, its lock not yet", WAIT, || async {
+            held.entered() == 1
+        })
+        .await;
+        let mut entry = operator.scheduled().find_job(&jid).await.unwrap().unwrap();
+        assert!(entry.score() > now_secs() + 3_500.0, "{}", entry.score());
+        let chosen = SystemTime::now() + Duration::from_secs(7_200);
+        assert!(entry.reschedule(chosen).await.unwrap());
+        let chosen = entry.score();
+        held.open();
+        moving.await.unwrap();
+        if let Some(launcher) = launcher {
+            // What was held has run once the scheduler stops.
+            launcher.stop().await.unwrap();
+        }
+        let score = sorted_jobs(&pool, keys::SCHEDULE).await[0].1;
+        assert_eq!(score, chosen, "by the scheduler: {by_scheduler}");
+        let (fields, ttl) = lock_of(&pool, 1).await;
+        assert_eq!(fields["jid"], jid);
+        assert_eq!(fields["at"].parse::<f64>().unwrap(), chosen);
+        assert!(ttl > 7_200_000, "for + the delay chosen: {ttl} ms");
+    }
+}
+
+/// How client middleware ends a push it held.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    Passes,
+    /// Postponed by an hour.
+    Postpones,
+    /// For a reason of the middleware's own.
+    Fails,
+    /// As when Redis is unavailable.
+    Unavailable,
+}
+
+/// Client middleware that holds the pushes of `Keyed` jobs until its gate opens.
+struct Holding {
+    gate: Arc<Gate>,
+    end: End,
+}
+
+#[async_trait]
+impl ClientMiddleware for Holding {
+    async fn call(
+        &self,
+        mut job: JobPayload,
+        _redis: &RedisPool,
+        next: ClientNext<'_>,
+    ) -> hench::Result<Option<JobPayload>> {
+        if job.class == Keyed::NAME {
+            self.gate.pass().await;
+            match self.end {
+                End::Passes => {}
+                End::Postpones => job.at = Some(now_secs() + 3_600.0),
+                End::Fails => {
+                    return Err(hench::Error::Config("key service unavailable".to_owned()));
+                }
+                End::Unavailable => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into());
+                }
+            }
+        }
+        next.run(job).await
+    }
+}
+
+/// A due job an operator reschedules while the scheduler is pushing it stays where they put it,
+/// however that push ends: it is not enqueued, nor moved to the middleware's time, the deferral's
+/// (a minute later) or its old one.
+#[tokio::test]
+async fn a_due_job_rescheduled_while_it_is_pushed_keeps_the_time_chosen() {
+    for end in [End::Passes, End::Postpones, End::Fails, End::Unavailable] {
+        for unique in [true, false] {
+            let redis = TestRedis::start().await;
+            let (client, pool) = (redis.client().await, redis.pool().await);
+            let setter = Keyed::set().delay(Duration::from_millis(100));
+            let setter = if unique { setter } else { setter.not_unique() };
+            let jid = setter
+                .perform_async(&client, (1, "ok".to_owned()))
+                .await
+                .unwrap()
+                .unwrap();
+            let gate = Arc::new(Gate::default());
+            let hench = redis
+                .builder()
+                .await
+                .queues(["elsewhere"])
+                .client_middleware(Holding {
+                    gate: gate.clone(),
+                    end,
+                })
+                .build()
+                .await
+                .unwrap();
+            let launcher = hench.start().await.unwrap();
+            wait_for("the scheduler to push the job", WAIT, || async {
+                gate.entered() == 1
+            })
+            .await;
+            let api = Api::new(pool.clone());
+            let mut entry = api.scheduled().find_job(&jid).await.unwrap().unwrap();
+            let chosen = SystemTime::now() + Duration::from_secs(7_200);
+            assert!(entry.reschedule(chosen).await.unwrap());
+            // The scheduler takes one job at a time: once this one moved, it is done with the other.
+            let next = payload("Next", Vec::new(), "next");
+            zadd(&pool, keys::SCHEDULE, now_secs() - 1.0, &next).await;
+            gate.open();
+            wait_for("the next job", WAIT, || async {
+                queue_size(&pool, "next").await == 1
+            })
+            .await;
+            launcher.stop().await.unwrap();
+            let case = format!("{end:?}, unique: {unique}");
+            assert_eq!(queue_size(&pool, "default").await, 0, "{case}");
+            let waiting = sorted_jobs(&pool, keys::SCHEDULE).await;
+            assert_eq!(waiting.len(), 1, "{case}");
+            assert_eq!(
+                (&waiting[0].0.jid, waiting[0].1),
+                (&jid, entry.score()),
+                "{case}"
+            );
+            if unique {
+                let (fields, ttl) = lock_of(&pool, 1).await;
+                assert_eq!(fields["at"].parse::<f64>().unwrap(), entry.score());
+                assert!(ttl > 7_200_000, "{case}: {ttl} ms");
+            }
+        }
+    }
+}
+
 /// Keyed by the user (first argument), with no uniqueness of its own.
 #[derive(Default)]
 struct PerUser;

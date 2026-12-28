@@ -1177,6 +1177,56 @@ async fn a_poller_that_dies_between_lease_and_fire_leaves_its_tick_to_another_af
     assert_eq!(schedule(&pool, "m").await["fired"], "1");
 }
 
+/// Client middleware that refuses every job for good, once its gate is open.
+struct Refusing(Arc<Gate>);
+
+#[async_trait]
+impl ClientMiddleware for Refusing {
+    async fn call(
+        &self,
+        _job: JobPayload,
+        _redis: &RedisPool,
+        _next: ClientNext<'_>,
+    ) -> hench::Result<Option<JobPayload>> {
+        self.0.pass().await;
+        Err(hench::Error::InvalidJob("tenant disabled".to_owned()))
+    }
+}
+
+/// A tick that can never be pushed parks its schedule for an hour, unless the schedule was given
+/// another definition meanwhile: that one is due when it says.
+#[tokio::test]
+async fn a_schedule_replaced_while_its_tick_is_refused_is_due_at_its_new_time() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let clock = ManualClock::new(at(T0));
+    let api = Api::new(pool.clone()).periodic().with_clock(clock.clone());
+    let every = |secs| {
+        Periodic::every("m", Duration::from_secs(secs))
+            .class("Report", vec![])
+            .queue("out")
+    };
+    api.upsert(&every(60)).await.unwrap();
+    let gate = Arc::new(Gate::default());
+    let middleware = Refusing(gate.clone());
+    let worker = poller(&redis, |builder| {
+        builder.data(clock.clone()).client_middleware(middleware)
+    })
+    .await;
+    clock.set(at(T0 + 30));
+    wait_for("the tick leased", WAIT, || async { gate.entered() == 1 }).await;
+    api.upsert(&every(300)).await.unwrap();
+    gate.open();
+    wait_for("the refusal reported", WAIT, || async {
+        let refused = worker.errors.with_context("periodic job is invalid");
+        !refused.is_empty()
+    })
+    .await;
+    let next = schedule(&pool, "m").await["next"].parse().unwrap();
+    assert_eq!(zrange(&pool, keys::PERIODIC).await, [(b"m".to_vec(), next)]);
+    worker.launcher.stop().await.unwrap();
+}
+
 /// Client middleware that stalls Redis once it is armed, right before the tick's `FIRE` is
 /// sent, so that the `FIRE` times out on the client but runs once Redis resumes.
 struct Staller {

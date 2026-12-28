@@ -1275,7 +1275,9 @@ poll():
         fire(due.name, due.score, now)?     # Err only when Redis is unavailable
 ```
 
-`fire(name, leased_score, now)`:
+`fire(name, leased_score, now)` (a score it writes, `ZADD XX` below, is written only while the
+schedule still has the score of the lease, `END_LEASE`: one given a new definition or resumed
+meanwhile keeps the time that gave it):
 
 1. `HGETALL periodic:<name>`. Empty ⇒ nothing to do (FIRE would return -3; send
    `PERIODIC_UNINDEX` and return). `paused` set ⇒ `PERIODIC_UNINDEX` and return (round 3: the
