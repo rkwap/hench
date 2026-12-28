@@ -392,7 +392,8 @@ async fn out_of_memory_refuses_an_outcome_before_any_write() {
     let mut conn = pool.conn().await.unwrap();
     let refused: Result<Value, _> = invocation.invoke_async(&mut conn).await;
     let error = refused.unwrap_err();
-    assert_eq!(error.code(), Some("OOM"), "{error}");
+    // Redis 6.2 only names the code in the text of its error.
+    assert!(crate::redis::has_code(&error, &["OOM"]), "{error}");
     let _: () = command(
         &pool,
         ::redis::cmd("CONFIG").arg("SET").arg("maxmemory").arg("0"),

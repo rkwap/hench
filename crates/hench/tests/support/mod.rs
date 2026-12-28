@@ -628,6 +628,8 @@ impl ReplyDropper {
                 let (flag, count, refuse) = (flag.clone(), count.clone(), refuse.clone());
                 tokio::spawn(async move {
                     let mut buffer = vec![0_u8; 64 * 1024];
+                    // The end of what was delivered: Redis 6.2 sends some replies in parts.
+                    let mut delivered = Vec::new();
                     loop {
                         tokio::select! {
                             ready = client.readable() => {
@@ -665,13 +667,16 @@ impl ReplyDropper {
                                     Ok(0) => return,
                                     Ok(n) => {
                                         let chunk = &buffer[..n];
-                                        if chunk.windows(marker.len()).any(|w| w == marker)
+                                        delivered.extend_from_slice(chunk);
+                                        if delivered.windows(marker.len()).any(|w| w == marker)
                                             && flag.swap(false, Ordering::SeqCst)
                                         {
                                             count.fetch_add(1, Ordering::SeqCst);
                                             // Both sockets are dropped: the client sees a reset.
                                             return;
                                         }
+                                        let old = delivered.len().saturating_sub(marker.len() - 1);
+                                        delivered.drain(..old);
                                         if write_all!(client, chunk).is_err() {
                                             return;
                                         }
