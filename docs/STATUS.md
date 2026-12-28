@@ -96,6 +96,17 @@ started.
   (below); the crate documentation's synopsis and `--help` name every command, subcommand,
   section and option (tests derive the list from clap's command tree)
 
+## Loco adapter (`crates/hench-loco`)
+- [x] `install`, `app`, `client`, `provider`: `HenchProvider`, Loco's `QueueProvider` on hench,
+  from the application's `queue` configuration, with the context held weakly
+- [x] Loco's own workers as hench jobs, bulk pushes, and `cargo loco jobs` (list, cancel, clear,
+  retry, dump, import)
+- [x] `dashboard` (feature `web`) and `testing::{fake, inline}`
+- [x] The suite (a private `redis-server` per test) and the README's examples pass on Loco 1.2.0
+  and 1.4.0
+- [ ] Retry policies and unique jobs of Loco's workers, which need Loco 1.3 as the minimum
+- [ ] First publication on crates.io, with the next release
+
 ## Pro features (`docs/design/pro-features.md`)
 
 ### Phase 0: shared infrastructure (integrator)
@@ -290,7 +301,7 @@ The owner deferred it to 0.2 when releasing 0.1.0; the README's roadmap and `CHA
 - [ ] the unique `lean` lock mode, if asked (`docs/design/unique.md` U7)
 
 ## Quality
-- [~] CI: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, rustdoc `-D warnings`, `cargo check` on Rust 1.88) and `coverage.yml` (the whole suite, every feature, with redis-server, under `cargo llvm-cov`, uploaded to Codecov with an OIDC login, no stored token; it serves the README's coverage badge). Both run on every push to `main` and every pull request while the repository is public, where Actions minutes are free and unlimited (on a private repository the jobs skip themselves, so they use none of the account's minutes), and by hand (`workflow_dispatch`). Actions pinned by commit SHA. Not yet seen running on GitHub. Locally: fmt, clippy, the suite, rustdoc `-D warnings`, `cargo +1.88 check --all-targets`, `ci/check-readme-examples.sh`, `cargo deny --all-features check`, `ci/check-package.sh` (CI's `package` job, with `-D warnings`), `cargo publish --dry-run --workspace`, the docs.rs-style nightly build (`--cfg docsrs`, `-D warnings`) and `ci/soak.sh --short` pass
+- [~] CI: `.github/workflows/ci.yml` (fmt, clippy `-D warnings`, rustdoc `-D warnings`, `cargo check` on Rust 1.88, and of `hench-loco` on Rust 1.94 with Loco 1.2) and `coverage.yml` (the whole suite, every feature, with redis-server, under `cargo llvm-cov`, uploaded to Codecov with an OIDC login, no stored token; it serves the README's coverage badge). Both run on every push to `main` and every pull request while the repository is public, where Actions minutes are free and unlimited (on a private repository the jobs skip themselves, so they use none of the account's minutes), and by hand (`workflow_dispatch`). Actions pinned by commit SHA. Not yet seen running on GitHub. Locally: fmt, clippy, the suite, rustdoc `-D warnings`, `cargo +1.88 check --all-targets`, `ci/check-readme-examples.sh`, `cargo deny --all-features check`, `ci/check-package.sh` (CI's `package` job, with `-D warnings`), `cargo publish --dry-run --workspace`, the docs.rs-style nightly build (`--cfg docsrs`, `-D warnings`) and `ci/soak.sh --short` pass
 - [~] Ported Sidekiq test scenarios (see DESIGN §10): client, job_util, job (`set`, `perform_in`, `perform_bulk`, `perform_inline`, macro jobs), middleware, sharding, fetch, processor, job_logger, exception_handler, retry, retry_exhausted, scheduled, scheduling, manager, launcher, capsule (except "customized middleware chains": chains are per process, DESIGN §5), actors, testing, testing_fake, testing_inline, api, api_utils, dead_set, filtering, paginator, metrics, deploy, iterable (+ iterable_job_query), cli, systemd, web (including its Metrics and iteration scenarios), web_helpers, web_router, web_action_flash, webext, sidekiqmon done (`web_test`'s "displays custom job info" included); not ported: `web_test`'s locale scenarios (see the gaps)
 - [x] Chaos / end-to-end / property tests: payload/args/backtrace, retry-delay-bound and weighted-order proptests; Redis restart/outage/read-only replica tests; e2e (5 000 jobs × both fetch strategies, several processes, retries); chaos (crashed process recovery, crash mid-stream, Redis restart and outage mid-run, shutdown with Redis down, network partition, out of memory); cross-lane (the API against live workers, macro jobs on real workers); the multi-process soak and chaos harness (`examples/soak`, `ci/soak.sh`, DESIGN §10)
 - [x] Portability: the whole suite passes on macOS against Valkey 9.0.1 (which Homebrew installs
@@ -346,10 +357,10 @@ The owner deferred it to 0.2 when releasing 0.1.0; the README's roadmap and `CHA
   publishing order, compatibility promises); `CHANGELOG.md` (Keep a Changelog: 0.1.0's
   features, known limitations and requirements; `[Unreleased]` names what 0.2 plans); the
   roadmap and installation from crates.io; `ci/check-package.sh` (CI job `package`)
-  packages the crates, builds every target of the packaged `hench`, `hench-web` and
-  `hench-server` from their `.crate` files and runs the doc tests of the README and the guide
+  packages the crates, builds every target of the packaged `hench`, `hench-web`, `hench-server`
+  and `hench-loco` from their `.crate` files and runs the doc tests of the README and the guide
   from the packaged `hench-server` (`crates/hench-server/README.md` and `guide` link to the
-  repository's README and `docs/guide`)
+  repository's README and `docs/guide`) and those of `hench-loco`'s README from its package
 - [x] Review rounds (log below): spine 4, engine 5, api lane 7, integration 6, features lane 1, web lane 3, surface fixes 2, engine fixes 2, whole-tree review rounds 4 (the third on the pro features, fixed by four lanes; the fourth, the release review, by two)
 
 ## Remaining gaps (versus DESIGN.md and Sidekiq's test suite)

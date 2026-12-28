@@ -1,0 +1,49 @@
+[package]
+name = "hench-loco"
+description = "The hench adapter for the Loco framework: hench runs a Loco application's background jobs and workers, the way Sidekiq sits under Rails."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+# Loco's own minimum, newer than the other crates'.
+rust-version = "1.94"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["loco", "background-jobs", "job-queue", "redis", "sidekiq"]
+categories.workspace = true
+# One test binary: linking Loco takes most of a test's build.
+autotests = false
+
+[features]
+default = ["web"]
+## The dashboard (`hench-web`) as a router the application mounts.
+web = ["dep:hench-web", "dep:axum"]
+
+# `loco_rs::Error` is Loco's to size.
+[lints.clippy]
+result_large_err = "allow"
+
+[dependencies]
+hench.workspace = true
+hench-web = { workspace = true, optional = true }
+loco-rs.workspace = true
+async-trait.workspace = true
+axum = { workspace = true, optional = true }
+chrono.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+# The tests run a private redis-server each (`hench::test_util`).
+hench = { workspace = true, features = ["test-util"] }
+serde.workspace = true
+tower.workspace = true
+
+[[test]]
+name = "tests"
+path = "tests/mod.rs"
