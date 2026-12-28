@@ -92,7 +92,8 @@ Fixes from a review of the whole repository. The data in Redis stays compatible 
   - A worker with `periodic_poller(false)` retries a failed registration after 5 s, not a
     minute.
   - Schedules made unique or throttled by `default_job_options` alone use the job type's
-    `unique_key` and `throttle_key`.
+    `unique_key` and `throttle_key`, and a job type that leaves its `unique_for` to these options
+    can be scheduled.
 - **Batches and workflows**
   - Deleting or killing a member that a worker had already taken no longer counts it dead, which
     ran the `complete` and `death` callbacks too early.

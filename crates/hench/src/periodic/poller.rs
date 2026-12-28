@@ -171,6 +171,9 @@ mod running {
     /// This process's crontab and its registration state.
     struct Crontab {
         group: String,
+        /// Every schedule this process defines: none of them is pruned, not even one without a
+        /// definition below (Redis keeps the one it has).
+        names: HashSet<String>,
         definitions: Vec<Definition>,
         digest: String,
         registered: bool,
@@ -319,6 +322,11 @@ mod running {
                 );
                 Crontab {
                     group: group(config).to_owned(),
+                    names: config
+                        .periodic
+                        .iter()
+                        .map(|periodic| periodic.name().to_owned())
+                        .collect(),
                     definitions,
                     digest,
                     registered: false,
@@ -385,11 +393,6 @@ mod running {
             let engine = &self.engine;
             let redis = &engine.redis;
             let members_key = keys::periodic_group(&crontab.group);
-            let names: HashSet<String> = crontab
-                .definitions
-                .iter()
-                .map(|definition| definition.name.clone())
-                .collect();
             for _ in 0..SYNC_ATTEMPTS {
                 let key = members_key.as_str();
                 let mut members: Vec<String> = redis
@@ -403,7 +406,7 @@ mod running {
                 members.sort_unstable();
                 let stale: Vec<String> = members
                     .iter()
-                    .filter(|member| !names.contains(member.as_str()))
+                    .filter(|member| !crontab.names.contains(member.as_str()))
                     .cloned()
                     .collect();
                 let now_ms = self.clock.now_ms(redis).await?;
@@ -1342,6 +1345,37 @@ mod running {
             assert!(cached.serves("d1", start + Duration::from_secs(299)));
             assert!(!cached.serves("d1", start + TZ_REFRESH));
             assert!(!cached.serves("d2", start), "another definition");
+        }
+
+        /// A schedule this process still defines, but cannot build a definition of, is not one it
+        /// no longer has: registering the others leaves the stored one alone.
+        #[cfg(feature = "test-util")]
+        #[tokio::test]
+        async fn a_schedule_without_a_definition_is_not_pruned() {
+            use crate::periodic::Periodic;
+
+            let redis = crate::test_util::TestRedis::start().await;
+            let pool = redis.pool().await;
+            let schedule = |name: &str| Periodic::cron(name, "0 2 * * *").class("Report", vec![]);
+            for broken in [false, true] {
+                let builder = redis.builder().await.periodic(schedule("kept"));
+                let mut hench = builder.periodic(schedule("other")).build().await.unwrap();
+                if broken {
+                    // `build` refuses such a schedule.
+                    let config = Arc::get_mut(&mut hench.config).unwrap();
+                    config.periodic[0] = schedule("kept").retry_for(Duration::MAX);
+                    config.periodic[1] = schedule("another");
+                }
+                let set = crate::api::Api::new(pool.clone()).periodic();
+                let launcher = hench.start().await.unwrap();
+                let added = if broken { "another" } else { "other" };
+                while set.get(added).await.unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                launcher.stop().await.unwrap();
+                assert!(set.get("kept").await.unwrap().is_some());
+                assert_eq!(set.get("other").await.unwrap().is_none(), broken);
+            }
         }
 
         #[test]

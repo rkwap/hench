@@ -626,7 +626,8 @@ options make the job unique (or throttled) and no explicit key was set, `job::<J
 template's explicit `unique.key` (and `throttle.key`), because the fire-time normalization
 (`Client::prepare_push`) is untyped and would otherwise hash all the arguments. For the same reason the
 uniqueness and the throttle of the defining client's `default_job_options` join the merge when `J` has a
-key for them (`Periodic::apply_default_options`). The firing process's `default_job_options` and client
+key for them (`Periodic::apply_default_options`), except a default no template can hold (`unique`
+without `unique_for`, say): a schedule valid without it stays valid. The firing process's `default_job_options` and client
 middleware still apply at push time (`Client::prepare_push`), as for any first push; normalization then
 computes the digest and the throttle field from the template.
 
@@ -1327,7 +1328,8 @@ instead of Redis `TIME`, so tests can jump hours without sleeping.
   per-schedule digests.
 - **Registration** (at start, in the poller task, before polling; also by processes with
   `periodic_poller(false)`): read `SMEMBERS periodic-group:<g>` and Redis `TIME`; stale names =
-  members not in the crontab; compute `next_new = next_after(now)` and `next_changed =
+  members the process defines no schedule for (one whose definition cannot be built any more is
+  reported, and stays as it is stored); compute `next_new = next_after(now)` and `next_changed =
   next_after(now − 60 s)` per schedule; send SYNC with all keys declared; `-1` ⇒ the group
   changed concurrently: read again and retry (at most 5 times, then report `could not register
   periodic jobs` and retry later). Log `registered periodic jobs` with the counts; each conflict

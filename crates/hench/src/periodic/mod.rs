@@ -91,7 +91,10 @@ pub(crate) fn validate_all(config: &Config) -> Result<()> {
         }
         let mut names = HashSet::new();
         for periodic in &config.periodic {
-            periodic.validate().map_err(|error| match error {
+            // With what the default job options complete (applied for good by `build`, later).
+            let mut whole = periodic.clone();
+            whole.apply_default_options(&config.default_job_options);
+            whole.validate().map_err(|error| match error {
                 Error::InvalidSchedule(reason) => Error::Config(format!("periodic job {reason}")),
                 other => other,
             })?;
@@ -111,28 +114,27 @@ pub(crate) fn validate_all(config: &Config) -> Result<()> {
 /// Applies to the schedules of the worker's file (`[[periodic]]` tables, which name their job
 /// by class) the job type this process registers for their class, as `Periodic::job` does for
 /// code: its options (queue, retries, uniqueness, throttle) under the table's keys, and its
-/// typed unique and throttle keys. Called by `build` once the registry is complete; each
-/// schedule is checked again. A class this process does not register keeps the table's keys
+/// typed unique and throttle keys. A class this process does not register keeps the table's keys
 /// alone (the poller warns about it). Then every schedule takes the uniqueness and throttle of
-/// the default job options that call for its typed keys.
+/// the default job options that call for its typed keys. Called by `build` once the registry is
+/// complete; each schedule is checked again.
 pub(crate) fn apply_registered_jobs(
     config: &mut Config,
     registry: &crate::job::Registry,
 ) -> Result<()> {
     #[cfg(feature = "periodic")]
     for periodic in &mut config.periodic {
-        if !periodic.is_defined_in_file() {
-            continue;
+        if periodic.is_defined_in_file()
+            && let Some(job) = registry.get(periodic.class_name())
+        {
+            periodic.apply_job_type(job.as_ref()).map_err(|reason| {
+                Error::Config(format!(
+                    "periodic job `{}`: {reason}",
+                    periodic.name().escape_debug()
+                ))
+            })?;
         }
-        let Some(job) = registry.get(periodic.class_name()) else {
-            continue;
-        };
-        periodic.apply_job_type(job.as_ref()).map_err(|reason| {
-            Error::Config(format!(
-                "periodic job `{}`: {reason}",
-                periodic.name().escape_debug()
-            ))
-        })?;
+        periodic.apply_default_options(&config.default_job_options);
         periodic.validate().map_err(|error| match error {
             Error::InvalidSchedule(reason) => Error::Config(format!(
                 "periodic job {reason} (with the options of the job type `{}`)",
@@ -140,10 +142,6 @@ pub(crate) fn apply_registered_jobs(
             )),
             other => other,
         })?;
-    }
-    #[cfg(feature = "periodic")]
-    for periodic in &mut config.periodic {
-        periodic.apply_default_options(&config.default_job_options);
     }
     #[cfg(not(feature = "periodic"))]
     let _ = (config, registry);

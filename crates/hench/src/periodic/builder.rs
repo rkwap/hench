@@ -206,25 +206,45 @@ impl Periodic {
     /// client defining the schedule, under the rest where the job type has a key for them: the
     /// firing process merges its own defaults into the template, but cannot compute typed keys (it
     /// would lock, or throttle, on all the arguments). A default `on_conflict` is left out, as in
-    /// [`Periodic::apply_job_type`].
+    /// [`Periodic::apply_job_type`], and so is a default that no job can have (a uniqueness
+    /// without `unique_for`, a throttle key without a throttle): the schedule stays valid, and the
+    /// firing process reports that default if it uses it.
     pub(crate) fn apply_default_options(&mut self, defaults: &JobOptions) {
-        let Some(options) = &mut self.class_options else {
-            return;
-        };
-        let mut lower = JobOptions::new();
         if self.typed_unique_key.is_some()
             && let Some(UniqueOption::Enabled(unique)) = &defaults.unique
         {
             let mut unique = unique.clone();
             unique.on_conflict = None;
-            lower.unique = Some(unique.into());
+            self.apply_default(JobOptions {
+                unique: Some(unique.into()),
+                ..JobOptions::new()
+            });
         }
         if self.typed_throttle_key.is_some()
             && let Some(throttle @ ThrottleOption::Enabled { .. }) = &defaults.throttle
         {
-            lower.throttle = Some(throttle.clone());
+            self.apply_default(JobOptions {
+                throttle: Some(throttle.clone()),
+                ..JobOptions::new()
+            });
         }
-        *options = lower.merge(options);
+    }
+
+    /// Puts `default` under the job type's options, unless no job can have the result.
+    fn apply_default(&mut self, default: JobOptions) {
+        let Some(options) = &self.class_options else {
+            return;
+        };
+        let throttled = default.throttle.is_some();
+        let merged = default.merge(options);
+        let before = self.class_options.replace(merged);
+        let valid = self.template().is_ok_and(|mut job| {
+            // A push checks the throttle; the template may leave its name to the firing process.
+            !throttled || crate::limit::normalize(&mut job).is_ok()
+        });
+        if !valid {
+            self.class_options = before;
+        }
     }
 
     /// Job options for the enqueued jobs, over those set before (they win over the job type's
@@ -694,6 +714,69 @@ mod tests {
         assert!(stored.get("tags").is_none(), "{stored}");
         assert!(stored["unique"].get("key").is_none(), "{stored}");
         assert!(stored["throttle"].get("key").is_none(), "{stored}");
+    }
+
+    #[test]
+    fn default_options_no_template_can_hold_are_left_out() {
+        struct Keyed;
+
+        impl Job for Keyed {
+            const NAME: &'static str = "Keyed";
+            type Args = (i64,);
+
+            fn unique_key((id,): &Self::Args) -> Option<Value> {
+                Some(json!([id]))
+            }
+
+            fn throttle_key((id,): &Self::Args) -> Option<String> {
+                Some(id.to_string())
+            }
+
+            async fn perform(&self, _: &JobContext, _: Self::Args) -> Result<(), JobError> {
+                Ok(())
+            }
+        }
+
+        let with = |defaults: JobOptions, options: JobOptions| {
+            let mut periodic = Periodic::cron("k", "5 * * * *")
+                .job::<Keyed>((3,))
+                .options(&options);
+            periodic.apply_default_options(&defaults);
+            template(&periodic)
+        };
+        let none = JobOptions::new;
+        // Without `unique_for`, or out of its range; without a throttle's name, or a bad one.
+        for defaults in [
+            none().unique_until(UniqueUntil::Start),
+            none().unique_for(Duration::ZERO),
+            none().unique_for(Duration::MAX),
+            none().throttle_key("all"),
+            none().throttle("not a name"),
+        ] {
+            let stored = with(defaults, none());
+            assert!(stored.get("unique").is_none(), "{stored}");
+            assert!(stored.get("throttle").is_none(), "{stored}");
+        }
+        // A throttle key set by the schedule itself waits for the firing process's throttle.
+        let stored = with(
+            none().unique_for(Duration::from_secs(60)),
+            none().throttle_key("mine"),
+        );
+        assert_eq!(stored["throttle"], json!({"key": "mine"}));
+        assert_eq!(stored["unique"]["key"], json!([3]));
+        // One default left out does not take the other with it, and what the schedule's own
+        // options complete is kept.
+        let stored = with(none().unique_across_queues(true).throttle("api"), none());
+        assert!(stored.get("unique").is_none(), "{stored}");
+        assert_eq!(stored["throttle"], json!({"name": "api", "key": "3"}));
+        let stored = with(
+            none().unique_until(UniqueUntil::Start),
+            none().unique_for(Duration::from_secs(60)),
+        );
+        assert_eq!(
+            stored["unique"],
+            json!({"for": 60, "until": "start", "key": [3]})
+        );
     }
 
     #[test]

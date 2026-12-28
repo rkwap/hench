@@ -268,6 +268,118 @@ async fn names_used_elsewhere_are_reported_and_left_alone() {
     );
 }
 
+/// A job type with a unique key of its own, but not unique.
+struct Keyed;
+
+impl Job for Keyed {
+    const NAME: &'static str = "periodic::Keyed";
+    type Args = (i64,);
+
+    fn unique_key((id,): &Self::Args) -> Option<Value> {
+        Some(json!([id]))
+    }
+
+    async fn perform(&self, _ctx: &JobContext, _args: Self::Args) -> Result<(), JobError> {
+        Ok(())
+    }
+}
+
+/// Default job options that cannot make a job unique by themselves (they complete those of the
+/// job types that are, say) leave the schedules of the others as they were: a deployment that
+/// adds them deletes none.
+#[tokio::test]
+async fn a_deployment_with_incomplete_default_options_keeps_its_schedules() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let report = || Periodic::cron("report", "0 2 * * *").job::<Keyed>((7,));
+    let registration = || async {
+        let crontabs = hgetall(&pool, keys::PERIODIC_CRONTABS).await;
+        crontabs.get("default").cloned()
+    };
+    let worker = poller(&redis, |builder| builder.periodic(report())).await;
+    wait_for("registered", WAIT, || async {
+        registration().await.is_some()
+    })
+    .await;
+    worker.launcher.stop().await.unwrap();
+    let api = Api::new(pool.clone()).periodic();
+    assert!(api.pause("report").await.unwrap());
+    let stored = schedule(&pool, "report").await;
+    for defaults in [
+        JobOptions::new().unique_until(hench::UniqueUntil::Start),
+        JobOptions::new().unique_for(Duration::ZERO),
+    ] {
+        let before = registration().await;
+        let worker = poller(&redis, |builder| {
+            let builder = builder.default_job_options(defaults.clone());
+            builder.periodic(report())
+        })
+        .await;
+        wait_for("registered again", WAIT, || async {
+            registration().await != before
+        })
+        .await;
+        worker.launcher.stop().await.unwrap();
+        assert_eq!(schedule(&pool, "report").await, stored, "{defaults:?}");
+        // Nor do they get in the way of a schedule created through the API.
+        let client = redis.client().await.with_default_job_options(defaults);
+        let created = Api::from_client(client).periodic();
+        created
+            .upsert(&Periodic::cron("dynamic", "0 3 * * *").job::<Keyed>((8,)))
+            .await
+            .unwrap();
+    }
+}
+
+/// Unique until it starts, for as long as the default job options say.
+struct UntilStart;
+
+impl Job for UntilStart {
+    const NAME: &'static str = "periodic::UntilStart";
+    type Args = (i64,);
+
+    fn options() -> JobOptions {
+        JobOptions::new().unique_until(hench::UniqueUntil::Start)
+    }
+
+    fn unique_key((id,): &Self::Args) -> Option<Value> {
+        Some(json!([id]))
+    }
+
+    async fn perform(&self, _ctx: &JobContext, _args: Self::Args) -> Result<(), JobError> {
+        Ok(())
+    }
+}
+
+/// A schedule whose job type only the default job options make whole is as good as a typed push of
+/// that job, in the code of a worker and through the API.
+#[tokio::test]
+async fn the_default_options_complete_the_uniqueness_of_a_schedule() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let defaults = JobOptions::new().unique_for(Duration::from_secs(60));
+    let schedule_of = |name| Periodic::cron(name, "0 2 * * *").job::<UntilStart>((7,));
+    let client = redis.client().await;
+    let client = client.with_default_job_options(defaults.clone());
+    let api = Api::from_client(client).periodic();
+    api.upsert(&schedule_of("api")).await.unwrap();
+    let worker = poller(&redis, |builder| {
+        let builder = builder.default_job_options(defaults);
+        builder.periodic(schedule_of("code"))
+    })
+    .await;
+    wait_for("registered", WAIT, || async {
+        !schedule(&pool, "code").await.is_empty()
+    })
+    .await;
+    worker.launcher.stop().await.unwrap();
+    for name in ["api", "code"] {
+        let job: Value = serde_json::from_str(&schedule(&pool, name).await["job"]).unwrap();
+        let unique = json!({"for": 60, "until": "start", "key": [7]});
+        assert_eq!(job["unique"], unique, "{name}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_registrations_leave_one_crontab_or_the_other() {
     let redis = TestRedis::start().await;

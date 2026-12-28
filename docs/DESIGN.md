@@ -2186,7 +2186,9 @@ Redis and fire the same way, from a leaderless poller in every worker.
   state, errors, `bid`, `batch_callback`, `periodic`, `limited`, a supplied unique digest),
   `on_conflict` other than `drop`, and `unique` without `unique_for`; typed `Job::unique_key` and
   `Job::throttle_key` are computed once (`Periodic::job::<J>`) and stored, also when only the
-  defining client's `default_job_options` call for them. Names: 1 to 200 bytes,
+  defining client's `default_job_options` call for them. A schedule is checked with these
+  defaults, as a push is (its job type may leave `unique_for` to them), but never refused for
+  one: a default that no job could have is left out. Names: 1 to 200 bytes,
   no control characters, no surrounding spaces, not `.` or `..` (dot segments in the dashboard's
   and the JSON API's URLs, round 3); descriptions up to 2 000 bytes; at most 10 000
   code schedules per process (`build` refuses more, duplicates and invalid definitions).
