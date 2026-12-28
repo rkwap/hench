@@ -70,8 +70,8 @@ Fixes from a review of the whole repository. The data in Redis stays compatible 
   - `Duration::MAX` for `poll_interval_average`, `initial_scheduler_wait`, `orphan_grace` or
     `periodic_check_interval` no longer ends the scheduler, the orphan check or the periodic
     poller.
-  - Jobs pushed with `.not_unique()` or `.no_throttle()` keep that choice when they are
-    scheduled, retried or moved, whatever the client's `default_job_options`.
+  - Jobs pushed with `.not_unique()`, `.no_throttle()` or `.tags([])` keep that choice when they
+    are scheduled, retried or moved, whatever the client's `default_job_options`.
   - A due job rescheduled while the scheduler was busy with it keeps its new time, and so does a
     periodic schedule given a new definition.
   - systemd watchdog keep-alives go on through the last cleanups and the `exit` callbacks.
@@ -109,6 +109,9 @@ Fixes from a review of the whole repository. The data in Redis stays compatible 
   - `Workflow::start` refuses what would stall a later stage (`OnConflict::Replace`, a
     description too long, arguments nested too deeply), and `expires_in` and `linger` apply to
     every stage.
+  - The jobs of a workflow stay unique and throttled, or not, as they were at its start, whatever
+    the `default_job_options` of the workers that start its stages; these no longer apply to the
+    steps between the stages, which they could throttle or keep from being retried.
   - `Batches::wait` accepts any timeout, and `Batches::search` applies a `BatchFilter::Text`.
 - **Rate limiting**
   - A slot is given back at once when the future of an `acquire` or a `release` is dropped

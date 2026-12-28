@@ -1127,7 +1127,7 @@ Implementation (api lane):
   - Moves are atomic. `add_to_queue`/`retry`/`retry_all` parse the job (unparseable → error,
     job kept), drop any `at`, run the client's normalization and middleware through
     `Client::prepare_repush` (a crate-internal spine helper: `push` without delivery, for a job
-    already stored: the default job options fill its unset fields, except `unique` and
+    already stored: the default job options fill its unset fields, except `tags`, `unique` and
     `throttle`, settled when it was first pushed), then one
     Lua script checks the member is still in the set, `LPUSH`es the job (encoded as `raw_push`
     does: `enqueued_at` set; or `ZADD schedule` without `at`/`enqueued_at` if middleware
@@ -2453,7 +2453,10 @@ batches. The heartbeat advertises
 `W` holding the user's callbacks and the stored stages 2 to N (`wf`), stage 1's batch a child
 of `W` whose `on_success` is `hench::WorkflowNext(W, 2)` (a reserved job resolved by every
 registry): being a child's callback it is a member of `W`; it reopens `W` with commit id `wf-n`
-(a re-run adds nothing) and defines the next stage. It runs in the workflow's `callback_queue`,
+(a re-run adds nothing) and defines the next stage, whose jobs `start` normalized: pushed again
+as they are (`prepare_repush`), they take no tags, uniqueness or throttle from the defaults of the
+worker's client. That internal job takes none of the default job options, and is retried 25 times
+whatever the worker's `max_retries`. It runs in the workflow's `callback_queue`,
 else in the queue of the first job of the stage that just succeeded (a queue some worker polls,
 since that job ran). `W` is held open (`open = 1`) from its start until the commit of its last
 stage releases the hold (`open = 0`): between stages `W` has no member of its own and its

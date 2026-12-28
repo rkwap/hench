@@ -13,6 +13,7 @@ use batch_support::*;
 use hench::api::Api;
 use hench::batch::{BatchEvent, BatchState, Workflow};
 use hench::iterable::{Enumerator, IterableJob, Iteration};
+use hench::limit::Interval;
 use hench::prelude::*;
 use hench::test_util::TestRedis;
 use hench::{FetchStrategy, ServerMiddleware, ServerNext, keys};
@@ -837,6 +838,81 @@ async fn a_workflows_expiry_and_linger_are_those_of_its_stages() {
         "the workflow expires as asked: {left} ms"
     );
     launcher.stop().await.unwrap();
+}
+
+/// The jobs of a workflow are what its start made them, whoever starts their stage: the default
+/// job options of its client, then of the workers, neither make unique or throttled a job that
+/// opted out, nor give a unique job a conflict strategy that no batch accepts.
+#[tokio::test]
+async fn a_workflow_keeps_the_options_of_its_jobs() {
+    let redis = TestRedis::start().await;
+    let log = Arc::new(Log::default());
+    let defaults = || {
+        let options = JobOptions::new().unique_for(Duration::from_secs(60));
+        options.throttle("once").retry(false)
+    };
+    let (_hench, launcher) = worker(&redis, &log, |builder| {
+        builder
+            .throttle(Throttle::new("once").bucket(1, Interval::Day))
+            .default_job_options(defaults().on_conflict(OnConflict::Replace))
+    })
+    .await;
+    let client = redis.client().await.with_default_job_options(defaults());
+    let twice = |s: hench::batch::Stage, tag: &'static str| {
+        let job = || Work::set().not_unique().no_throttle();
+        s.job_with(job(), work(tag, "ok"))
+            .job_with(job(), work(tag, "ok"))
+    };
+    let started = Workflow::new(&client)
+        .stage(|s| twice(s, "a"))
+        // The one job unique and throttled.
+        .stage(|s| twice(s, "b").job::<Work>(work("defaults", "ok")))
+        .stage(|s| twice(s, "c"))
+        .on(
+            BatchEvent::Success,
+            Callback::set().no_throttle(),
+            named("wf"),
+        )
+        .start()
+        .await
+        .unwrap();
+    settled_count(&log, "wf:success", 1).await;
+    for (tag, count) in [("a", 2), ("b", 2), ("defaults", 1), ("c", 2)] {
+        assert_eq!(log.count(tag), count, "{tag}: {:?}", log.entries());
+    }
+    assert_eq!(status_of(&client, &started.bid).await.children, 3);
+    launcher.stop().await.unwrap();
+}
+
+/// The internal job between two stages is not the application's: the default job options and the
+/// worker's `max_retries` do not take its retries away, park it or drop it.
+#[tokio::test]
+async fn the_step_between_two_stages_takes_no_default_options() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let defaults = JobOptions::new().retry(false).retry_for(Duration::ZERO);
+    let defaults = defaults.dead(false).throttle("api").tags(["app"]);
+    let client = redis.client().await.with_default_job_options(defaults);
+    let queued = || Work::set().queue("first");
+    let started = Workflow::new(&client)
+        .stage(|s| s.job_with::<Work>(queued(), work("a", "ok")))
+        .stage(|s| s.job::<Work>(work("b", "ok")))
+        .start()
+        .await
+        .unwrap();
+    let stages = smembers(&pool, &keys::batch_kids(&started.bid)).await;
+    let stage = hgetall(&pool, &keys::batch(&stages[0])).await;
+    let callbacks: serde_json::Value = serde_json::from_str(&stage["cb_success"]).unwrap();
+    let mut next: serde_json::Value =
+        serde_json::from_str(callbacks[0]["j"].as_str().unwrap()).unwrap();
+    for varying in ["jid", "bid", "created_at", "batch_callback"] {
+        next.as_object_mut().unwrap().remove(varying);
+    }
+    assert_eq!(
+        next,
+        json!({"class": "hench::WorkflowNext", "args": [started.bid, 2], "queue": "first",
+               "retry": 25})
+    );
 }
 
 /// E14: a duplicate execution of `hench::WorkflowNext` (the same job run twice) adds nothing.

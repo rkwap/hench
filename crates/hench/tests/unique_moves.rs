@@ -674,20 +674,22 @@ impl Job for Observed {
     }
 }
 
-/// A job stored without uniqueness or a throttle keeps to that: the default job options, which
-/// apply when a job is first pushed, do not give them back when it moves.
+/// A job stored without uniqueness, a throttle or tags keeps to that: the default job options,
+/// which apply when a job is first pushed, do not give them back when it moves.
 #[tokio::test]
-async fn an_api_move_keeps_a_job_without_the_default_uniqueness_and_throttle() {
+async fn an_api_move_keeps_a_job_without_the_default_uniqueness_throttle_and_tags() {
     let redis = TestRedis::start().await;
     let pool = redis.pool().await;
     let client = redis.client().await.with_default_job_options(
         JobOptions::new()
             .unique_for(Duration::from_secs(600))
-            .throttle("api"),
+            .throttle("api")
+            .tags(["app"]),
     );
     let jid = Observed::set()
         .not_unique()
         .no_throttle()
+        .tags([""; 0])
         .delay(Duration::from_secs(600))
         .perform_async(&client, ("moved".to_owned(),))
         .await
@@ -697,7 +699,7 @@ async fn an_api_move_keeps_a_job_without_the_default_uniqueness_and_throttle() {
     let entry = scheduled.find_job(&jid).await.unwrap().unwrap();
     assert!(entry.add_to_queue().await.unwrap());
     let job = queue_jobs(&pool, "default").await.remove(0);
-    assert_eq!((job.unique, job.throttle), (None, None));
+    assert_eq!((job.unique, job.throttle, job.tags), (None, None, vec![]));
 }
 
 /// The same for the scheduler and the push back of an interrupted job (the job would run as a

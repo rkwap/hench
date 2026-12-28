@@ -1,6 +1,7 @@
 //! Pushing jobs: [`Client`], bulk pushes ([`BulkPush`]) and the typed builder
 //! ([`JobBuilder`]).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -8,8 +9,8 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
-use crate::batch::BatchDefaults;
 use crate::batch::collect::Collector;
+use crate::batch::{BatchDefaults, WORKFLOW_NEXT};
 use crate::error::{Error, Result};
 use crate::iterable::LocalStates;
 use crate::job::{Job, JobSetter, Registry};
@@ -572,13 +573,16 @@ impl Client {
         if payload.class.is_empty() {
             return Err(invalid("Job class must not be empty"));
         }
+        // The default options are for the application's jobs: without its retries, or parked by a
+        // throttle, the internal job of workflows would hold them up.
+        let defaults = if payload.class == WORKFLOW_NEXT {
+            Cow::Owned(JobOptions::defaults())
+        } else {
+            Cow::Borrowed(&self.inner.default_options)
+        };
         match class_options {
-            Some(class_options) => self
-                .inner
-                .default_options
-                .merge(class_options)
-                .apply_defaults(&mut payload),
-            None => self.inner.default_options.apply_defaults(&mut payload),
+            Some(class_options) => defaults.merge(class_options).apply_defaults(&mut payload),
+            None => defaults.apply_defaults(&mut payload),
         }
         if payload.queue.is_empty() {
             return Err(invalid("Job must include a valid queue name"));
@@ -635,18 +639,21 @@ impl Client {
     }
 
     /// What [`Client::push`] does before delivering a job, for one normalized before: a stored job
-    /// pushed again as it moves (the scheduler, the API, an interrupted job's push back; each
-    /// then moves it in one atomic step), or a batch's callback. The default job options fill its
-    /// unset fields, except uniqueness and the throttle: these were settled then. A job without
-    /// them opted out or gave them up, and a move takes no lock.
+    /// pushed again as it moves (the scheduler, the API, an interrupted job's push back; each then
+    /// moves it in one atomic step), a batch's callback, or a job of a workflow's stage. The
+    /// default job options fill its unset fields, except its tags, uniqueness and throttle: these
+    /// were settled then. A job without them opted out or gave them up, and a move takes no lock.
     pub(crate) async fn prepare_repush(
         &self,
         mut payload: JobPayload,
     ) -> Result<Option<JobPayload>> {
-        let (unique, throttle) = (payload.unique.take(), payload.throttle.take());
+        let settled = (
+            std::mem::take(&mut payload.tags),
+            payload.unique.take(),
+            payload.throttle.take(),
+        );
         let mut payload = self.normalize_common(payload, None)?;
-        payload.unique = unique;
-        payload.throttle = throttle;
+        (payload.tags, payload.unique, payload.throttle) = settled;
         self.normalize_features(&mut payload)?;
         self.run_middleware(payload).await
     }

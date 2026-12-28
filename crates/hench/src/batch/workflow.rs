@@ -30,6 +30,7 @@ use crate::client::{Client, ClientMode};
 use crate::error::{Error, JobError, Result};
 use crate::job::{ErasedJob, Job, JobContext, JobSetter};
 use crate::keys;
+use crate::options::JobOptions;
 use crate::payload::JobPayload;
 
 /// Most stages of a workflow.
@@ -460,7 +461,11 @@ async fn stage_batch(
     batch
         .jobs(|stage_jobs| async move {
             for job in templates {
-                stage_jobs.push(job).await?;
+                // The start normalized it: the defaults of this client, a worker's for a later
+                // stage, do not make it unique or throttled if it opted out.
+                if let Some(job) = stage_jobs.prepare_repush(job).await? {
+                    stage_jobs.raw_push(vec![job]).await?;
+                }
             }
             Ok::<_, Error>(())
         })
@@ -476,6 +481,11 @@ struct WorkflowNext;
 impl Job for WorkflowNext {
     const NAME: &'static str = WORKFLOW_NEXT;
     type Args = (String, usize);
+
+    /// Retried whatever the worker's `max_retries` (the client gives it no default job options).
+    fn options() -> JobOptions {
+        JobOptions::new().retry(25)
+    }
 
     async fn perform(
         &self,
@@ -577,6 +587,7 @@ mod tests {
         assert_eq!((stored.ttl, stored.linger), (None, None));
         assert_eq!(serde_json::to_string(&stored).unwrap(), before);
     }
+
     /// A job of any argument.
     struct Any;
 
@@ -586,6 +597,27 @@ mod tests {
 
         async fn perform(&self, _ctx: &JobContext, _args: Self::Args) -> Result<(), JobError> {
             Ok(())
+        }
+    }
+
+    /// The client's default options make every other job unique and throttled.
+    #[tokio::test]
+    async fn equal_jobs_that_opted_out_are_all_pushed() {
+        let defaults = JobOptions::new().unique_for(Duration::from_secs(60));
+        let client = Client::fake().with_default_job_options(defaults.throttle("api"));
+        let job = || JobSetter::<Any>::new().not_unique().no_throttle();
+        Workflow::new(&client)
+            .stage(|stage| {
+                let args = || (serde_json::json!(1),);
+                stage.job_with(job(), args()).job_with(job(), args())
+            })
+            .start()
+            .await
+            .unwrap();
+        let pushed = client.all_jobs();
+        assert_eq!(pushed.len(), 2, "{pushed:?}");
+        for job in pushed {
+            assert_eq!((job.unique, job.throttle), (None, None));
         }
     }
 

@@ -1727,8 +1727,9 @@ Mechanism, on top of §2.2.5:
    - It reads `HGET batch:W wf`.
    - It reopens `W` with commit id `wf-<n>`, so a re-run of the same `WorkflowNext` adds nothing
      (verified, scenario S17).
-   - It defines child `S_n` with fresh jids (client middleware runs now, in the worker) and the
-     next `WorkflowNext`, and commits.
+   - It defines child `S_n` with fresh jids (client middleware runs now, in the worker; the
+     default job options of its client make no job unique or throttled, nor change how it is) and
+     the next `WorkflowNext`, and commits.
    - If `W` was cancelled, the endpoint skips `WorkflowNext` and no further stage starts.
 4. **The last stage succeeds.** Its dispatch makes `ks == kids` with nothing pending in `W`, so
    `W` fires `success`, and the user's callback runs.
