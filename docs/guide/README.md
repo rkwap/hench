@@ -18,6 +18,7 @@ Redis) by the test suite, with the dependencies [Getting started](getting-starte
 | [Retries and delivery guarantees](reliability.md) | Backoff, the dead set, scheduled jobs, reliable and basic fetch, poison pills, shutdowns |
 | [Middleware](middleware.md) | Client and server middleware chains |
 | [Testing](testing.md) | Fake and inline clients, `perform_inline`, a private Redis per test |
+| [Loco applications](../../crates/hench-loco/README.md) | `hench-loco`: hench as the background queue of a [Loco](https://loco.rs) application |
 
 ## Features
 

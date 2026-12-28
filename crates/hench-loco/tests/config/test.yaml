@@ -1,0 +1,21 @@
+logger:
+  enable: false
+  level: error
+  format: compact
+
+server:
+  port: 5150
+  host: http://localhost
+  middlewares:
+
+workers:
+  mode: BackgroundQueue
+
+queue:
+  kind: Redis
+  # Replaced by the URL of each test's own Redis.
+  uri: redis://127.0.0.1:1
+  num_workers: 2
+  queues:
+    - critical,2
+    - default,1

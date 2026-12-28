@@ -5,15 +5,24 @@ Every notable change to Hench is listed here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor release
 (0.x.0) may change the public API, a patch release (0.x.y) does not.
 
-The four crates (`hench`, `hench-macros`, `hench-web` and `hench-server`) share one version and
-are released together; `hench` requires the `hench-macros` of its own release. For
+The five crates (`hench`, `hench-macros`, `hench-web`, `hench-server` and `hench-loco`) share one
+version and are released together; `hench` requires the `hench-macros` of its own release. For
 `hench-server` these rules cover the `hench` command (its command line and its JSON API), not
 its library, which exists for that binary.
 
 ## [Unreleased]
 
-Nothing yet. Planned for 0.2 (the [roadmap](docs/ROADMAP.md) says what each item brings and
-what to do until then):
+### Added
+
+- **`hench-loco`**, a new crate: the adapter for the [Loco](https://loco.rs) framework (Loco 1.2
+  or newer, Rust 1.94). It makes hench a Loco application's background queue: `#[hench::job]`
+  jobs reach the application's context, Loco's own workers and its mailer's queued delivery run
+  on hench, `cargo loco start --worker` runs the workers, `cargo loco jobs` manages the queues,
+  and the dashboard mounts in the application's router. Its
+  [README](crates/hench-loco/README.md) covers the setup and the known limits.
+
+Planned for 0.2 (the [roadmap](docs/ROADMAP.md) says what each item brings and what to do until
+then):
 
 - **Queue limits**: a concurrency or rate limit on a whole queue, checked when workers fetch
   from it.

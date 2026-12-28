@@ -29,6 +29,13 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
+# Dependencies of Loco, which hench-loco adapts hench to: every Loco application has them.
+exceptions = [
+    { crate = "colored", allow = ["MPL-2.0"] },
+    { crate = "cruet", allow = ["BSD-2-Clause"] },
+    { crate = "notify", allow = ["CC0-1.0"] },
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
 
 [bans]
 multiple-versions = "warn"

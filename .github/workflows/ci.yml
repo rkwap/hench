@@ -47,7 +47,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   msrv:
-    # The `rust-version` the crates declare.
+    # The `rust-version` the crates declare: hench-loco's is Loco's. Cargo.lock holds the latest
+    # Loco, so hench-loco is checked with the oldest one it supports.
     if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -58,4 +59,11 @@ jobs:
           toolchain: "1.88"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Check on Rust 1.88
-        run: cargo check --workspace --all-targets --all-features
+        run: cargo check --workspace --exclude hench-loco --all-targets --all-features
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.94"
+      - name: Check hench-loco on Rust 1.94 and Loco 1.2
+        run: |
+          cargo update -p loco-rs --precise 1.2.0
+          cargo check -p hench-loco --all-targets --all-features
