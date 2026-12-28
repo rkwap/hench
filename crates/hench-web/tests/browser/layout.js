@@ -90,16 +90,23 @@ async function contrasts(page, selector) {
       }
     }
     // The header grows with the default font: nothing is cut off at its top, nor covers the tabs.
-    for (const size of ['24px', '48px']) {
-      await tabs.setViewportSize({ width: 1000, height: 900 });
+    // So do the cards of the totals: their labels stay inside.
+    for (const [size, width] of [['24px', 1000], ['48px', 1000], ['48px', 320]]) {
+      await tabs.setViewportSize({ width, height: 900 });
       await tabs.goto(base + '/busy');
-      const [top, bottom] = await tabs.evaluate((size) => {
+      const { top, bottom, cut } = await tabs.evaluate((size) => {
         document.documentElement.style.fontSize = size;
         const nav = document.querySelector('.nav').getBoundingClientRect();
         const boxes = Array.from(document.querySelectorAll('.brand-name, .tool-button')).map((node) => node.getBoundingClientRect());
-        return [Math.min(...boxes.map((box) => box.top)), nav.top - Math.max(...boxes.map((box) => box.bottom))];
+        return {
+          top: Math.min(...boxes.map((box) => box.top)),
+          bottom: nav.top - Math.max(...boxes.map((box) => box.bottom)),
+          cut: Array.from(document.querySelectorAll('.total')).filter((card) => card.scrollWidth > card.clientWidth).map((card) => card.textContent.trim()),
+        };
       }, size);
-      check(top >= 0 && bottom >= 0, `a ${size} font: the title and the switches are whole, above the tabs (${top}, ${bottom})`);
+      const at = `${width} px, a ${size} font`;
+      check(top >= 0 && bottom >= 0, `${at}: the title and the switches are whole, above the tabs (${top}, ${bottom})`);
+      check(cut.length === 0, `${at}: the totals fit their cards (not ${JSON.stringify(cut)})`);
     }
     // They stay where they are when the scripts show the switches beside them.
     for (const path of ['/', '/busy']) {

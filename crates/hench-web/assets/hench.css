@@ -540,7 +540,7 @@ time {
 
 .totals-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(8rem, 100%), 1fr));
   gap: 12px;
   margin: 0;
 }
@@ -1638,7 +1638,7 @@ h1 .job-class {
   }
 
   .totals-grid {
-    grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(6.25rem, 100%), 1fr));
     gap: 8px;
   }
 
