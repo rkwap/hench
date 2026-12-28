@@ -1287,7 +1287,7 @@ meanwhile keeps the time that gave it):
 2. Parse the definition (cached per digest, parsed again after five minutes so that a tzdata
    update reaches the poller). Unsupported `spec.v` or an unknown zone (old tzdata; the bundled
    database is consulted per name first) ⇒ `HSET error, error_at`, put the name on the local
-   skip list for 10 minutes, restore the score (`ZADD XX <leased_score>`), warn once; return.
+   skip list for 10 minutes (less if it is given another definition), restore the score (`ZADD XX <leased_score>`), warn once; return.
    Unparseable expression or template (invalid for every version) ⇒ the same, parked an hour.
 3. `T = next`. Missing ⇒ repair: FIRE with expected `''`, mode `skipped`, new next =
    `next_after(now)`. `T > now` (rescheduled meanwhile) ⇒ `ZADD XX T` and return.

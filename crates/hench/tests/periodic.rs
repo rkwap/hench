@@ -1336,8 +1336,11 @@ async fn a_schedule_replaced_while_its_tick_is_refused_is_due_at_its_new_time() 
         !refused.is_empty()
     })
     .await;
-    let next = schedule(&pool, "m").await["next"].parse().unwrap();
+    let replaced = schedule(&pool, "m").await;
+    let next = replaced["next"].parse().unwrap();
     assert_eq!(zrange(&pool, keys::PERIODIC).await, [(b"m".to_vec(), next)]);
+    // Nor does it carry the error of the old one.
+    assert!(!replaced.contains_key("error"), "{replaced:?}");
     worker.launcher.stop().await.unwrap();
 }
 
@@ -1735,8 +1738,14 @@ async fn a_zone_this_process_does_not_know_is_left_to_the_processes_that_do() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let score: Option<f64> = cmd(&pool, &redis_cmd!("ZSCORE", keys::PERIODIC, "zoned")).await;
     assert_eq!(score, Some(1_793_613_660.0));
-    worker.launcher.stop().await.unwrap();
     assert_eq!(ticks(&pool, "out").await.get("zoned"), None);
+    // Given a definition this process can read, the schedule fires here, not after the ten
+    // minutes it would leave the other one alone.
+    let readable = Periodic::cron("zoned", "* * * * *").class("Report", vec![]);
+    api.upsert(&readable.queue("out")).await.unwrap();
+    clock.set(at(T0 + 91));
+    wait_for_field(&pool, "zoned", "last_result", "enqueued").await;
+    worker.launcher.stop().await.unwrap();
     // Not reported as invalid: the processes that know the zone fire it.
     assert!(
         worker

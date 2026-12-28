@@ -117,18 +117,35 @@ pub(crate) async fn unindex(redis: &RedisPool, name: &str) -> Result<bool> {
         .map(|removed| removed == 1)
 }
 
-/// Records why schedule `name` cannot fire (`error`, `error_at`), if it still exists
-/// (`error.lua`); `FIRE` clears it once the schedule fires again.
+/// Records why schedule `name` cannot fire (`error`, `error_at`), if it still exists with the
+/// definition `digest` (`error.lua`); `FIRE` clears it once the schedule fires again.
 pub(crate) async fn set_error(
     redis: &RedisPool,
     name: &str,
+    digest: &str,
     error: &str,
     at_ms: i64,
 ) -> Result<()> {
     let key = keys::periodic(name);
     let mut invocation = PERIODIC_ERROR.script().prepare_invoke();
-    invocation.key(&key).arg(truncate(error, 2_000)).arg(at_ms);
+    invocation
+        .key(&key)
+        .arg(truncate(error, 2_000))
+        .arg(at_ms)
+        .arg(digest);
     send::<i64>(redis, &invocation).await.map(|_| ())
+}
+
+/// The digests of the definitions of `names`, in order (`None`: no such schedule).
+pub(crate) async fn digests(redis: &RedisPool, names: &[String]) -> Result<Vec<Option<String>>> {
+    let mut pipe = ::redis::pipe();
+    for name in names {
+        pipe.cmd("HGET").arg(keys::periodic(name)).arg("digest");
+    }
+    let pipe = &pipe;
+    redis
+        .with_retry(|mut conn| async move { pipe.query_async(&mut conn).await })
+        .await
 }
 
 /// At most `max` bytes of `text`, cut at a character boundary.

@@ -2221,7 +2221,8 @@ Redis and fire the same way, from a leaderless poller in every worker.
   one script: creations, updates, reschedules, pruning, conflicts with dynamic names),
   `PERIODIC_UPSERT`, `PERIODIC_REMOVE`, `PERIODIC_PAUSE`, `PERIODIC_UNPAUSE` (compare on the
   digest), `PERIODIC_ENQUEUE_NOW`, `PERIODIC_RECORD_RUN` (idempotent through a token: a failure
-  counts once), `PERIODIC_ERROR` (records an error without re-creating a deleted hash) and
+  counts once), `PERIODIC_ERROR` (records the error of a definition, unless its schedule was
+  deleted, or given another one, meanwhile) and
   `PERIODIC_UNINDEX` (removes a due-index entry only while its schedule is paused or deleted).
 - **Poller** (`periodic/poller.rs`, one task per process unless `periodic_poller(false)`):
   lease, read, compile (cached by digest), plan, build the job through `Client::prepare_push`
@@ -2230,7 +2231,8 @@ Redis and fire the same way, from a leaderless poller in every worker.
   next due time (at most `periodic_poll_interval`, 5 s), with jitter up to 250 ms (capped by the
   interval). An invalid definition is parked (error recorded, retried an hour later, `periodic
   job is invalid`); a definition in a newer format, or in a zone this process's database (and the
-  bundled copy) lacks, is skipped by this process for 10 minutes and left due for the pollers
+  bundled copy) lacks, is skipped by this process for 10 minutes, or until a check
+  (`periodic_check_interval`) finds another definition in its place, and left due for the pollers
   that can read it: every skipped name goes to `LEASE` (up to 10 000; past that a skipped name
   handed back keeps its lease), and a poll yields after 1 000 such definitions. Parsed
   timetables are reused for five minutes at most, so that a tzdata update reaches a running
@@ -2299,7 +2301,7 @@ Redis and fire the same way, from a leaderless poller in every worker.
 - **Deviations from `docs/design/periodic.md`**, each the most production-ready option the
   frozen interfaces left:
   1. A tenth script, `PERIODIC_ERROR`: recording an error must not re-create a hash an operator
-     deleted meanwhile (an `HSET` would).
+     deleted meanwhile (an `HSET` would), nor blame the definition put in place of the faulty one.
   2. `FIRE` answers `{code, detail}` with two more codes, `duplicate` (the holder's jid, for the
      log) and lock unreadable (the tick stays due, the error is recorded); it clears a recorded
      error when a tick goes through, and forgets `last_jid` when nothing was pushed.

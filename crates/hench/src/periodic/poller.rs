@@ -153,8 +153,8 @@ mod running {
         /// The crontab this process registers, if it registers one.
         crontab: Option<Crontab>,
         cache: HashMap<String, Cached>,
-        /// Names this process cannot handle, until when.
-        skip: HashMap<String, Instant>,
+        /// The schedules this process cannot handle, by name.
+        skip: HashMap<String, Skipped>,
         /// Unreadable definitions already warned about (name, digest).
         warned: HashSet<(String, String)>,
         /// Schedules whose `next` was not a tick of their timetable, already warned about (name,
@@ -166,6 +166,13 @@ mod running {
         failing: HashMap<String, Instant>,
         /// Consecutive failed polls.
         failures: u32,
+    }
+
+    /// A schedule left to other processes for a while.
+    struct Skipped {
+        /// Its definition, the one this process cannot read.
+        digest: String,
+        until: Instant,
     }
 
     /// This process's crontab and its registration state.
@@ -243,6 +250,7 @@ mod running {
             }
             if Instant::now() >= next_check {
                 poller.check_registration().await;
+                poller.check_skipped().await;
                 next_check = later(check_every).into_std();
             }
             let register = poller.needs_registration().then_some(next_register);
@@ -582,17 +590,34 @@ mod running {
         /// up to [`MAX_SKIP`] (the most recent ones).
         fn skip_list(&mut self) -> Vec<String> {
             let now = Instant::now();
-            self.skip.retain(|_, until| *until > now);
+            self.skip.retain(|_, skipped| skipped.until > now);
             let mut names: Vec<(String, Instant)> = self
                 .skip
                 .iter()
-                .map(|(name, until)| (name.clone(), *until))
+                .map(|(name, skipped)| (name.clone(), skipped.until))
                 .collect();
             if names.len() > MAX_SKIP {
                 names.sort_by_key(|(_, until)| std::cmp::Reverse(*until));
                 names.truncate(MAX_SKIP);
             }
             names.into_iter().map(|(name, _)| name).collect()
+        }
+
+        /// Skips no longer the schedules given another definition since: this process may read
+        /// that one. (Checked again later when Redis does not answer.)
+        async fn check_skipped(&mut self) {
+            let names: Vec<String> = self.skip.keys().cloned().collect();
+            for names in names.chunks(1_000) {
+                let Ok(digests) = store::digests(&self.engine.redis, names).await else {
+                    return;
+                };
+                for (name, digest) in names.iter().zip(digests) {
+                    let skipped = self.skip.get(name).map(|skipped| skipped.digest.as_str());
+                    if skipped != digest.as_deref() {
+                        self.skip.remove(name);
+                    }
+                }
+            }
         }
 
         /// Fires every due schedule, then says how long the poller may sleep. Fails only when
@@ -629,7 +654,7 @@ mod running {
                 if self
                     .skip
                     .get(&name)
-                    .is_some_and(|until| *until > Instant::now())
+                    .is_some_and(|skipped| skipped.until > Instant::now())
                 {
                     // Skipped, but beyond the names sent: it keeps the lease just taken (newer
                     // processes fire it when the lease ends) rather than its past score, which
@@ -812,7 +837,7 @@ mod running {
                         .advance(name, &expected, &digest, None, 0, String::new(), now_ms)
                         .await?;
                     let reason = format!("no next tick: {error}");
-                    store::set_error(&redis, name, &reason, now_ms).await?;
+                    store::set_error(&redis, name, &digest, &reason, now_ms).await?;
                     self.engine.config.handle_error(
                         &JobError::msg(format!("periodic job `{name}`: {reason}")),
                         &ErrorContext::new("periodic job is invalid"),
@@ -911,10 +936,14 @@ mod running {
         ) -> Result<()> {
             let redis = &self.engine.redis;
             let reason = format!("{} (process {})", unreadable.reason(), self.engine.identity);
-            store::set_error(redis, name, &reason, now_ms).await?;
+            store::set_error(redis, name, digest, &reason, now_ms).await?;
             match unreadable {
                 Unreadable::Newer(_) | Unreadable::UnknownZone(_) => {
-                    self.skip.insert(name.to_owned(), Instant::now() + SKIP_FOR);
+                    let skipped = Skipped {
+                        digest: digest.to_owned(),
+                        until: Instant::now() + SKIP_FOR,
+                    };
+                    self.skip.insert(name.to_owned(), skipped);
                     store::end_lease(redis, name, lease.until, lease.score).await?;
                 }
                 Unreadable::Invalid(_) => {
@@ -1042,7 +1071,7 @@ mod running {
                 Err(error @ (Error::InvalidJob(_) | Error::Json(_))) => {
                     // The template can never be pushed: recorded, tried again in an hour.
                     let reason = format!("the job cannot be pushed: {error}");
-                    store::set_error(redis, name, &reason, now_ms).await?;
+                    store::set_error(redis, name, digest, &reason, now_ms).await?;
                     let later = now_ms as f64 / 1_000.0 + INVALID_DELAY_SECS;
                     store::end_lease(redis, name, lease.until, later).await?;
                     engine.config.handle_error(
@@ -1066,7 +1095,7 @@ mod running {
                     // Client middleware failing or panicking: recorded, retried when the lease
                     // ends, reported through the outage notices (rate-limited).
                     let reason = format!("the push failed: {error}");
-                    store::set_error(redis, name, &reason, now_ms).await?;
+                    store::set_error(redis, name, digest, &reason, now_ms).await?;
                     engine
                         .periodic_outage
                         .failed_with_job(&engine.config, error, Some(&jobstr));
@@ -1128,7 +1157,7 @@ mod running {
                     // The job's keys cannot take it (a key of the wrong type): nothing was
                     // written; recorded, retried when the lease ends.
                     let reason = format!("the job cannot be written: {error}");
-                    store::set_error(redis, name, &reason, now_ms).await?;
+                    store::set_error(redis, name, digest, &reason, now_ms).await?;
                     engine
                         .periodic_outage
                         .failed_with_job(&engine.config, error, Some(&jobstr));

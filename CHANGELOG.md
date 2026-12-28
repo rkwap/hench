@@ -91,6 +91,8 @@ Fixes from a review of the whole repository. The data in Redis stays compatible 
   - `7L` is the last Sunday of the month, as documented; `, * * * *` is refused at once instead
     of blocking for seconds.
   - An `All` catch-up no longer runs a period twice when hosts disagree on a time zone's rules.
+  - A schedule given a new definition neither shows an error of the old one nor waits up to ten
+    minutes for the workers that could not read that one.
   - `PeriodicSet::entries` and `repair` skip no schedule when others are removed meanwhile.
   - "Enqueue now" of a unique schedule returns its job when Redis's reply is lost.
   - A worker with `periodic_poller(false)` retries a failed registration after 5 s, not a
