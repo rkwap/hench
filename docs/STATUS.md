@@ -345,7 +345,7 @@ The owner deferred it to 0.2 when releasing 0.1.0; the README's roadmap and `CHA
   from their `.crate` files and runs the doc tests of the README and the guide from the
   packaged `hench-server` (`crates/hench-server/README.md` and `guide` link to the
   repository's README and `docs/guide`)
-- [x] Review rounds (log below): spine 4, engine 5, api lane 7, integration 6, features lane 1, web lane 3, surface fixes 2, engine fixes 2, whole-tree review rounds 5 (the third on the pro features, fixed by four lanes; the fourth, the release review, by two; the fifth after 0.1.1, by ten)
+- [x] Review rounds (log below): spine 4, engine 5, api lane 7, integration 6, features lane 1, web lane 3, surface fixes 2, engine fixes 2, whole-tree review rounds 5 (the third on the pro features, fixed by four lanes; the fourth, the release review, by two; the fifth after 0.1.1, by ten, then reviewed from outside)
 
 ## Remaining gaps (versus DESIGN.md and Sidekiq's test suite)
 - Every section of DESIGN.md is implemented; what follows is missing versus Sidekiq or limited
@@ -488,6 +488,29 @@ The owner deferred it to 0.2 when releasing 0.1.0; the README's roadmap and `CHA
 
 ## Review log
 _(newest first: date, scope, findings fixed)_
+
+- 2026-12-28, an external review of round 5's pull request at `b2e23b3`: three regressions, four
+  incomplete fixes and a flaw of the dashboard's header, each reproduced there first. Two more
+  reviews of the fixes themselves found 14 smaller ones, three of them medium. All are fixed but
+  the one named below, each fix with a test that fails without it.
+  - Regressions: updating the lock of a postponed job undid a reschedule made meanwhile, and so did
+    the scheduler and the periodic poller with what they had leased; a default uniqueness without
+    `unique_for` made a registration delete a stored schedule; leaky buckets were rounded. They now
+    count in whole parts, compared with an exact model on Redis 6.2, 7.0 and 7.2, and beside
+    0.1.1's scripts on the same buckets.
+  - Incomplete: a demoted primary's refusal inside a script's reply never reached the pool; the
+    default job options applied again to a workflow's jobs; a connection stayed silent when every
+    caller gave up early, as health checks do, also while they waited for the sentinels; the live
+    chart showed the jobs of a suspended tab's pause as those of one refresh.
+  - The header's tabs were cut off just above a breakpoint: the browser now finds out whether they
+    fit.
+  - CI runs the suite on Redis 6.2.19 and 7.2.7 too (`redis-versions`); a dozen tests no longer
+    depend on the machine's speed.
+  - Known and left: a due job rescheduled to less than a minute ahead while the scheduler pushes it
+    cannot be told from a leased one, and runs at once; a refusal by a limit without statistics
+    writes nothing, so a demoted primary is noticed at the next grant; the keyboard reaches the
+    header's switches before its tabs, also where they share a row; Firefox and Safari are not
+    tested.
 
 - 2026-12-21, whole-repository review (round 5) at `68cac60`: ten areas (runtime, client and
   configuration, data API and testing, periodic, batches, limits, unique jobs, dashboard, the
