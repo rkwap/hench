@@ -496,7 +496,7 @@ async fn a_server_not_ready_after_a_lost_commit_reply_is_asked_again() {
 #[tokio::test]
 async fn an_unconfirmed_commit_is_settled_by_its_commit_id() {
     init_logging();
-    let redis = TestRedis::start().await;
+    let redis = stallable_redis().await;
     let direct = redis.pool().await;
     let impatient =
         RedisPool::from_config(redis.config().response_timeout(Duration::from_millis(200)))
@@ -522,14 +522,13 @@ async fn an_unconfirmed_commit_is_settled_by_its_commit_id() {
                 Ok::<_, hench::Error>(())
             })
     };
-    allow_long_scripts(&direct).await;
     let patient = RedisPool::from_config(redis.config().response_timeout(Duration::from_secs(30)))
         .await
         .unwrap();
     let stall = tokio::spawn(async move {
-        cmd::<i64>(&patient, &redis_cmd!("EVAL", BUSY_LOOP, 0, 2_500)).await
+        let () = cmd(&patient, &stall(Duration::from_millis(2_500))).await;
     });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_until_stalled(&direct).await;
     let unconfirmed = define(&client).await.unwrap_err();
     assert!(!stall.is_finished(), "it gave up before the stall ended");
     assert_eq!(

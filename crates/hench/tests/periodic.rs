@@ -1195,7 +1195,9 @@ async fn every_second_ticks_are_enqueued_exactly_once_by_competing_processes() {
     let api = Api::new(pool.clone()).periodic();
     for i in 0..SCHEDULES {
         api.upsert(
+            // On a busy machine a tick may come late, but none is dropped.
             &Periodic::cron(format!("s{i}"), "* * * * * *")
+                .catch_up(CatchUp::All { max: 100 })
                 .class("Report", vec![])
                 .queue("out"),
         )
@@ -1355,18 +1357,11 @@ impl ClientMiddleware for Staller {
         next: ClientNext<'_>,
     ) -> hench::Result<Option<JobPayload>> {
         if self.armed.swap(false, Ordering::SeqCst) {
-            let stall = self.redis.clone();
+            let redis = self.redis.clone();
             tokio::spawn(async move {
-                let mut conn = stall.conn().await.unwrap();
-                let _: i64 = hench::redis_rs::cmd("EVAL")
-                    .arg(BUSY_LOOP)
-                    .arg(0)
-                    .arg(1_200)
-                    .query_async(&mut conn)
-                    .await
-                    .unwrap();
+                let () = cmd(&redis, &stall(Duration::from_millis(1_200))).await;
             });
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_until_stalled(&self.redis).await;
         }
         next.run(job).await
     }
@@ -1377,9 +1372,8 @@ impl ClientMiddleware for Staller {
 /// the timeout enqueue it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fire_whose_reply_is_lost_enqueues_once() {
-    let redis = TestRedis::start().await;
+    let redis = stallable_redis().await;
     let pool = redis.pool().await;
-    allow_long_scripts(&pool).await;
     let clock = ManualClock::new(at(T0));
     let api = Api::new(pool.clone()).periodic().with_clock(clock.clone());
     api.upsert(
@@ -1903,15 +1897,14 @@ async fn a_crontab_lost_to_a_restore_of_older_data_is_registered_again() {
     .await;
     let digest_b = registered_digest(&pool).await;
     assert_ne!(digest_a, digest_b, "crontabs differing by names only");
-    // Redis is restored to the backup taken under deploy A.
-    let _: () = cmd(&pool, &redis_cmd!("FLUSHALL")).await;
+    // Redis is restored to the backup taken under deploy A, in one step: B sees no part of it.
+    let mut restore = hench::redis_rs::pipe();
+    restore.atomic().add_command(redis_cmd!("FLUSHALL"));
     for (name, dump, ttl) in &dumps {
-        let _: () = cmd(
-            &pool,
-            &redis_cmd!("RESTORE", name, *ttl, dump.as_slice(), "REPLACE"),
-        )
-        .await;
+        restore.add_command(redis_cmd!("RESTORE", name, *ttl, dump.as_slice()));
     }
+    let mut conn = pool.conn().await.unwrap();
+    let () = restore.query_async(&mut conn).await.unwrap();
     wait_for("B registered again", WAIT, || async {
         exists(&pool, &keys::periodic("b1")).await && !exists(&pool, &keys::periodic("a2")).await
     })

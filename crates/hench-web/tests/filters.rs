@@ -26,8 +26,18 @@ fn command_stats(info: &str, command: &str) -> (u64, u64) {
     (field("calls"), field("usec"))
 }
 
-/// The Redis CPU (µs, every command) and the `ZSCAN`/`ZRANGE` calls one `GET path` costs.
+/// The Redis CPU (µs, every command) and the `ZSCAN`/`ZRANGE` calls one `GET path` costs: the
+/// cheapest of five, since Redis counts the time its commands wait for a busy machine too.
 async fn redis_cost(app: &App, path: &str) -> (u64, u64, u64) {
+    let mut cheapest = one_redis_cost(app, path).await;
+    for _ in 1..5 {
+        cheapest = cheapest.min(one_redis_cost(app, path).await);
+    }
+    cheapest
+}
+
+/// [`redis_cost`], of one request.
+async fn one_redis_cost(app: &App, path: &str) -> (u64, u64, u64) {
     let _: () = app.redis(redis_rs::cmd("CONFIG").arg("RESETSTAT")).await;
     app.get(path).await.assert_status(StatusCode::OK);
     let info: String = app.redis(redis_rs::cmd("INFO").arg("commandstats")).await;

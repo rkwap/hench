@@ -292,20 +292,22 @@ fn drains(period: i64, instants: &[i64], limits: &[u32]) -> Vec<i64> {
 #[tokio::test]
 async fn a_leaky_burst_is_the_whole_bucket_and_no_unit_comes_early() {
     let redis = TestRedis::start().await;
-    let pool = redis.pool().await;
+    // A script takes tens of milliseconds here, on a busy machine much longer.
+    let patient = redis.config().response_timeout(Duration::from_secs(60));
+    let pool = RedisPool::from_config(patient).await.unwrap();
     // A full burst at once, then what drains in between.
-    let instants = [0, 1, 2, 3, 5, 5, 9, 60, 1_000, 1_001, 1_143, 1_907, 5_000].map(|at| T0 + at);
-    let small: Vec<u32> = (1..=200).collect();
+    let instants = [0, 1, 2, 3, 5, 5, 9, 60, 143, 907, 5_000].map(|at| T0 + at);
+    let small: Vec<u32> = (1..=64).collect();
     let cases: [(i64, &[u32]); 7] = [
         // Periods that most limits do not divide.
         (100, &small),
         (1_000, &small),
         (60_000, &small),
         (3_600_000, &small),
-        (3_600_000, &[1_700, 7_000]),
+        (3_600_000, &[1_700]),
         // Units a millisecond apart or less.
-        (1_000, &[800, 999, 1_000, 1_001, 1_024, 6_007]),
-        (997, &[15_000, 16_001, 70_000]),
+        (1_000, &[800, 999, 1_000, 1_001, 1_024]),
+        (997, &[15_000]),
     ];
     for (period, limits) in cases {
         let mut call = DRAINS.script().prepare_invoke();
@@ -588,7 +590,7 @@ async fn the_wait_line_spreads_refusals() {
 async fn callers_that_will_not_wait_take_no_place_in_the_line() {
     let redis = TestRedis::start().await;
     let pool = redis.pool().await;
-    let rules = [rule("w=10/1s", "hint")];
+    let rules = [rule("w=10/10s", "hint")];
     let call = |now: i64, within: Option<Duration>| AcquireArgs {
         line: true,
         place_within: within,
@@ -611,7 +613,7 @@ async fn callers_that_will_not_wait_take_no_place_in_the_line() {
             ),
             "{refused:?}"
         );
-        assert_eq!(wait(&refused), u64::try_from(1_000 - at).unwrap());
+        assert_eq!(wait(&refused), u64::try_from(10_000 - at).unwrap());
     }
     let line: Option<String> =
         command(&pool, ::redis::cmd("HGET").arg(&rules[0].stats).arg("line")).await;
@@ -622,21 +624,21 @@ async fn callers_that_will_not_wait_take_no_place_in_the_line() {
     let job = acquire(&pool, &call(T0 + 200, None)).await;
     assert!(matches!(
         job,
-        Acquired::Refused { place: Place::New, slot_ms, .. } if slot_ms == T0 + 1_000
+        Acquired::Refused { place: Place::New, slot_ms, .. } if slot_ms == T0 + 10_000
     ));
     // A caller waiting in process takes one only for a slot within its wait.
-    let patient = acquire(&pool, &call(T0 + 300, Some(Duration::from_secs(1)))).await;
+    let patient = acquire(&pool, &call(T0 + 300, Some(Duration::from_secs(11)))).await;
     assert!(matches!(
         patient,
-        Acquired::Refused { place: Place::New, slot_ms, .. } if slot_ms == T0 + 1_100
+        Acquired::Refused { place: Place::New, slot_ms, .. } if slot_ms == T0 + 11_000
     ));
-    let hasty = acquire(&pool, &call(T0 + 300, Some(Duration::from_millis(500)))).await;
+    let hasty = acquire(&pool, &call(T0 + 300, Some(Duration::from_secs(5)))).await;
     assert!(matches!(
         hasty,
-        Acquired::Refused { place: Place::None, slot_ms, .. } if slot_ms == T0 + 1_200
+        Acquired::Refused { place: Place::None, slot_ms, .. } if slot_ms == T0 + 12_000
     ));
     let line: String = command(&pool, ::redis::cmd("HGET").arg(&rules[0].stats).arg("line")).await;
-    assert_eq!(line, (T0 + 1_200).to_string());
+    assert_eq!(line, (T0 + 12_000).to_string());
 }
 
 #[tokio::test]

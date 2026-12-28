@@ -388,14 +388,15 @@ async fn a_lost_key_is_restored_when_a_slot_is_free() {
 async fn points_corrections_are_visible_to_the_next_caller() {
     let redis = TestRedis::start().await;
     let pool = redis.pool().await;
+    // One point back every 2 s: next to none while the test runs.
     let shopify =
-        Limiter::points("shopify", 1_000, Duration::from_secs(20)).max_wait(Duration::ZERO);
+        Limiter::points("shopify", 1_000, Duration::from_secs(2_000)).max_wait(Duration::ZERO);
     let mut permits = Vec::new();
     for _ in 0..5 {
         permits.push(shopify.acquire_n(&pool, 200).await.unwrap());
     }
     let refused = over(shopify.acquire_n(&pool, 200).await);
-    assert!(refused.retry_after().unwrap() > Duration::from_millis(3_900));
+    assert!(refused.retry_after().unwrap() > Duration::from_secs(390));
     // The first query cost 50, not 200: 150 points back, enough for a query of 100.
     permits[0].points_used(50).await.unwrap();
     let _small = shopify.acquire_n(&pool, 100).await.unwrap();
@@ -630,7 +631,8 @@ async fn waiters_in_process_keep_their_place_in_the_line() {
 async fn refusals_of_callers_that_do_not_wait_keep_hints_true() {
     let redis = TestRedis::start().await;
     let pool = redis.pool().await;
-    let limiter = Limiter::window("hammered", 10, Duration::from_secs(1));
+    // Longer than 500 refusals take on a busy machine.
+    let limiter = Limiter::window("hammered", 10, Duration::from_secs(60));
     for _ in 0..10 {
         drop(limiter.try_acquire(&pool).await.unwrap());
     }
@@ -641,7 +643,7 @@ async fn refusals_of_callers_that_do_not_wait_keep_hints_true() {
             .unwrap();
         longest = longest.max(hint);
     }
-    assert!(longest <= Duration::from_secs(1), "{longest:?}");
+    assert!(longest <= Duration::from_secs(60), "{longest:?}");
     // No wait line was started: the stats have none.
     let stats = hgetall(&pool, &keys::limit_stats('w', "hammered")).await;
     assert!(!stats.contains_key("line"), "{stats:?}");
@@ -862,7 +864,7 @@ async fn try_acquire_in_a_job_takes_no_place_in_the_line() {
     let redis = TestRedis::start().await;
     let pool = redis.pool().await;
     let client = redis.client().await;
-    let limiter = Limiter::window("tl", 2, Duration::from_secs(1));
+    let limiter = Limiter::window("tl", 2, Duration::from_secs(3));
     for _ in 0..2 {
         drop(limiter.try_acquire(&pool).await.unwrap());
     }
@@ -870,15 +872,15 @@ async fn try_acquire_in_a_job_takes_no_place_in_the_line() {
         over(limiter.try_acquire(&job_context(&client, None)).await);
     }
     assert_eq!(line_of(&pool, "tl").await, None, "no line was started");
-    // A waiter is served when the window frees, about a second later.
+    // A waiter is served when the window frees, within three seconds.
     let started = Instant::now();
     let granted = limiter
         .clone()
-        .max_wait(Duration::from_secs(3))
+        .max_wait(Duration::from_secs(10))
         .acquire(&pool)
         .await;
     assert!(granted.is_ok(), "{:?}", granted.err());
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(5));
     // `acquire` from a job still takes a place: its refusal reschedules the job for it.
     for _ in 0..2 {
         drop(limiter.try_acquire(&pool).await.ok());

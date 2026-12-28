@@ -498,9 +498,8 @@ impl Job for Counted {
 async fn jobs_stranded_by_lost_fetch_replies_run_while_the_process_lives() {
     const JOBS: usize = 3_000;
     init_logging();
-    let redis = TestRedis::start().await;
+    let redis = stallable_redis().await;
     let pool = redis.pool().await;
-    allow_long_scripts(&pool).await;
     let engine_pool =
         RedisPool::from_config(redis.config().response_timeout(Duration::from_millis(300)))
             .await
@@ -530,14 +529,7 @@ async fn jobs_stranded_by_lost_fetch_replies_run_while_the_process_lives() {
         RedisPool::from_config(redis.config().response_timeout(Duration::from_secs(10)))
             .await
             .unwrap();
-    let mut conn = stall_pool.conn().await.unwrap();
-    let _: i64 = hench::redis_rs::cmd("EVAL")
-        .arg(BUSY_LOOP)
-        .arg(0)
-        .arg(1_500)
-        .query_async(&mut conn)
-        .await
-        .unwrap();
+    let () = cmd(&stall_pool, &stall(Duration::from_millis(1_500))).await;
     wait_for("every job to run", Duration::from_secs(30), || async {
         tally.total() >= JOBS
     })

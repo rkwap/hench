@@ -331,7 +331,8 @@ async fn out_of_memory_counts_successes_and_holds_failures() {
         })
         .await;
     assert!(refused.is_err(), "{refused:?}");
-    assert_eq!(cmd::<u64>(&pool, &redis_cmd!("DBSIZE")).await, before);
+    // Nothing written (a key may have expired meanwhile).
+    assert!(cmd::<u64>(&pool, &redis_cmd!("DBSIZE")).await <= before);
     gate.open();
     wait_status(&client, &committed.bid, "the successes", |status| {
         status.pending == 1

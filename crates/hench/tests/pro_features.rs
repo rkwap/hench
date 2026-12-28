@@ -685,11 +685,14 @@ async fn x7_skipped_members_release_their_locks() {
 async fn x8_jobs_parked_by_a_throttle_keep_their_locks() {
     let redis = TestRedis::start().await;
     let pool = redis.pool().await;
-    let slot = hold_slot(&pool, "x8").await;
+    // The hour's only unit is taken: the jobs stay parked for `max_delay`.
+    let hour = Duration::from_secs(3_600);
+    let taken = Limiter::window("x8", 1, hour).acquire(&pool).await;
+    assert!(taken.is_ok());
     let w = worker(&redis, |builder| {
         builder.throttle(
             Throttle::new("x8")
-                .concurrency(1)
+                .window(1, hour)
                 .max_delay(Duration::from_secs(600)),
         )
     })
@@ -743,7 +746,6 @@ async fn x8_jobs_parked_by_a_throttle_keep_their_locks() {
         "{replaced:?}"
     );
     w.launcher.stop().await.unwrap();
-    drop(slot);
     assert_eq!(w.shared.runs.len(), 0);
     assert_feature_keys_expire(&redis).await;
 }

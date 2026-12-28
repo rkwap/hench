@@ -292,11 +292,9 @@ The owner deferred it to 0.2 when releasing 0.1.0; the README's roadmap and `CHA
 - [x] Chaos / end-to-end / property tests: payload/args/backtrace, retry-delay-bound and weighted-order proptests; Redis restart/outage/read-only replica tests; e2e (5 000 jobs × both fetch strategies, several processes, retries); chaos (crashed process recovery, crash mid-stream, Redis restart and outage mid-run, shutdown with Redis down, network partition, out of memory); cross-lane (the API against live workers, macro jobs on real workers); the multi-process soak and chaos harness (`examples/soak`, `ci/soak.sh`, DESIGN §10)
 - [x] Portability: the whole suite passes on macOS against Valkey 9.0.1 (which Homebrew installs
   as `redis-server`) with Homebrew's Rust. Fixed for it: the lost-reply tests (`chaos`,
-  `periodic`, `scheduled`) stalled Redis with a script looping on `TIME`, which Valkey keeps
-  still inside a script, so the stall lasted until the 5 s busy threshold and other clients got
-  `BUSY` replies: their shared `BUSY_LOOP` (`tests/support`) also ends on the server's CPU time
-  (`os.clock`, Redis 7 and Valkey), and they raise the busy threshold (`lua-time-limit`), so
-  that a stall a loaded machine slows down still holds the commands sent meanwhile. The periodic
+  `periodic`, `scheduled`) stalled Redis with a script looping on `TIME`, which Valkey and Redis
+  7.2 keep still inside a script, so the stall lasted until the 5 s busy threshold and other
+  clients got `BUSY` replies: they now stall it with `DEBUG SLEEP` (`tests/support`). The periodic
   one stalls its second tick: its first loads `FIRE`'s script, without which the late `FIRE`
   failed (`NOSCRIPT`) and the test passed only through the poller's next attempt, when that one
   came after the stall (now it checks the late `FIRE` itself). The dashboard tests expect the
