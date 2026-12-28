@@ -344,10 +344,24 @@
     var labels = [];
     var axisLabels = [];
     var values = { processed: [], failed: [] };
-    // The counters of the refresh before; none after a pause (a hidden tab, failing refreshes):
-    // the jobs of all that time are not those of one refresh.
+    // The counters of the refresh before, and the count of suspensions when it was sent; none
+    // after a pause (a hidden or suspended tab, failing refreshes): the jobs of all that time are
+    // not those of one refresh.
     var previous = null;
+    var previousSuspensions = 0;
     var timer = null;
+
+    // All a page sees of being suspended (a closed laptop, a frozen tab) is a gap between ticks.
+    var suspensions = 0;
+    var ticked = Date.now();
+    function tick() {
+      var now = Date.now();
+      if (now - ticked > 5000) {
+        suspensions += 1;
+      }
+      ticked = now;
+    }
+    window.setInterval(tick, 1000);
 
     var control = document.getElementById("interval-control");
     var slider = document.getElementById("poll-interval");
@@ -387,6 +401,7 @@
         schedule();
         return;
       }
+      var suspensionsBefore = suspensions;
       window
         .fetch(url, { credentials: "same-origin", headers: { Accept: "application/json" } })
         .then(function (response) {
@@ -398,6 +413,10 @@
         .then(function (data) {
           figure.classList.remove("is-stale");
           var stats = data.hench || {};
+          tick();
+          if (suspensions !== previousSuspensions) {
+            previous = null;
+          }
           var clock = String(data.server_utc_time || "").replace(/\s*UTC$/, "");
           if (previous) {
             var done = Math.max(0, (stats.processed || 0) - (previous.processed || 0));
@@ -425,6 +444,7 @@
             }
           }
           previous = stats;
+          previousSuspensions = suspensionsBefore;
           Object.keys(stats).forEach(function (key) {
             var cells = document.querySelectorAll('[data-total="' + key + '"]');
             for (var i = 0; i < cells.length; i++) {

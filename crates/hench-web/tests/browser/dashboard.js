@@ -1,21 +1,26 @@
 // The dashboard's refresh slider shows the interval the live chart polls at, over the whole
 // range the server accepts (web-functional-7), and routine polls are not announced to screen
 // readers: only a failing refresh is, once (web-functional-10). A refresh leaves the keyboard
-// focus on the chart, at the point being explored. After a pause (a hidden tab, a failing
-// refresh) the chart goes on from the counters it finds, without one huge point.
+// focus on the chart, at the point being explored. After a pause (a hidden or suspended tab, a
+// failing refresh) the chart goes on from the counters it finds, without one huge point.
 // Usage: node dashboard.js <dashboard URL with a 1 s poll interval> <with 60 s>
 const { chromium } = require('playwright');
 const { check, done, eventually } = require('./support');
 
 // Answers the page's polls of /stats with the counters of `stats` (which a test changes), and
 // polls on demand: the page's clock is paused, so that it polls once as it loads, then once per
-// `refresh()`.
+// `refresh()`, whose answer, read at once, only comes after `meanwhile()`. `suspend(ms)` jumps
+// that clock forward, as waking up does.
 async function controlled(browser, base) {
   const page = await browser.newPage();
   const stats = { processed: 100, failed: 0 };
-  await page.route('**/stats', (route) => route.fulfill({
-    json: { hench: stats, redis: {}, server_utc_time: '12:00:00 UTC', server_time: '2026-01-01T12:00:00Z' },
-  }));
+  let answered = Promise.resolve();
+  await page.route('**/stats', async (route) => {
+    const hench = { ...stats };
+    const server_time = await page.evaluate(() => new Date().toISOString());
+    await answered;
+    await route.fulfill({ json: { hench, redis: {}, server_utc_time: '12:00:00 UTC', server_time } });
+  });
   await page.clock.install({ time: new Date('2026-01-01T12:00:00Z') });
   await page.clock.pauseAt(new Date('2026-01-01T12:00:01Z'));
   await page.goto(base);
@@ -23,12 +28,19 @@ async function controlled(browser, base) {
     const total = stats.processed.toLocaleString('en');
     check(await eventually(page, `document.querySelector('[data-total="processed"]').textContent === '${total}'`), `the page shows ${total} processed`);
   };
-  const refresh = async () => {
+  const refresh = async (meanwhile = async () => {}) => {
+    let answer;
+    answered = new Promise((resolve) => { answer = resolve; });
+    const asked = page.waitForRequest('**/stats');
     await page.clock.runFor(1_000);
+    await asked;
+    await meanwhile();
+    answer();
     await shown();
   };
+  const suspend = (ms) => page.clock.fastForward(ms);
   await shown();
-  return { page, stats, shown, refresh };
+  return { page, stats, shown, refresh, suspend };
 }
 
 (async () => {
@@ -122,9 +134,10 @@ async function controlled(browser, base) {
       await page.close();
     }
 
-    // Jobs that ran while the tab was hidden, then while the refresh failed.
+    // Jobs that ran while the tab was hidden, then while the refresh failed, then while the
+    // browser was suspended.
     {
-      const { page, stats, shown, refresh } = await controlled(browser, fast);
+      const { page, stats, shown, refresh, suspend } = await controlled(browser, fast);
       const latest = () => page.evaluate(() => document.getElementById('live-status').textContent);
       stats.processed = 102;
       await refresh();
@@ -159,6 +172,49 @@ async function controlled(browser, base) {
       stats.processed = 90_001;
       await refresh();
       check((await latest()).includes(' 1 processed'), `the chart goes on after the outage (${await latest()})`);
+
+      stats.processed = 95_000;
+      await suspend(3_600_000);
+      await shown();
+      check((await latest()).includes(' 1 processed'), `nor are the jobs of a suspended hour (${await latest()})`);
+      stats.processed = 95_003;
+      await refresh();
+      check((await latest()).includes(' 3 processed'), `the chart goes on after waking up (${await latest()})`);
+
+      // Suspended while it waited for an answer, which has the counters of before.
+      stats.processed = 95_005;
+      await refresh(() => suspend(3_600_000));
+      stats.processed = 99_000;
+      await refresh();
+      check((await latest()).includes(' 3 processed'), `nor those of an hour that began during a refresh (${await latest()})`);
+      stats.processed = 99_006;
+      await refresh();
+      check((await latest()).includes(' 6 processed'), `the chart goes on after that too (${await latest()})`);
+
+      for (const processed of [99_013, 99_021]) {
+        stats.processed = processed;
+        await refresh(() => page.clock.runFor(20_000));
+      }
+      check((await latest()).includes(' 8 processed'), `slow answers are no pause (${await latest()})`);
+      stats.processed = 99_030;
+      await suspend(3_000);
+      await shown();
+      check((await latest()).includes(' 9 processed'), `nor is a late refresh (${await latest()})`);
+      await page.close();
+    }
+
+    // A shorter interval chosen well after a refresh.
+    {
+      const { page, stats, refresh } = await controlled(browser, slow);
+      await page.clock.runFor(40_000);
+      await page.$eval('#poll-interval', (input) => {
+        input.value = '1';
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      stats.processed = 500;
+      await refresh();
+      const latest = await page.evaluate(() => document.getElementById('live-status').textContent);
+      check(latest.includes(' 400 processed'), `the jobs since the refresh before are shown (${latest})`);
       await page.close();
     }
   } finally {

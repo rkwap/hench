@@ -143,8 +143,8 @@ Fixes from a review of the whole repository. The data in Redis stays compatible 
     behind a proxy that rewrites `Host`; pages past the end of a batch's lists show the last
     one.
   - Live refreshes keep selected text and scrolled tables. The live chart keeps the keyboard
-    focus, counts whole jobs and leaves out the time it was hidden; metrics classes keep their
-    colors.
+    focus, counts whole jobs and leaves out the time it was hidden or suspended; metrics classes
+    keep their colors.
   - Limit names and batch ids stay whole on phones, custom tabs may have a query, and notices
     name what they are about; several accessibility fixes.
 - **The `hench` command and the JSON API**
