@@ -23,7 +23,8 @@ change a decision here, update this file in the same commit.
 - **Quality bar.** No `unwrap()`/`expect()` in library code paths that can fail at
   runtime (allowed in tests and for truly impossible states with a comment). All public
   items documented. `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`
-  and `cargo test --workspace` must pass before every commit. MSRV 1.88, edition 2024.
+  and `cargo test --workspace` must pass before every commit. MSRV 1.88 (`hench-loco`: 1.94,
+  Loco's), edition 2024.
 - **Logging** uses `tracing`. Never `println!` in library code.
 
 ## 1. Workspace
@@ -34,6 +35,7 @@ change a decision here, update this file in the same commit.
 | `crates/hench-macros` | `#[hench::job]` attribute macro (re-exported as `hench::job`). |
 | `crates/hench-web` | Dashboard as an axum `Router` (askama templates, embedded assets). |
 | `crates/hench-server` | `hench` binary: standalone dashboard + JSON API + CLI utilities. |
+| `crates/hench-loco` | Adapter for the Loco framework: hench as a Loco application's background queue (§9 "Loco adapter"). |
 
 Every crate ships the MIT `LICENSE` and a README; docs.rs documents `hench` with every feature
 (`package.metadata.docs.rs`, `doc_cfg` marks what each item needs). Public types that are likely
@@ -54,12 +56,12 @@ a `redis-server` declare `required-features = ["test-util"]`: in the workspace t
 dev-dependency enables it; from the published crate, `cargo test --features test-util`. The
 checks of the repository itself (`tests/spec_parity.rs`, which reads the macro crate's sources,
 and `tests/readme.rs`) are left out of the package, and `ci/check-package.sh` builds every
-target of the packaged `hench`, `hench-web` and `hench-server` from their `.crate` files and
-runs the doc tests of the README and of the guide from the packaged `hench-server` (a step of
-the release gate, `docs/RELEASING.md`). `crates/hench-server/README.md` is a symbolic link to
-the repository's README, and `crates/hench-server/guide` one to `docs/guide`, which the package
-carries as files, so `ReadmeDoctests` and `guide_doctests` include them in the repository and
-in the package alike.
+target of the packaged `hench`, `hench-web`, `hench-server` and `hench-loco` from their `.crate`
+files and runs the doc tests of the README and of the guide from the packaged `hench-server`, and
+those of `hench-loco`'s own README from its package (a step of the release gate,
+`docs/RELEASING.md`). `crates/hench-server/README.md` is a symbolic link to the repository's
+README, and `crates/hench-server/guide` one to `docs/guide`, which the package carries as files,
+so `ReadmeDoctests` and `guide_doctests` include them in the repository and in the package alike.
 The README is an overview (crates.io shows it, so its links are absolute and pinned to the
 release's tag); the guide (`docs/guide`, a page per topic) holds the details, and
 `tests/readme.rs` checks that every page with an example is a doc test and that the documents'
@@ -1681,6 +1683,28 @@ and the message), so a `retry: false` batch member's failure summary names its e
   control characters in the class or the queue are refused, as by `POST /jobs` (`hench periodic
   add` too).
 - The binary links the `tls` feature by default (`rediss://`).
+
+### Loco adapter (`hench-loco`)
+
+hench as the background queue of an application built with [Loco](https://loco.rs). The crate's
+README, which is also its rustdoc, is the contract: the setup, what Loco's commands do, how its
+`QueueProvider` maps onto hench, and the known limits. The decisions behind it:
+
+- **One configuration.** `install` replaces the provider Loco builds for a `kind: Redis` queue
+  with `HenchProvider`, made from the same settings (`uri`, `num_workers`, `queues`), so Loco's
+  workers and commands reach hench unchanged. It never connects: a web process boots while Redis
+  is down.
+- **Two kinds of jobs** share the queues. A `#[hench::job]` keeps its argument list; a Loco
+  worker (`LocoJob`, an `ErasedJob` around Loco's handler) takes its arguments as the job's one
+  argument.
+- **The context is held weakly** (`AppRef`). hench lives in the application's shared store: a
+  strong copy would keep the two, and the database pool, alive for good.
+- **A stop from the dashboard ends the process.** Loco would go on without workers, so the
+  provider sends its own process SIGTERM (the only `unsafe` code of the libraries).
+- **Loco 1.2 is the minimum**, so the methods Loco 1.3 added to `QueueProvider`
+  (`set_retry_policy`, `enqueue_unique`) keep their defaults, which refuse: a crate can't
+  implement them for one version and compile with the other. `Cargo.lock` holds the latest Loco,
+  which the suite runs on, and CI checks the crate with Loco 1.2.
 
 ### The pro features in the dashboard, the server and the metrics
 

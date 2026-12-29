@@ -18,6 +18,10 @@ ignore = [
     # `DateTime` is in hench's public API (the API's dates and the metrics), so replacing it is a
     # breaking change. Drop this with that change.
     { id = "RUSTSEC-2026-0543", reason = "in the public API: replaced in a breaking release only" },
+    # unsafe-libyaml is unmaintained (no patched version): Loco reads its YAML files with it (the
+    # configuration, fixtures, job dumps), so every Loco application has it. No other crate of the
+    # workspace uses it, and hench-loco parses no YAML itself. Drop this once Loco moves off it.
+    { id = "RUSTSEC-2024-0449", reason = "required by Loco, which hench-loco adapts hench to" },
 ]
 
 [licenses]
@@ -33,6 +37,13 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
+# Dependencies of Loco, which hench-loco adapts hench to: every Loco application has them.
+exceptions = [
+    { crate = "colored", allow = ["MPL-2.0"] },
+    { crate = "cruet", allow = ["BSD-2-Clause"] },
+    { crate = "notify", allow = ["CC0-1.0"] },
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+]
 
 [bans]
 multiple-versions = "warn"

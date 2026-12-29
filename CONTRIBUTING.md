@@ -35,8 +35,8 @@ rules.
 
 You need:
 
-- **Rust**: the latest stable release. Hench supports Rust 1.88 and newer, so avoid language
-  and library features newer than that.
+- **Rust**: the latest stable release. Hench supports Rust 1.88 and newer (`hench-loco`: 1.94,
+  as Loco does), so avoid language and library features newer than that.
 - **`redis-server`** (Redis 6.2 or newer, or Valkey) on your `PATH`, or its path in
   `HENCH_REDIS_SERVER`. The tests start a private server for each test on a temporary socket
   and never touch a Redis you are running.

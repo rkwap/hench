@@ -188,7 +188,7 @@ Redis is the bottleneck, it costs Redis two commands per job against one.
   every deviation from Sidekiq).
 - **[Benchmarks][benchmarks]**, the **[roadmap][roadmap]** and the **[changelog][changelog]**.
 
-The workspace has four crates:
+The workspace has five crates:
 
 | Crate | What it is |
 |---|---|
@@ -196,10 +196,11 @@ The workspace has four crates:
 | [`hench-macros`][dir-hench-macros] | The `#[hench::job]` attribute (re-exported by `hench`). |
 | [`hench-web`][dir-hench-web] | The dashboard, as an `axum::Router`. |
 | [`hench-server`][dir-hench-server] | The `hench` binary: standalone dashboard, JSON API and CLI. |
+| [`hench-loco`][dir-hench-loco] | The adapter for the [Loco] framework: hench as an application's background queue. |
 
 ## Minimum supported Rust version
 
-Rust 1.88, edition 2024.
+Rust 1.88, edition 2024. `hench-loco` needs Rust 1.94, as Loco does.
 
 ## Contributing
 
@@ -222,6 +223,7 @@ problems and test scenarios shaped the unique, periodic, batch and rate limiting
 is not affiliated with or endorsed by Contributed Systems or by any of these projects.
 
 [tokio]: https://tokio.rs
+[Loco]: https://loco.rs
 [Sidekiq]: https://github.com/sidekiq/sidekiq
 [rusty-sidekiq]: https://github.com/film42/sidekiq-rs
 [Faktory]: https://github.com/contribsys/faktory
@@ -262,3 +264,4 @@ is not affiliated with or endorsed by Contributed Systems or by any of these pro
 [dir-hench-macros]: https://github.com/rkwap/hench/tree/v0.1.1/crates/hench-macros
 [dir-hench-web]: https://github.com/rkwap/hench/tree/v0.1.1/crates/hench-web
 [dir-hench-server]: https://github.com/rkwap/hench/tree/v0.1.1/crates/hench-server
+[dir-hench-loco]: https://github.com/rkwap/hench/tree/v0.1.1/crates/hench-loco

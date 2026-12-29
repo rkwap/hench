@@ -5,15 +5,15 @@ Every notable change to Hench is listed here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor release
 (0.x.0) may change the public API, a patch release (0.x.y) does not.
 
-The four crates (`hench`, `hench-macros`, `hench-web` and `hench-server`) share one version and
-are released together; `hench` requires the `hench-macros` of its own release. For
+The five crates (`hench`, `hench-macros`, `hench-web`, `hench-server` and `hench-loco`) share one
+version and are released together; `hench` requires the `hench-macros` of its own release. For
 `hench-server` these rules cover the `hench` command (its command line and its JSON API), not
 its library, which exists for that binary.
 
 ## [Unreleased]
 
-Fixes from a review of the whole repository. The data in Redis stays compatible with 0.1.0 and
-0.1.1: workers of these versions can run beside new ones.
+A new crate for Loco applications, and fixes from a review of the whole repository. The data in
+Redis stays compatible with 0.1.0 and 0.1.1: workers of these versions can run beside new ones.
 
 ### Security
 
@@ -26,6 +26,12 @@ Fixes from a review of the whole repository. The data in Redis stays compatible 
 
 ### Added
 
+- **`hench-loco`**, a new crate: the adapter for the [Loco](https://loco.rs) framework (Loco 1.2
+  or newer, Rust 1.94). It makes hench a Loco application's background queue: `#[hench::job]`
+  jobs reach the application's context, Loco's own workers and its mailer's queued delivery run
+  on hench, `cargo loco start --worker` runs the workers, `cargo loco jobs` manages the queues,
+  and the dashboard mounts in the application's router. Its
+  [README](crates/hench-loco/README.md) covers the setup and the known limits.
 - `hench stats --json` includes the periodic, batches, limits and locks sections in use.
 - JSON API: the `409` for a duplicate job names its holder in `duplicate_of`.
 - Dashboard: the Live switch shows when a refresh fails.

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hench", "crates/hench-macros", "crates/hench-web", "crates/hench-server", "benchmarks"]
+members = ["crates/hench", "crates/hench-macros", "crates/hench-web", "crates/hench-server", "crates/hench-loco", "benchmarks"]
 
 [workspace.package]
 version = "0.1.1"
@@ -74,6 +74,10 @@ sha2 = "0.10"
 # (the system database first, a bundled copy otherwise; never the host's local zone).
 croner = { version = "4.0.2", default-features = false, features = ["jiff"] }
 jiff = { version = "0.2.35", default-features = false, features = ["std", "tzdb-zoneinfo", "tzdb-concatenated", "tzdb-bundle-always"] }
+
+# hench-loco: the framework it adapts hench to. `worker_redis`: Loco refuses to boot with a
+# `kind: Redis` queue without it.
+loco-rs = { version = "1.2", default-features = false, features = ["worker_redis"] }
 
 tempfile = "3.20"
 proptest = "1.7"

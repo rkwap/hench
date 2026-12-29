@@ -3,8 +3,9 @@
 # its package), then builds `hench` from its `.crate` file alone, as distributions and crater
 # do: every test target and example must compile from the package with the default features,
 # with all of them and without the default ones, and the unit tests must pass. Every target of
-# the packaged `hench-web` and `hench-server` must compile too, and `hench-server`'s doc tests
-# (the examples of the README and of the guide, which it includes from its package) must pass.
+# the packaged `hench-web`, `hench-server` and `hench-loco` must compile too, and the doc tests
+# of `hench-server` (the examples of the README and of the guide) and of `hench-loco` (the
+# examples of its README), which they include from their packages, must pass.
 #
 # In the workspace, hench's self dev-dependency turns on `test-util` and the repository's other
 # files are at hand; the published crate has neither. So the tests that start a
@@ -30,13 +31,13 @@ fi
 echo "packaging the workspace (version $version)"
 (cd "$root" && cargo package --workspace --allow-dirty "$@")
 
-for crate in hench hench-macros hench-web hench-server; do
+for crate in hench hench-macros hench-web hench-server hench-loco; do
   tar -xzf "$target/package/$crate-$version.crate" -C "$work"
 done
 hench="$work/hench-$version"
 # hench-macros of the same release, not yet published: from its package too.
 patch="patch.crates-io.hench-macros.path=\"$work/hench-macros-$version\""
-# The same for every crate of the release that hench-web and hench-server depend on.
+# The same for every crate of the release that hench-web, hench-server and hench-loco depend on.
 patches=(--config "$patch"
   --config "patch.crates-io.hench.path=\"$hench\""
   --config "patch.crates-io.hench-web.path=\"$work/hench-web-$version\"")
@@ -57,11 +58,14 @@ cargo check --config "$patch" --lib --examples --no-default-features --keep-goin
 echo "running hench's unit tests from its package"
 cargo test --config "$patch" --all-features --lib "$@"
 
-for crate in hench-web hench-server; do
+for crate in hench-web hench-server hench-loco; do
   echo "building $crate's targets from its package"
   (cd "$work/$crate-$version" && cargo check "${patches[@]}" --all-targets --keep-going "$@")
 done
-# The examples of the README and of the guide are doc tests of hench-server, included from the
-# files its package carries (a path out of the package would only fail here).
-echo "running hench-server's doc tests (the README's and the guide's examples) from its package"
-(cd "$work/hench-server-$version" && cargo test "${patches[@]}" --doc "$@")
+# The examples of the README and of the guide are doc tests of hench-server, and those of
+# hench-loco's README its own, included from the files their packages carry (a path out of the
+# package would only fail here).
+for crate in hench-server hench-loco; do
+  echo "running $crate's doc tests (its documents' examples) from its package"
+  (cd "$work/$crate-$version" && cargo test "${patches[@]}" --doc "$@")
+done
