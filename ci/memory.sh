@@ -50,6 +50,11 @@ fi
 run() {
   local label="$1" count="$2" bytes="$3" job_kb="$4"
   shift 4
+  # A server already there would answer the ping below for this one, which could not start.
+  if redis-cli -p "$port" ping >/dev/null 2>&1; then
+    echo "memory: a Redis server already listens on port $port (choose another with --port)" >&2
+    exit 1
+  fi
   redis-server --port "$port" --bind 127.0.0.1 --save '' --appendonly no --dir "$work" \
     --logfile "$work/redis.log" &
   redis_pid=$!

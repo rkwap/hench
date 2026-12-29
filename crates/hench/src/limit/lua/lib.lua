@@ -4,7 +4,7 @@
 --   c  concurrency: ZSET token -> lease end (ms, Redis time)
 --   w  sliding window: LIST of grant times (ms), newest first, at most `limit` entries
 --   b  fixed bucket: HASH b = bucket index (floor(ms / interval)), n = units used in it
---   g  leaky bucket or points budget: STRING, the theoretical arrival time (ms, 3 decimals)
+--   g  leaky bucket or points budget: STRING, the time the bucket is empty (ms, 12 decimals)
 -- Its counters, signature and wait line live in limit-stats:<kind>:<id> (a HASH).
 --
 -- ARGV[1] of every script is '' (the time comes from Redis) or a fixed time in ms (tests only).
@@ -21,10 +21,27 @@ local function hl_flag(flags, letter)
   return string.find(flags or '', letter, 1, true) ~= nil
 end
 
+-- The level of a leaky bucket of `limit` units that drains in `period` ms, in whole parts: a
+-- unit is `period` parts, `limit` of which drain in a ms. Nothing is rounded (up to 2^53 parts:
+-- ten million units a week), so a burst is the whole bucket and no unit comes early. The state
+-- is the time the bucket is empty, whose decimals say which part of the last ms is left.
+local function hl_level(state, limit, now)
+  local ms, part = string.match(redis.call('GET', state) or '', '^(%d+)(%.?%d*)$')
+  if not ms then return 0 end
+  part = math.floor((tonumber('0' .. part) or 0) * limit + 0.5)
+  return math.max(0, (tonumber(ms) - now) * limit + part)
+end
+local function hl_set_level(state, limit, now, level)
+  local part = math.fmod(level, limit)
+  local empty = string.format('%.0f', now + (level - part) / limit)
+    .. string.sub(string.format('%.12f', part / limit), 2)
+  redis.call('SET', state, empty, 'PX', math.ceil(level / limit) + 1000)
+end
+
 -- Read-only check of one limit for `cost` units at `now`. Returns ok, wait (ms until the
 -- limit could grant: exact for rate kinds, 0 for concurrency, which the caller estimates; -1
 -- when `cost` can never be granted), and what the grant needs (the units used in the bucket,
--- the new arrival time of a leaky bucket, 'held' when the token already holds a live lease).
+-- the new level of a leaky bucket, 'held' when the token already holds a live lease).
 local function hl_check(kind, state, limit, period, cost, token, now)
   if kind == 'c' then
     if token ~= '' then
@@ -51,12 +68,10 @@ local function hl_check(kind, state, limit, period, cost, token, now)
     return false, (bucket + 1) * period - now, used
   elseif kind == 'g' then
     if cost > limit then return false, -1, nil end
-    local interval = period / limit
-    local tat = tonumber(redis.call('GET', state) or now) or now
-    if tat < now then tat = now end
-    local new_tat = tat + cost * interval
-    if new_tat - now <= period then return true, 0, new_tat end
-    return false, math.ceil(new_tat - period - now), new_tat
+    local level = hl_level(state, limit, now) + cost * period
+    local over = level - limit * period
+    if over <= 0 then return true, 0, level end
+    return false, math.ceil(over / limit), nil
   end
   return error('unknown limit kind ' .. tostring(kind))
 end
@@ -85,12 +100,13 @@ local function hl_grant(kind, state, limit, period, cost, token, now, extra)
     redis.call('HSET', state, 'b', bucket, 'n', extra + cost)
     h_extend_at_least(state, (bucket + 1) * period - now + 1000)
   elseif kind == 'g' then
-    redis.call('SET', state, string.format('%.3f', extra), 'PX', math.ceil(extra - now) + 1000)
+    hl_set_level(state, limit, now, extra)
   end
   return 0
 end
 
--- Bookkeeping of a use of a limit (under pcall: it never fails a call, and runs under OOM):
+-- Bookkeeping of a use of a limit (under pcall: it never fails a call, and runs under OOM; the
+-- first write, the only one of a refusal, with h_note):
 -- the counter `field`, the signature and the last use, the expiry of the stats (`ttl` ms after
 -- the last use, never shortened) and the index entry scored by that expiry. Returns the
 -- signature stored before when it differed from `sig`.
@@ -98,7 +114,7 @@ local function hl_touch(stats, index, member, sig, ttl, now, field)
   local previous = nil
   local ok, stored = pcall(redis.call, 'HGET', stats, 'p')
   if ok and type(stored) == 'string' and stored ~= sig then previous = stored end
-  pcall(redis.call, 'HINCRBY', stats, field, 1)
+  h_note(redis.call, 'HINCRBY', stats, field, 1)
   pcall(redis.call, 'HSET', stats, 'p', sig, 'last', now)
   pcall(h_extend_at_least, stats, ttl)
   pcall(redis.call, 'ZADD', index, 'GT', h_score(now + ttl), member)

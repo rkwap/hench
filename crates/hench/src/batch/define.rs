@@ -203,7 +203,9 @@ pub struct Committed<T = ()> {
     /// Child batches created by this commit.
     pub children: Vec<String>,
     /// The commit id had been applied before this call (an explicit commit id used again):
-    /// nothing was written now.
+    /// nothing was written now. Exact unless this call lost a reply and had to send the commit
+    /// again: it then takes an applied commit id for its own, so a re-run may report `false` with
+    /// `jids` that were never written (those of the first run were; nothing is pushed twice).
     pub already_applied: bool,
     /// What the definition's closure returned.
     pub value: T,
@@ -348,7 +350,8 @@ impl Batch {
     }
 
     /// Expiry of the unfinished batch after its last activity (default `batch_ttl`, 30 days;
-    /// from 1 hour to 365 days).
+    /// from 1 hour to 365 days). A member scheduled for later, or waiting for its retry, counts
+    /// as active until it runs.
     pub fn expires_in(mut self, ttl: Duration) -> Self {
         self.ttl = Some(ttl);
         self
@@ -698,7 +701,7 @@ async fn build_template(
     }
     job.bid = parent.map(str::to_owned);
     job.batch_callback = Some(BatchCallback::new(bid, event));
-    let Some(mut job) = client.prepare_push(job).await? else {
+    let Some(mut job) = client.prepare_repush(job).await? else {
         tracing::warn!(
             bid,
             event = %event,

@@ -8,6 +8,7 @@ use std::time::Duration;
 use clap::Parser;
 use hench::api::Api;
 use hench::limit::ThrottleOption;
+use hench::redis_rs;
 use hench::test_util::TestRedis;
 use hench::unique::{OnConflict, UniqueUntil};
 use hench_server::cli::{Cli, Command, Section};
@@ -203,6 +204,77 @@ async fn enqueue_reports_duplicates_without_failing() {
 }
 
 #[tokio::test]
+async fn ids_from_redis_cannot_send_escape_sequences_to_the_terminal() {
+    // A job id is whatever the pushing code chose; digests and batch ids are read back from
+    // their indexes.
+    const EVIL: &str = "evil\u{1b}[2J\u{1b}]0;pwned\u{7}";
+    const SPELLED: &str = "evil\\u{1b}[2J\\u{1b}]0;pwned\\u{7}";
+    let redis = TestRedis::start().await;
+    let url = redis.url();
+    let api = Api::new(redis.pool().await);
+    let mut holder = hench::JobPayload::new("sync", vec![]);
+    holder.jid = EVIL.to_owned();
+    holder.unique = Some(hench::Unique::new(Duration::from_secs(600)).into());
+    api.client().push(holder).await.unwrap();
+    let digest = hench::unique::digest("sync", Some("default"), &json!([])).unwrap();
+    let mut conn = api.redis().conn().await.unwrap();
+    let expiry = hench::now_secs_f64() + 600.0;
+    for index in [hench::keys::UNIQUE_LOCKS, hench::keys::BATCHES] {
+        let _: i64 = redis_rs::cmd("ZADD")
+            .arg(index)
+            .arg(expiry)
+            .arg(EVIL)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+    }
+    let _: i64 = redis_rs::cmd("COPY")
+        .arg(hench::keys::unique_lock(&digest))
+        .arg(hench::keys::unique_lock(EVIL))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let _: i64 = redis_rs::cmd("HSET")
+        .arg(hench::keys::batch(EVIL))
+        .arg(&["v", "1", "created_at", "1700000000"])
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+
+    let enqueue = [
+        "enqueue",
+        "sync",
+        "--queue",
+        "default",
+        "--unique-for",
+        "1m",
+    ];
+    for args in [&enqueue[..], &["locks"], &["batches", "--state", "all"]] {
+        let mut argv = vec!["--redis-url", url.as_str()];
+        argv.extend_from_slice(args);
+        let mut out = Vec::new();
+        hench_server::run(parse(&argv).unwrap(), &mut out)
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(SPELLED), "{args:?}: {text:?}");
+        assert!(!text.contains('\u{1b}'), "{args:?}: {text:?}");
+    }
+    // The binary's error messages too.
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_hench"))
+        .args(enqueue)
+        .args(["--on-conflict", "error"])
+        .env("HENCH_REDIS_URL", &url)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(SPELLED), "{stderr:?}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+}
+
+#[tokio::test]
 async fn unique_and_throttle_flags_push_the_job() {
     let redis = TestRedis::start().await;
     let url = redis.url();
@@ -280,17 +352,26 @@ async fn stats_all_prints_every_feature_in_use() {
     let pool = redis.pool().await;
     let client = Client::new(pool.clone());
     let api = Api::new(pool.clone());
-    let stats_all = || async {
+    let stats = async |args: &[&str]| {
+        let argv = [&["--redis-url", &url, "stats"], args].concat();
         let mut out = Vec::new();
-        hench_server::run(parse(&["--redis-url", &url, "stats"]).unwrap(), &mut out)
+        hench_server::run(parse(&argv).unwrap(), &mut out)
             .await
             .unwrap();
         String::from_utf8(out).unwrap()
     };
+    let json = async |args: &[&str]| -> serde_json::Value {
+        serde_json::from_str(&stats(args).await).unwrap()
+    };
+    const FEATURES: [&str; 4] = ["periodic", "batches", "limits", "locks"];
     // Nothing in use: no feature section.
-    let text = stats_all().await;
+    let text = stats(&[]).await;
     for section in ["---- Periodic", "Batches:", "Limits:", "---- Locks"] {
         assert!(!text.contains(section), "{section} in {text}");
+    }
+    let all = json(&["--json"]).await;
+    for feature in FEATURES {
+        assert!(all.get(feature).is_none(), "{feature} in {all}");
     }
     // A lock, a schedule, a batch and a limiter in use.
     let mut job = JobPayload::new("Sync", vec![json!(1)]);
@@ -311,8 +392,15 @@ async fn stats_all_prints_every_feature_in_use() {
         .acquire(&pool)
         .await
         .unwrap();
-    let text = stats_all().await;
+    let text = stats(&[]).await;
     for section in ["---- Periodic", "Batches:", "Limits:", "---- Locks"] {
         assert!(text.contains(section), "{section} not in {text}");
+    }
+    // The JSON holds the same sections, each as its own command prints it.
+    let all = json(&["--json"]).await;
+    assert!(all["overview"].is_object(), "{all}");
+    for feature in FEATURES {
+        assert!(all[feature].is_object(), "{feature} not in {all}");
+        assert_eq!(all[feature], json(&[feature, "--json"]).await, "{feature}");
     }
 }

@@ -8,10 +8,10 @@ password, a Redis URL with a password) through the environment: command-line arg
 visible to every user of the machine (`ps`).
 
 ```sh
-# The dashboard on port 7420, with Basic authentication and the JSON API; the password is
-# read from HENCH_WEB_PASSWORD.
-export HENCH_WEB_PASSWORD='a long random password'
-hench web --bind 0.0.0.0:7420 --username admin --api
+# The dashboard on port 7420, with Basic authentication (the user name and the password are
+# read from the environment) and the JSON API.
+export HENCH_WEB_USERNAME=admin HENCH_WEB_PASSWORD='a long random password'
+hench web --bind 0.0.0.0:7420 --api
 # Read-only, under /jobs, behind a proxy that forwards its own host name.
 hench web --read-only --prefix /jobs --allowed-host jobs.example.com
 
@@ -38,6 +38,12 @@ hench limits                # the limiters and throttles: show, reset, clear-lin
 hench locks                 # the locks of unique jobs: show, release, release-all
 ```
 
+`hench web` also reads its options from the environment: `HENCH_WEB_BIND`,
+`HENCH_WEB_USERNAME`, `HENCH_WEB_PASSWORD`, `HENCH_WEB_PREFIX`, `HENCH_WEB_ALLOWED_HOSTS`,
+`HENCH_WEB_MAX_CONNECTIONS`, and the switches `HENCH_WEB_READ_ONLY` and `HENCH_WEB_API`, which
+take `true`, `1`, `yes` or `on`, and `false`, `0`, `no`, `off` or an empty value (any other word
+is an error).
+
 With `--api`, `GET <prefix>/api/v1/stats`, `/queues` and `/processes` return JSON and
 `POST <prefix>/api/v1/jobs` enqueues `{"class": "...", "args": [...], "queue": "...", "in":
 60}`. Each process of `/processes` (and of `hench processes --json`) lists the names of the
@@ -47,9 +53,10 @@ concurrency, mode and queue weights (`{"default": {"concurrency": 5, "mode": "we
 prefix (`/periodic`, `/batches`, `/limits`, `/locks`, described in their pages); a
 read-only server refuses every change. Requests are read strictly (an unknown field, in the
 body or in `unique`, or an unknown
-`unique.until` is a `422`), and every error is JSON, `{"error": "..."}`, unknown routes (`404`)
-and methods (`405`) included. `GET /healthz` answers `ok` while Redis does (`503` within a
-second otherwise). The
+`unique.until` is a `422`), and every error is JSON, `{"error": "..."}`, missing credentials
+(`401`), unknown routes (`404`) and methods (`405`) included; only the `403` for a host name the
+server does not answer for (below) is plain text. `GET /healthz` answers `ok` while Redis does
+(`503` within a second otherwise). The
 server refuses to expose the API on a public address without credentials. Without
 credentials it also answers only requests addressed to `localhost` or an IP address: a web
 page on another site could otherwise point its own host name at your machine (DNS rebinding)
@@ -58,6 +65,10 @@ and drive a dashboard listening on `127.0.0.1`. Name the hosts a proxy forwards 
 subdomains, `*` every name). Like `hench enqueue`, the JSON API pushes jobs by class name
 without knowing their job types: a job without `"queue"` goes to `default`, and one without
 `"throttle"` (and `"throttle_key"`) runs unthrottled, whatever its job type declares.
+
+Killing jobs from this dashboard adds them to the dead set without trimming it: the server does
+not know your workers' `dead_max_jobs` and `dead_timeout`, so the workers do it, the next time
+one of their jobs dies.
 
 Slow or idle clients cannot hold the server: a request head must arrive within 10 seconds (an
 idle connection is closed after as long), a body within 30 seconds, and a response the client

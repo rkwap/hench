@@ -13,6 +13,7 @@ use batch_support::*;
 use hench::api::Api;
 use hench::batch::{BatchEvent, BatchState, Workflow};
 use hench::iterable::{Enumerator, IterableJob, Iteration};
+use hench::limit::Interval;
 use hench::prelude::*;
 use hench::test_util::TestRedis;
 use hench::{FetchStrategy, ServerMiddleware, ServerNext, keys};
@@ -331,6 +332,39 @@ async fn interrupted_iterable_members_are_not_outcomes() {
     let status = status_of(&client, &committed.bid).await;
     assert_eq!(status.state(), BatchState::Succeeded);
     assert_eq!(counts(&status), (0, 0, 0, 0));
+    launcher.stop().await.unwrap();
+}
+
+/// An interrupted member that client middleware stops from being pushed back is dropped: its
+/// batch counts it dead, instead of waiting for it until it expires.
+#[tokio::test]
+async fn an_interrupted_member_not_pushed_back_is_dead() {
+    let redis = TestRedis::start().await;
+    let log = Arc::new(Log::default());
+    let (hench, launcher) = worker(&redis, &log, |builder| {
+        builder.client_middleware(Once::default())
+    })
+    .await;
+    let client = hench.client().clone();
+    let committed = Batch::new(&client)
+        .on_complete::<Callback>(named("done"))
+        .on_death::<Callback>(named("done"))
+        .jobs(|jobs| async move {
+            Work::perform_async(&jobs, work("dropped", "interrupted")).await?;
+            Ok::<_, hench::Error>(())
+        })
+        .await
+        .unwrap();
+    settled_count(&log, "done:complete", 1).await;
+    settled_count(&log, "done:death", 1).await;
+    assert_eq!(log.count("dropped"), 1);
+    let failures = batches(&client)
+        .failures(&committed.bid, 1, 10)
+        .await
+        .unwrap();
+    assert_eq!(failures.items.len(), 1);
+    let error = failures.items[0].error.as_deref().unwrap_or_default();
+    assert!(error.contains("client middleware"), "{error}");
     launcher.stop().await.unwrap();
 }
 
@@ -768,6 +802,117 @@ async fn workflows_run_their_stages_in_order() {
     settled_count(&log, "wf2:success", 1).await;
     assert_eq!(log.count("y"), 1);
     launcher.stop().await.unwrap();
+}
+
+/// The expiry and the linger set on a workflow are those of each stage's batch too, whether the
+/// start or a worker defined it. With the client's defaults instead, a shorter expiry had no
+/// effect (a parent lives as long as its children), and a stage's batch expired before a longer
+/// one, so that its last jobs no longer continued the workflow.
+#[tokio::test]
+async fn a_workflows_expiry_and_linger_are_those_of_its_stages() {
+    let redis = TestRedis::start().await;
+    let log = Arc::new(Log::default());
+    let (hench, launcher) = worker(&redis, &log, |builder| builder).await;
+    let client = hench.client().clone();
+    let pool = hench.redis().clone();
+    let (ttl, linger) = (Duration::from_secs(7_200), Duration::from_secs(600));
+    let started = Workflow::new(&client)
+        .expires_in(ttl)
+        .linger(linger)
+        .stage(|s| s.job::<Work>(work("a", "ok")))
+        .stage(|s| s.job::<Work>(work("b", "ok")))
+        .stage(|s| s.job_with::<Work>(Work::set().queue("parked"), work("c", "ok")))
+        .start()
+        .await
+        .unwrap();
+    wait_status(&client, &started.bid, "last stage", |s| s.children == 3).await;
+    let stages = smembers(&pool, &keys::batch_kids(&started.bid)).await;
+    assert_eq!(stages.len(), 3);
+    for bid in &stages {
+        let stage = status_of(&client, bid).await;
+        assert_eq!((stage.ttl, stage.linger), (ttl, linger), "{stage:?}");
+    }
+    let left = pttl(&pool, &keys::batch(&started.bid)).await;
+    assert!(
+        left <= 7_200_000,
+        "the workflow expires as asked: {left} ms"
+    );
+    launcher.stop().await.unwrap();
+}
+
+/// The jobs of a workflow are what its start made them, whoever starts their stage: the default
+/// job options of its client, then of the workers, neither make unique or throttled a job that
+/// opted out, nor give a unique job a conflict strategy that no batch accepts.
+#[tokio::test]
+async fn a_workflow_keeps_the_options_of_its_jobs() {
+    let redis = TestRedis::start().await;
+    let log = Arc::new(Log::default());
+    let defaults = || {
+        let options = JobOptions::new().unique_for(Duration::from_secs(60));
+        options.throttle("once").retry(false)
+    };
+    let (_hench, launcher) = worker(&redis, &log, |builder| {
+        builder
+            .throttle(Throttle::new("once").bucket(1, Interval::Day))
+            .default_job_options(defaults().on_conflict(OnConflict::Replace))
+    })
+    .await;
+    let client = redis.client().await.with_default_job_options(defaults());
+    let twice = |s: hench::batch::Stage, tag: &'static str| {
+        let job = || Work::set().not_unique().no_throttle();
+        s.job_with(job(), work(tag, "ok"))
+            .job_with(job(), work(tag, "ok"))
+    };
+    let started = Workflow::new(&client)
+        .stage(|s| twice(s, "a"))
+        // The one job unique and throttled.
+        .stage(|s| twice(s, "b").job::<Work>(work("defaults", "ok")))
+        .stage(|s| twice(s, "c"))
+        .on(
+            BatchEvent::Success,
+            Callback::set().no_throttle(),
+            named("wf"),
+        )
+        .start()
+        .await
+        .unwrap();
+    settled_count(&log, "wf:success", 1).await;
+    for (tag, count) in [("a", 2), ("b", 2), ("defaults", 1), ("c", 2)] {
+        assert_eq!(log.count(tag), count, "{tag}: {:?}", log.entries());
+    }
+    assert_eq!(status_of(&client, &started.bid).await.children, 3);
+    launcher.stop().await.unwrap();
+}
+
+/// The internal job between two stages is not the application's: the default job options and the
+/// worker's `max_retries` do not take its retries away, park it or drop it.
+#[tokio::test]
+async fn the_step_between_two_stages_takes_no_default_options() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let defaults = JobOptions::new().retry(false).retry_for(Duration::ZERO);
+    let defaults = defaults.dead(false).throttle("api").tags(["app"]);
+    let client = redis.client().await.with_default_job_options(defaults);
+    let queued = || Work::set().queue("first");
+    let started = Workflow::new(&client)
+        .stage(|s| s.job_with::<Work>(queued(), work("a", "ok")))
+        .stage(|s| s.job::<Work>(work("b", "ok")))
+        .start()
+        .await
+        .unwrap();
+    let stages = smembers(&pool, &keys::batch_kids(&started.bid)).await;
+    let stage = hgetall(&pool, &keys::batch(&stages[0])).await;
+    let callbacks: serde_json::Value = serde_json::from_str(&stage["cb_success"]).unwrap();
+    let mut next: serde_json::Value =
+        serde_json::from_str(callbacks[0]["j"].as_str().unwrap()).unwrap();
+    for varying in ["jid", "bid", "created_at", "batch_callback"] {
+        next.as_object_mut().unwrap().remove(varying);
+    }
+    assert_eq!(
+        next,
+        json!({"class": "hench::WorkflowNext", "args": [started.bid, 2], "queue": "first",
+               "retry": 25})
+    );
 }
 
 /// E14: a duplicate execution of `hench::WorkflowNext` (the same job run twice) adds nothing.

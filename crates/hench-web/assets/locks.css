@@ -22,6 +22,11 @@
   line-height: 1.6;
 }
 
+/* In a sentence, a link must not differ by its color alone. */
+.lock-holder a {
+  text-decoration: underline;
+}
+
 .lock-release-help {
   flex-basis: 100%;
   font-size: 0.85rem;

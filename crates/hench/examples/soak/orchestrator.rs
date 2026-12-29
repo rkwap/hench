@@ -1188,6 +1188,18 @@ async fn dead_members(ctx: &Ctx, port: u16) -> Option<Vec<String>> {
 // The scenario
 
 pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
+    // A server already there would answer for the one started below, which could not start: the
+    // scenario would push its jobs to that server and shut it down at the end.
+    if tokio::net::TcpStream::connect(("127.0.0.1", opts.port))
+        .await
+        .is_ok()
+    {
+        anyhow::bail!(
+            "something already listens on port {} (choose another with --port, or SOAK_PORT for \
+             ci/soak.sh)",
+            opts.port
+        );
+    }
     std::fs::create_dir_all(&opts.dir)?;
     let redis_dir = opts.dir.join("redis");
     std::fs::create_dir_all(&redis_dir)?;

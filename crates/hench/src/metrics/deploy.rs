@@ -59,16 +59,18 @@ impl Deploy {
         let floor = floor_to_minute(at.into());
         let stamp = format_stamp(floor);
         let lock = keys::deploy_lock(label);
-        let mut conn = self.redis.conn().await?;
-        // Sent once: a retried SET NX would report the lock as taken by ourselves.
-        let locked: Option<String> = ::redis::cmd("SET")
-            .arg(&lock)
+        let mut set = ::redis::cmd("SET");
+        set.arg(&lock)
             .arg(&stamp)
             .arg("NX")
             .arg("EX")
-            .arg(keys::DEPLOY_LOCK_TTL.as_secs())
-            .query_async(&mut conn)
-            .await?;
+            .arg(keys::DEPLOY_LOCK_TTL.as_secs());
+        let set = &set;
+        // Sent once: a retried SET NX would report the lock as taken by ourselves.
+        let locked: Option<String> = self
+            .redis
+            .run_once(|mut conn| async move { set.query_async(&mut conn).await })
+            .await??;
         if locked.is_none() {
             return Ok(false);
         }
@@ -92,8 +94,13 @@ impl Deploy {
             Ok((added,)) => Ok(added),
             Err(error) => {
                 // Let a retry mark the deploy rather than wait for the lock to expire.
-                let released: ::redis::RedisResult<()> =
-                    ::redis::cmd("DEL").arg(&lock).exec_async(&mut conn).await;
+                let mut unlock = ::redis::cmd("DEL");
+                unlock.arg(&lock);
+                let unlock = &unlock;
+                let released = self
+                    .redis
+                    .with_retry(|mut conn| async move { unlock.exec_async(&mut conn).await })
+                    .await;
                 if let Err(release_error) = released {
                     tracing::debug!(%release_error, "could not release a deploy lock");
                 }

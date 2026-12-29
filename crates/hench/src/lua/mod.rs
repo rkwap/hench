@@ -4,24 +4,24 @@
 //! effects replication. See `docs/design/pro-features.md` §2.2.
 //!
 //! A script is assembled from parts: the prelude (`prelude.lua`: `h_now_ms`, `h_score`,
-//! `h_err`, `h_extend_at_least`), the libraries it needs (each feature's own, plus the unique
-//! jobs' frozen library for scripts that take locks) and its body, all embedded with
-//! `include_str!`. Every script follows the conventions of the design: declared keys only (no
+//! `h_err`, `h_try`, `h_note`, `h_extend_at_least`), the libraries it needs (each feature's own,
+//! plus the unique jobs' frozen library for scripts that take locks) and its body, all embedded
+//! with `include_str!`. Every script follows the conventions of the design: declared keys only (no
 //! `SCAN`, no key built in Lua), Redis 6.2 commands only (no `PEXPIRE ... GT`, no script flags),
 //! `TIME` read once and before the first write, checks before writes, the first write being the
 //! one whose refusal under `OOM` leaves a consistent state, bookkeeping under `pcall`, index
 //! trims last, and idempotence (or a guard) so that a resend after a lost reply is harmless.
 //!
 //! The scripts that existed before the pro features (fetch, settle, push back, the scheduler's
-//! lease, the API's moves, the counter flushes) stay where they are, byte for byte: jobs that
-//! use no feature run exactly the commands they ran before (a test pins their SHA-1s).
+//! lease, the API's moves, the counter flushes) stay where they are, and no feature changes
+//! them: jobs that use none run exactly the commands they ran before (a test pins their SHA-1s).
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use ::redis::Script;
 
-use crate::redis::RedisPool;
+use crate::redis::{RedisConnection, RedisPool, is_failover};
 
 /// The prelude every script of the pro features starts with.
 pub(crate) const PRELUDE: &str = include_str!("prelude.lua");
@@ -112,9 +112,15 @@ pub(crate) async fn run_pipelined(
         pipe.add_command(call.evalsha());
     }
     let pipe = &pipe;
-    let replies: Vec<::redis::RedisResult<::redis::Value>> = redis
-        .with_retry(|mut conn| async move { pipe.query_async(&mut conn).await })
-        .await?;
+    let send = |mut conn: RedisConnection| async move {
+        let replies: Vec<::redis::RedisResult<::redis::Value>> =
+            pipe.query_async(&mut conn).await?;
+        // A server that is no longer the primary refuses the calls one by one.
+        let mut errors = replies.iter().filter_map(|reply| reply.as_ref().err());
+        let refusal = errors.find(|error| is_failover(error)).cloned();
+        refusal.map_or(Ok(replies), Err)
+    };
+    let replies = redis.with_retry(send).await?;
     let unknown = |reply: &::redis::RedisResult<::redis::Value>| {
         reply.as_ref().is_err_and(|error| {
             error.kind() == ::redis::ErrorKind::Server(::redis::ServerErrorKind::NoScript)
@@ -142,7 +148,7 @@ pub(crate) async fn run_pipelined(
             for script in scripts {
                 script.script().load_async(&mut conn).await?;
             }
-            pipe.query_async(&mut conn).await
+            send(conn).await
         })
         .await
 }
@@ -321,7 +327,8 @@ mod tests {
 
     /// The scripts of hench before the pro features, by SHA-1 of their source: jobs that use no
     /// feature must keep running exactly these (see also `tests/featureless.rs`, which pins the
-    /// commands themselves).
+    /// commands themselves). `MOVE_OUT` changed since, for every job: the scheduler leaves one
+    /// rescheduled meanwhile where it was put.
     #[test]
     fn scripts_from_before_the_features_are_unchanged() {
         let pinned: [(&str, &Script, &str); 13] = [
@@ -378,7 +385,7 @@ mod tests {
             (
                 "MOVE_OUT",
                 &crate::api::MOVE_OUT,
-                "e1cfc2f17257a913e7ddd42c4a94cfcf3d7589a9",
+                "907e790469ef49e6cff04c9b2ca4ff4d8f9f5545",
             ),
             (
                 "MOVE_LOWEST",
@@ -505,6 +512,41 @@ mod redis_tests {
         )
         .await;
         assert_eq!(exists, 0);
+    }
+
+    /// `h_try` answers for a key of another type, and `h_note` ignores it; an error of the
+    /// server's fails the script, with a code the pool recognizes.
+    #[tokio::test]
+    async fn errors_that_are_not_a_keys_fail_the_script() {
+        let redis = TestRedis::start().await;
+        let pool = redis.pool().await;
+        let push = "local ok, result = h_try(redis.call, 'LPUSH', KEYS[1], 'x')
+                    return {ok and 1 or 0, h_err(result)}";
+        let done: (i64, String) = run_lua(&pool, push, &["list"], &[]).await;
+        assert_eq!(done, (1, "1".to_owned()));
+        let _: () = run_lua(&pool, "redis.call('SET', KEYS[1], 1)", &["k"], &[]).await;
+        let (ok, error): (i64, String) = run_lua(&pool, push, &["k"], &[]).await;
+        assert!(ok == 0 && error.contains("WRONGTYPE"), "{error}");
+        let note = "h_note(redis.call, 'LPUSH', KEYS[1], 'x') return 1";
+        let answer: i64 = run_lua(&pool, note, &["k"], &[]).await;
+        assert_eq!(answer, 1);
+        let mut conn = pool.conn().await.unwrap();
+        // A primary cut off from its replicas, then a replica (of nobody).
+        for refusal in [
+            "CONFIG SET min-replicas-to-write 1",
+            "REPLICAOF 127.0.0.1 1",
+        ] {
+            let mut command = ::redis::Cmd::new();
+            command.arg(refusal.split(' ').collect::<Vec<_>>());
+            let () = command.query_async(&mut conn).await.unwrap();
+            for body in [push, note] {
+                let script = Script::new(&format!("{PRELUDE}\n{body}"));
+                let refused: ::redis::RedisResult<::redis::Value> =
+                    script.key("list").invoke_async(&mut conn).await;
+                let error = refused.unwrap_err();
+                assert!(is_failover(&error), "{refusal}: {error}");
+            }
+        }
     }
 
     #[tokio::test]

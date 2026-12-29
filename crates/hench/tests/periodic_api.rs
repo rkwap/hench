@@ -15,7 +15,7 @@ use hench::periodic::{
 };
 use hench::prelude::*;
 use hench::test_util::TestRedis;
-use hench::{Error, keys};
+use hench::{Error, RedisConfig, keys};
 use serde_json::json;
 use support::*;
 
@@ -331,6 +331,34 @@ async fn enqueue_now_respects_unique_locks_and_middleware() {
     );
 }
 
+/// "Enqueue now" is sent once: when its reply is lost, the schedule says whether the job was
+/// pushed, unique or not (a second try of a unique one would say "duplicate").
+#[tokio::test]
+async fn enqueue_now_finds_its_job_when_the_reply_is_lost() {
+    /// `PERIODIC_ENQUEUE_NOW`'s reply for a job written: `{1, ''}`.
+    const DONE_REPLY: &[u8] = b"*2\r\n:1\r\n$0\r\n\r\n";
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let set = Api::new(pool.clone()).periodic();
+    set.upsert(&every("plain", 60)).await.unwrap();
+    set.upsert(&every("unique", 60).unique_for(Duration::from_secs(600)))
+        .await
+        .unwrap();
+    let proxy = ReplyDropper::start(redis.socket_path(), DONE_REPLY).await;
+    let through = RedisPool::from_config(RedisConfig::new(proxy.url()))
+        .await
+        .unwrap();
+    let remote = Api::new(through).periodic();
+    for (count, name) in [(1, "plain"), (2, "unique")] {
+        proxy.arm();
+        let jid = remote.enqueue(name).await.unwrap();
+        assert_eq!(proxy.dropped(), count, "{name}");
+        assert!(jid.is_some(), "{name}");
+        assert_eq!(set.get(name).await.unwrap().unwrap().manual_jid, jid);
+        assert_eq!(queue_size(&pool, "out").await, count);
+    }
+}
+
 /// Stops every push.
 struct Halting;
 
@@ -374,6 +402,37 @@ async fn repairs_restore_the_indexes() {
     let ghost: Option<f64> = cmd(&pool, &redis_cmd!("ZSCORE", keys::PERIODIC_NAMES, "ghost")).await;
     assert_eq!(ghost, None);
     assert_eq!(set.repair().await.unwrap(), 0);
+    // Forgetting a whole batch of names does not hide the schedules after them.
+    let mut ghosts = hench::redis_rs::pipe();
+    for i in 0..100 {
+        ghosts.zadd(keys::PERIODIC_NAMES, format!("a-ghost-{i:03}"), 0);
+    }
+    let mut conn = pool.conn().await.unwrap();
+    let () = ghosts.query_async(&mut conn).await.unwrap();
+    let _: () = cmd(&pool, &redis_cmd!("ZREM", keys::PERIODIC, "fine")).await;
+    assert_eq!(set.repair().await.unwrap(), 101);
+    let score: Option<f64> = cmd(&pool, &redis_cmd!("ZSCORE", keys::PERIODIC, "fine")).await;
+    assert!(score.is_some());
+}
+
+#[tokio::test]
+async fn removing_the_schedules_streamed_skips_none() {
+    let redis = TestRedis::start().await;
+    let set = Api::new(redis.pool().await).periodic();
+    for i in 0..150 {
+        set.upsert(&every(&format!("tenant-{i:03}"), 60))
+            .await
+            .unwrap();
+    }
+    let mut removed = Vec::new();
+    let mut entries = std::pin::pin!(set.entries());
+    while let Some(entry) = entries.try_next().await.unwrap() {
+        assert!(set.remove(&entry.name).await.unwrap());
+        removed.push(entry.name);
+    }
+    assert_eq!(removed.len(), 150);
+    assert!(removed.is_sorted());
+    assert_eq!(set.size().await.unwrap(), 0);
 }
 
 #[tokio::test]

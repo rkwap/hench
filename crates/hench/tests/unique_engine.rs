@@ -247,6 +247,39 @@ async fn success_locks_are_kept_through_retries() {
     assert_eq!(lapses(&pool).await, 0);
 }
 
+#[tokio::test]
+async fn the_lock_of_a_job_retried_in_another_queue_names_that_queue() {
+    // Whoever looks for the lock's holder (the CLI, the dashboard) searches the lock's queue.
+    for fetch in [FetchStrategy::Reliable, FetchStrategy::Basic] {
+        let redis = TestRedis::start().await;
+        let client = redis.client().await;
+        let pool = redis.pool().await;
+        let w = workers(&redis, |b| b.fetch(fetch)).await;
+        let jid = Probe::set()
+            .retry_queue("slow")
+            .perform_async(&client, (8, "fail".to_owned()))
+            .await
+            .unwrap()
+            .unwrap();
+        let locks = hench::api::Api::new(pool.clone()).unique_locks();
+        wait_for("the retry", WAIT, || async {
+            zcard(&pool, keys::RETRY).await == 1
+        })
+        .await;
+        w.launcher.stop().await.unwrap();
+        let api = hench::api::Api::new(pool.clone());
+        assert_eq!(api.retries().retry_all().await.unwrap(), 1);
+        assert_eq!(queue_size(&pool, "slow").await, 1);
+        let lock = locks.get(&digest(8)).await.unwrap().unwrap();
+        assert_eq!((&lock.jid, lock.queue.as_str()), (&jid, "slow"));
+        let place = locks.locate(&lock).await.unwrap();
+        assert!(
+            matches!(place, hench::api::HolderPlace::Queued { .. }),
+            "{fetch:?}: {place:?}"
+        );
+    }
+}
+
 /// A job type without retries.
 #[derive(Default)]
 struct NoRetry;
@@ -725,12 +758,8 @@ async fn a_crashed_job_is_recovered_with_its_lock() {
     .await;
     first.launcher.abandon();
     assert_eq!(push(&client, 19, "ok", UniqueUntil::Success).await, None);
-    // Another process recovers it (the dead one's heartbeat expires: shorten it).
-    let () = cmd(
-        &pool,
-        &redis_cmd!("DEL", &keys::process(first.launcher.identity())),
-    )
-    .await;
+    // Another process recovers it (the dead one's heartbeat expires).
+    expire_heartbeat(&pool, first.launcher.identity()).await;
     let second = workers(&redis, |b| b).await;
     second.shared.gate.open();
     wait_for("the recovered job ran", Duration::from_secs(20), || async {
@@ -949,6 +978,14 @@ impl Job for Releaser {
     async fn perform(&self, ctx: &JobContext, (key, mode): Self::Args) -> Result<(), JobError> {
         let shared = ctx.data::<Shared>()?;
         let execution = shared.execution(key);
+        if mode == "unheld" {
+            // As when the reply of a first release was lost: the lock is gone already.
+            del(
+                ctx.client().redis(),
+                &keys::unique_lock(&releaser_digest(key)),
+            )
+            .await;
+        }
         let released = ctx.release_unique_lock().await?;
         let unique = ctx.unique().is_some();
         shared.runs.record(format!(
@@ -957,6 +994,7 @@ impl Job for Releaser {
         match mode.as_str() {
             "fail_once" if execution == 1 => Err(JobError::msg("boom after giving the lock up")),
             "interrupt_once" if execution == 1 => Err(JobError::interrupted()),
+            "unheld" => Err(JobError::msg("boom without a lock to give up")),
             _ => Ok(()),
         }
     }
@@ -1038,6 +1076,28 @@ async fn a_copy_continuing_a_job_that_gave_its_lock_up_runs_without_a_lock() {
         assert_eq!(lapses_of(&pool, Releaser::NAME).await, 0, "{fetch:?}");
         w.launcher.stop().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_job_that_gave_up_a_lock_it_no_longer_held_does_not_take_it_back() {
+    let redis = TestRedis::start().await;
+    let client = redis.client().await;
+    let pool = redis.pool().await;
+    let w = workers(&redis, |b| b.register(Releaser)).await;
+    Releaser::perform_async(&client, (3, "unheld".to_owned()))
+        .await
+        .unwrap()
+        .expect("pushed");
+    wait_for("the retry waiting", WAIT, || async {
+        zcard(&pool, keys::RETRY).await == 1
+    })
+    .await;
+    w.launcher.stop().await.unwrap();
+    assert_eq!(w.shared.runs.entries()[0], "3:1:released=false:unique=true");
+    let (retry, _) = sorted_jobs(&pool, keys::RETRY).await.remove(0);
+    assert_eq!(retry.unique, Some(hench::UniqueOption::Disabled));
+    assert!(!exists(&pool, &keys::unique_lock(&releaser_digest(3))).await);
+    assert_eq!(lapses_of(&pool, Releaser::NAME).await, 0);
 }
 
 /// An `expired` job (a throttle window) that reopens its window early.

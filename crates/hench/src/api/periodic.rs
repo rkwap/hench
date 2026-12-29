@@ -489,6 +489,28 @@ mod set {
                 .await
         }
 
+        /// The first [`BATCH`] names after `last` in name order (from the first name without one):
+        /// a walk that goes on after the last name read misses none, whatever was removed
+        /// meanwhile.
+        async fn names_after(&self, last: Option<&str>) -> Result<Vec<String>> {
+            let after = last.map_or_else(|| "-".to_owned(), |last| format!("({last}"));
+            let after = after.as_str();
+            self.redis()
+                .with_retry(|mut conn| async move {
+                    ::redis::cmd("ZRANGE")
+                        .arg(keys::PERIODIC_NAMES)
+                        .arg(after)
+                        .arg("+")
+                        .arg("BYLEX")
+                        .arg("LIMIT")
+                        .arg(0)
+                        .arg(BATCH)
+                        .query_async::<Vec<String>>(&mut conn)
+                        .await
+                })
+                .await
+        }
+
         /// The names from `start` to `stop` (inclusive) in name order.
         async fn names(&self, start: usize, stop: usize) -> Result<Vec<String>> {
             self.redis()
@@ -594,24 +616,24 @@ mod set {
             })
         }
 
-        /// Every schedule, by name, 100 per round trip.
+        /// Every schedule, by name, 100 per round trip. Schedules may be removed while iterating
+        /// (the ones yielded, say): no other is skipped.
         pub fn entries(&self) -> impl Stream<Item = Result<PeriodicEntry>> + Send + 'static {
             let set = self.clone();
-            batched(0_usize, move |start| {
+            batched(None::<String>, move |last| {
                 let set = set.clone();
                 async move {
-                    let names = set.names(start, start.saturating_add(BATCH - 1)).await?;
-                    if names.is_empty() {
+                    let names = set.names_after(last.as_deref()).await?;
+                    let Some(last) = names.last().cloned() else {
                         return Ok(None);
-                    }
-                    let next = start + names.len();
+                    };
                     let fields = set.read_many(&names).await?;
                     let entries = names
                         .iter()
                         .zip(fields)
                         .filter_map(|(name, fields)| PeriodicEntry::read(&set, name, fields))
                         .collect();
-                    Ok(Some((entries, next)))
+                    Ok(Some((entries, Some(last))))
                 }
             })
         }
@@ -650,6 +672,8 @@ mod set {
         /// timetable after the last minute (and after the last tick handled); a paused schedule
         /// stays paused.
         pub async fn upsert(&self, periodic: &Periodic) -> Result<Upserted> {
+            let mut periodic = periodic.clone();
+            periodic.apply_default_options(self.api.client().default_job_options());
             let definition = periodic.definition()?;
             let redis = self.redis();
             let key = keys::periodic(&definition.name);
@@ -842,7 +866,6 @@ mod set {
             let entry = history_entry(&identity, None, result, written, 0, None, now_ms);
             let duplicate_entry =
                 history_entry(&identity, None, "duplicate", None, 0, None, now_ms);
-            let unique = lock.is_some();
             let history = self.history_kept(name).await?;
             let enqueue = EnqueueNow {
                 name,
@@ -856,7 +879,7 @@ mod set {
             };
             let enqueued = match store::enqueue_now(redis, &enqueue, &events_key()).await {
                 Ok(enqueued) => enqueued,
-                Err(error) if is_unavailable(&error) && !unique && !jid.is_empty() => {
+                Err(error) if is_unavailable(&error) && !jid.is_empty() => {
                     // Sent once: did it run before the reply was lost?
                     let fields = store::read(redis, name).await?;
                     if fields.get("manual_jid") == Some(&jid) {
@@ -923,13 +946,13 @@ mod set {
         pub async fn repair(&self) -> Result<u64> {
             let redis = self.redis();
             let mut repairs = 0_u64;
-            let mut start = 0_usize;
+            let mut last: Option<String> = None;
             loop {
-                let names = self.names(start, start.saturating_add(BATCH - 1)).await?;
-                if names.is_empty() {
+                let names = self.names_after(last.as_deref()).await?;
+                last = names.last().cloned();
+                if last.is_none() {
                     break;
                 }
-                start += names.len();
                 let fields = self.read_many(&names).await?;
                 let mut pipe = ::redis::pipe();
                 for name in &names {
@@ -1029,9 +1052,11 @@ mod set {
             Ok(repairs)
         }
 
-        /// Removes the index entries of a name whose hash is gone; `true` if there was one.
+        /// Removes the index entries of a name whose hash is gone; `true` if there was one. The
+        /// source asked for is no schedule's, so that a schedule created again since its hash was
+        /// read is left alone.
         async fn forget(&self, name: &str) -> Result<bool> {
-            Ok(store::remove(self.redis(), name, None, None).await? == 0)
+            Ok(store::remove(self.redis(), name, Some("none"), None).await? == 0)
         }
     }
 
@@ -1056,5 +1081,22 @@ mod set {
             missed: value["missed"].as_u64().unwrap_or(0),
             late: value["late_ms"].as_u64().map(Duration::from_millis),
         })
+    }
+
+    #[cfg(all(test, feature = "test-util"))]
+    mod tests {
+        use super::*;
+        use crate::test_util::TestRedis;
+
+        #[tokio::test]
+        async fn a_schedule_created_again_since_it_was_read_is_not_forgotten() {
+            let redis = TestRedis::start().await;
+            let set = Api::new(redis.pool().await).periodic();
+            let schedule = Periodic::cron("back", "0 * * * *").class("Report", vec![]);
+            set.upsert(&schedule).await.unwrap();
+            // What a repair does with a name whose hash it found missing just before.
+            assert!(!set.forget("back").await.unwrap());
+            assert!(set.get("back").await.unwrap().is_some());
+        }
     }
 }

@@ -316,7 +316,7 @@ async fn a_job_that_kills_its_workers_ends_in_the_morgue() {
             runs.wait_for(1).await;
             // The job "kills" its worker: no cleanup, and its heartbeat key expires.
             launcher.abandon();
-            del(&pool, launcher.identity()).await;
+            expire_heartbeat(&pool, launcher.identity()).await;
             continue;
         }
         wait_for(
@@ -572,7 +572,7 @@ async fn jobs_that_ran_beside_a_poison_pill_are_not_buried_with_it() {
         .await;
         if runs.count("start:0") > 0 {
             launcher.abandon();
-            del(&pool, launcher.identity()).await;
+            expire_heartbeat(&pool, launcher.identity()).await;
             killed += 1;
             for entry in runs.entries() {
                 done.record(entry);
@@ -709,7 +709,7 @@ async fn an_iterable_job_that_makes_progress_between_crashes_is_not_a_poison_pil
         // Let a checkpoint save the cursor, then crash.
         tokio::time::sleep(Duration::from_millis(250)).await;
         launcher.abandon();
-        del(&pool, launcher.identity()).await;
+        expire_heartbeat(&pool, launcher.identity()).await;
         assert_eq!(zcard(&pool, keys::DEAD).await, 0, "worker {worker}");
     }
     // The next process recovers it once more, and it goes on from its cursor.
@@ -753,7 +753,7 @@ async fn an_iterable_job_that_crashes_before_any_progress_is_a_poison_pill() {
             .await;
             tokio::time::sleep(Duration::from_millis(250)).await;
             launcher.abandon();
-            del(&pool, launcher.identity()).await;
+            expire_heartbeat(&pool, launcher.identity()).await;
             continue;
         }
         wait_for(

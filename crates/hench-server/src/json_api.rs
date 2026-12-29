@@ -32,8 +32,11 @@
 //!
 //! Errors are JSON too: `{"error": "..."}`, with the status that says what went wrong: `400`
 //! for a malformed query or path (a path parameter that is not UTF-8 once percent-decoded),
-//! `404` for a path the API does not serve, `405` for a method a route does not take (with
-//! the `Allow` header), `422` for a request that is not a valid job, `503` when Redis fails.
+//! `401` without the credentials, `404` for a path the API does not serve, `405` for a method a
+//! route does not take (with the `Allow` header), `408` and `413` for a body that does not
+//! arrive in time or is too large, `422` for a request that is not a valid job, `503` when Redis
+//! fails. Only the `403` for a host name the server does not answer for ([`crate::hosts`]) is
+//! plain text.
 
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -106,6 +109,20 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error": message.into()}))).into_response()
 }
 
+/// A request refused before it reaches the API's router (wrong credentials, a body that is too
+/// large or never came whole), answered like the API's own errors.
+pub(crate) fn refusal(status: StatusCode, message: &str) -> Response {
+    let mut response = error(status, message);
+    set_headers(response.headers_mut());
+    response
+}
+
+/// The headers of every answer: never cached, and never sniffed as anything but what they say.
+fn set_headers(headers: &mut HeaderMap) {
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+}
+
 /// A path parameter that could not be read (not UTF-8 once percent-decoded), as a JSON error.
 fn bad_path(rejection: &PathRejection) -> Response {
     error(rejection.status(), rejection.body_text())
@@ -147,10 +164,7 @@ async fn refuse_cross_site(request: Request, next: Next) -> Response {
     } else {
         next.run(request).await
     };
-    // Responses are never cached, and never sniffed as anything but what they say.
-    let headers = response.headers_mut();
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    set_headers(response.headers_mut());
     response
 }
 
@@ -335,6 +349,24 @@ fn strict_unique<'de, D: Deserializer<'de>>(
         .map_err(D::Error::custom)
 }
 
+/// Refuses a blank queue or jid given explicitly (`field` says where), like an empty queue in
+/// job options: it would mean "the default" to the client. The command line checks its names
+/// with this and [`no_controls`] too.
+pub(crate) fn not_blank(field: &str, value: Option<&str>) -> Result<(), String> {
+    if value.is_some_and(|value| value.trim().is_empty()) {
+        return Err(format!("`{field}` must not be empty"));
+    }
+    Ok(())
+}
+
+/// Refuses control characters in a name: names end up in URLs, logs and terminal reports.
+pub(crate) fn no_controls(field: &str, value: Option<&str>) -> Result<(), String> {
+    if value.is_some_and(|value| value.chars().any(char::is_control)) {
+        return Err(format!("`{field}` must not contain control characters"));
+    }
+    Ok(())
+}
+
 impl EnqueueRequest {
     /// The job to push, or why the request is invalid.
     pub fn into_payload(self) -> Result<JobPayload, String> {
@@ -361,32 +393,14 @@ impl EnqueueRequest {
         {
             return Err(format!("`custom` may not set the reserved key `{key}`"));
         }
-        // An empty queue or jid would mean "the default" to the client: refuse them when given
-        // explicitly, like an empty queue in job options.
-        if self
-            .queue
-            .as_deref()
-            .is_some_and(|queue| queue.trim().is_empty())
-        {
-            return Err("`queue` must not be empty".to_owned());
-        }
-        if self.jid.as_deref().is_some_and(|jid| jid.trim().is_empty()) {
-            return Err("`jid` must not be empty".to_owned());
-        }
-        // Names end up in URLs, logs and terminal reports: no control characters.
-        let names = [
-            ("class", Some(self.class.as_str())),
-            ("queue", self.queue.as_deref()),
-            ("retry_queue", self.retry_queue.as_deref()),
-            ("jid", self.jid.as_deref()),
-        ];
-        let tags = self.tags.iter().map(|tag| ("tags", Some(tag.as_str())));
-        if let Some((field, _)) = names
-            .into_iter()
-            .chain(tags)
-            .find(|(_, value)| value.is_some_and(|value| value.chars().any(char::is_control)))
-        {
-            return Err(format!("`{field}` must not contain control characters"));
+        not_blank("queue", self.queue.as_deref())?;
+        not_blank("jid", self.jid.as_deref())?;
+        no_controls("class", Some(&self.class))?;
+        no_controls("queue", self.queue.as_deref())?;
+        no_controls("retry_queue", self.retry_queue.as_deref())?;
+        no_controls("jid", self.jid.as_deref())?;
+        for tag in &self.tags {
+            no_controls("tags", Some(tag))?;
         }
         let throttle = match (self.throttle, self.throttle_key) {
             (None, Some(_)) => return Err("`throttle_key` needs a `throttle`".to_owned()),
@@ -457,10 +471,14 @@ async fn enqueue(
         )
             .into_response(),
         Ok(_) => (StatusCode::OK, Json(json!({"jid": null}))).into_response(),
-        Err(Error::DuplicateJob { holder, .. }) => error(
+        Err(Error::DuplicateJob { holder, .. }) => (
             StatusCode::CONFLICT,
-            format!("a job with the same unique key is held by {holder}"),
-        ),
+            Json(json!({
+                "error": format!("a job with the same unique key is held by {holder}"),
+                "duplicate_of": holder,
+            })),
+        )
+            .into_response(),
         Err(Error::InvalidJob(message)) => error(StatusCode::BAD_REQUEST, message),
         Err(Error::Json(failure)) => error(StatusCode::BAD_REQUEST, failure.to_string()),
         Err(failure) => unavailable(&failure),

@@ -6,7 +6,8 @@
 -- longer pending (succeeded, skipped, or a stale duplicate) is ignored. Under OOM the first
 -- write (HSET) is refused and nothing changes.
 --
--- KEYS: as BATCH_SUCCEEDED. ARGV: [1] jid, [2] bid, [3] kind (retry|dead), [4] summary JSON.
+-- KEYS: as BATCH_SUCCEEDED. ARGV: [1] jid, [2] bid, [3] kind (retry|dead), [4] summary JSON,
+--       [5] when a retry runs, epoch seconds ('' for dead): the batch outlives it.
 -- Returns {applied (1/0), dispatch needed (1/0), refreshed (1/0), the events fired...}.
 
 local jid, bid, kind = ARGV[1], ARGV[2], ARGV[3]
@@ -29,7 +30,8 @@ if applied == 1 then
   for _, event in ipairs(hb_evaluate(KEYS[1], KEYS[2], KEYS[3], KEYS[8], bid, now)) do
     fired[#fired + 1] = event
   end
-  touched = hb_touch({KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6]}, KEYS[7], bid, now)
+  touched = hb_touch({KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6]}, KEYS[7], bid, now,
+    tonumber(ARGV[5]))
   hb_count_events(KEYS[9], fired)
 end
 local undispatched = redis.call('ZSCORE', KEYS[8], bid) and 1 or 0

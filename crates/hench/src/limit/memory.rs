@@ -90,8 +90,9 @@ struct TableState {
     grants: HashMap<String, VecDeque<i64>>,
     /// Bucket states: the bucket's index and the units used in it.
     buckets: HashMap<String, (i64, u64)>,
-    /// Leaky and points states: the theoretical arrival time (ms, 3 decimals).
-    levels: HashMap<String, f64>,
+    /// Leaky and points states: the time the bucket is empty, in whole ms and the fraction of
+    /// one (12 decimals).
+    levels: HashMap<String, (i64, f64)>,
     stats: HashMap<String, Stats>,
     /// Leases held by the throttle gate, per throttle name and key (the latest last: an inline
     /// job running inside another one finishes first).
@@ -108,13 +109,23 @@ struct Check {
     wait: f64,
     held: bool,
     /// Units used in the bucket, or the new level of a leaky bucket.
-    extra: f64,
+    extra: i128,
     spacing: f64,
 }
 
-/// Three decimals, as the scripts store levels (`%.3f`).
+/// Three decimals, as the scripts report levels (`%.3f`).
 fn round3(value: f64) -> f64 {
     format!("{value:.3}").parse().unwrap_or(value)
+}
+
+/// Twelve decimals, as the scripts store levels (`%.12f`).
+fn round12(value: f64) -> f64 {
+    format!("{value:.12}").parse().unwrap_or(value)
+}
+
+/// `parts` in ms, `limit` of them draining in each, rounded up (0 when negative).
+fn drain_ms(parts: i128, limit: i128) -> i64 {
+    i64::try_from((parts.max(0) + limit - 1) / limit).unwrap_or(i64::MAX)
 }
 
 fn as_i64(value: u64) -> i64 {
@@ -122,6 +133,24 @@ fn as_i64(value: u64) -> i64 {
 }
 
 impl TableState {
+    /// The level of a leaky bucket at `now`, in the scripts' parts (`hl_level`): a unit is
+    /// `period` of them, `limit` of which drain in a ms.
+    fn level(&self, state: &str, limit: i128, now: i64) -> i128 {
+        let Some((ms, part)) = self.levels.get(state) else {
+            return 0;
+        };
+        let part = (part * limit as f64 + 0.5).floor() as i128;
+        (i128::from(ms - now) * limit + part).max(0)
+    }
+
+    /// Stores a level, as the scripts' `hl_set_level`.
+    fn set_level(&mut self, state: &str, limit: i128, now: i64, level: i128) {
+        let ms = i64::try_from(level / limit).unwrap_or(i64::MAX);
+        let part = round12((level % limit) as f64 / limit as f64);
+        self.levels
+            .insert(state.to_owned(), (now.saturating_add(ms), part));
+    }
+
     fn check(&self, rule: &Rule, args: &AcquireArgs<'_>, now: i64) -> Check {
         let limit = i64::from(rule.limit.capacity());
         let period = as_i64(period_of(&rule.limit, args.lease));
@@ -134,10 +163,10 @@ impl TableState {
             ok: false,
             wait,
             held: false,
-            extra: 0.0,
+            extra: 0,
             spacing: 0.0,
         };
-        let granted = |extra: f64, held: bool| Check {
+        let granted = |extra: i128, held: bool| Check {
             ok: true,
             wait: 0.0,
             held,
@@ -152,13 +181,13 @@ impl TableState {
                         .and_then(|leases| leases.get(args.token))
                         .is_some_and(|end| *end > now)
                 {
-                    return granted(0.0, true);
+                    return granted(0, true);
                 }
                 let live = leases.map_or(0, |leases| {
                     leases.values().filter(|end| **end > now).count()
                 });
                 if i64::try_from(live).unwrap_or(i64::MAX) < limit {
-                    granted(0.0, false)
+                    granted(0, false)
                 } else {
                     refused(0.0)
                 }
@@ -174,7 +203,7 @@ impl TableState {
                 });
                 match edge {
                     Some(edge) if *edge > now - period => refused((edge + period - now) as f64),
-                    _ => granted(0.0, false),
+                    _ => granted(0, false),
                 }
             }
             'b' => {
@@ -187,7 +216,7 @@ impl TableState {
                     _ => 0,
                 };
                 if used + cost <= limit {
-                    granted(used as f64, false)
+                    granted(used.into(), false)
                 } else {
                     refused(((bucket + 1) * period - now) as f64)
                 }
@@ -196,18 +225,13 @@ impl TableState {
                 if cost > limit {
                     return refused(-1.0);
                 }
-                let interval = period as f64 / limit as f64;
-                let tat = self
-                    .levels
-                    .get(&rule.state)
-                    .copied()
-                    .unwrap_or(now as f64)
-                    .max(now as f64);
-                let new_tat = tat + cost as f64 * interval;
-                if new_tat - now as f64 <= period as f64 {
-                    granted(new_tat, false)
+                let (limit, period) = (i128::from(limit), i128::from(period));
+                let level = self.level(&rule.state, limit, now) + i128::from(cost) * period;
+                let over = level - limit * period;
+                if over <= 0 {
+                    granted(level, false)
                 } else {
-                    refused((new_tat - period as f64 - now as f64).ceil())
+                    refused(drain_ms(over, limit) as f64)
                 }
             }
         }
@@ -237,13 +261,13 @@ impl TableState {
                     rule.state.clone(),
                     (
                         now.div_euclid(period),
-                        check.extra as u64 + u64::from(args.cost),
+                        u64::try_from(check.extra).unwrap_or(0) + u64::from(args.cost),
                     ),
                 );
                 0
             }
             _ => {
-                self.levels.insert(rule.state.clone(), round3(check.extra));
+                self.set_level(&rule.state, rule.limit.capacity().into(), now, check.extra);
                 0
             }
         }
@@ -282,10 +306,10 @@ impl TableState {
             let mut mismatch = None;
             if keep_stats {
                 let waited = i64::try_from(args.waited.as_millis()).unwrap_or(i64::MAX);
-                for (rule, reclaimed) in args.rules.iter().zip(&reclaimed) {
+                for (index, (rule, reclaimed)) in args.rules.iter().zip(&reclaimed).enumerate() {
                     let previous = self.touch(rule, now, "g");
                     if mismatch.is_none() {
-                        mismatch = previous;
+                        mismatch = previous.map(|previous| (index, previous));
                     }
                     let stats = self.stats.entry(rule.stats.clone()).or_default();
                     if waited > 0 {
@@ -333,7 +357,10 @@ impl TableState {
                     let held_ms = stats.counters.get("hms").copied().unwrap_or(0);
                     match stats.hold {
                         Some(recent) if recent > 0.0 => spacing = recent / capacity,
-                        _ if holds > 0 => spacing = held_ms as f64 / holds as f64 / capacity,
+                        // Redis has no `hms` while every hold lasted 0 ms.
+                        _ if holds > 0 && held_ms > 0 => {
+                            spacing = held_ms as f64 / holds as f64 / capacity;
+                        }
                         _ => {}
                     }
                 }
@@ -405,11 +432,11 @@ impl TableState {
         }
         let mut mismatch = None;
         if keep_stats {
-            for (rule, check) in args.rules.iter().zip(&checks) {
+            for (index, (rule, check)) in args.rules.iter().zip(&checks).enumerate() {
                 if !check.ok {
                     let previous = self.touch(rule, now, "r");
                     if mismatch.is_none() {
-                        mismatch = previous;
+                        mismatch = previous.map(|previous| (index, previous));
                     }
                 }
             }
@@ -507,21 +534,14 @@ impl TableState {
     }
 
     fn adjust(&mut self, rule: &Rule, delta: i64, now: i64) -> f64 {
-        let capacity = f64::from(rule.limit.capacity());
-        let refill = period_of(&rule.limit, Duration::ZERO) as f64;
-        let interval = refill / capacity;
-        let tat = self
-            .levels
-            .get(&rule.state)
-            .copied()
-            .unwrap_or(now as f64)
-            .max(now as f64);
-        let mut new_tat = tat + delta as f64 * interval;
-        if new_tat <= now as f64 {
+        let capacity = i128::from(rule.limit.capacity());
+        let refill = i128::from(period_of(&rule.limit, Duration::ZERO));
+        let level = self.level(&rule.state, capacity, now) + i128::from(delta) * refill;
+        let level = level.max(0);
+        if level == 0 {
             self.levels.remove(&rule.state);
-            new_tat = now as f64;
         } else {
-            self.levels.insert(rule.state.clone(), round3(new_tat));
+            self.set_level(&rule.state, capacity, now, level);
         }
         if delta != 0 {
             self.stats
@@ -529,7 +549,7 @@ impl TableState {
                 .or_default()
                 .count("adj", 1);
         }
-        round3((new_tat - now as f64) / interval)
+        round3(level as f64 / refill as f64)
     }
 
     fn usage(&self, read: &UsageArgs, now: i64) -> UsageReply {
@@ -592,20 +612,10 @@ impl TableState {
                 (Some(used as f64), Some(free_in))
             }
             (_, Some((limit, period))) => {
-                let interval = period as f64 / f64::from(limit);
-                let tat = self
-                    .levels
-                    .get(&read.state)
-                    .copied()
-                    .unwrap_or(now as f64)
-                    .max(now as f64);
-                let next = tat + interval;
-                let free_in = if next - now as f64 <= period as f64 {
-                    0
-                } else {
-                    (next - period as f64 - now as f64).ceil() as i64
-                };
-                (Some(round3((tat - now as f64) / interval)), Some(free_in))
+                let (limit, period) = (i128::from(limit), i128::from(period));
+                let level = self.level(&read.state, limit, now);
+                let free_in = drain_ms(level + period - limit * period, limit);
+                (Some(round3(level as f64 / period as f64)), Some(free_in))
             }
         };
         UsageReply {
@@ -1203,17 +1213,17 @@ mod properties {
             }
         }
 
-        /// Leaky bucket of N draining one unit per I ms (D = N·I), as a quantity of drain left
-        /// in ms, in integers: drains as time passes, a call of cost c fits when the drain left
-        /// plus c·I is at most D, else it waits for the excess to drain.
+        /// Leaky bucket of N drained in D ms, in whole numbers: a unit is D parts, N of which
+        /// drain in a ms; a call of cost c fits when the parts left plus c·D are at most N·D,
+        /// else it waits for the excess to drain.
         #[test]
         fn leaky_buckets_match_the_model(
-            size in 1_u32..=8,
-            unit in 1_i64..=200,
-            steps in steps(400, 8),
+            size in 1_u32..=40,
+            drain in 1_i64..=2_000,
+            steps in steps(400, 40),
         ) {
             let table = LimitTable::default();
-            let drain = unit * i64::from(size);
+            let per_ms = i64::from(size);
             let rules = [rule(
                 Limit::Leaky { size, drain: Duration::from_millis(drain as u64) },
                 "g",
@@ -1225,16 +1235,16 @@ mod properties {
             for (gap, cost) in steps {
                 now += gap;
                 let cost = cost.min(size);
-                left = (left - (now - last)).max(0);
+                left = (left - (now - last) * per_ms).max(0);
                 last = now;
-                let needed = i64::from(cost) * unit;
+                let over = left + (i64::from(cost) - per_ms) * drain;
                 let got = outcome(&table.acquire(&args(&rules, "", cost, now, 0)));
-                if left + needed <= drain {
-                    prop_assert_eq!(got, None, "at {} with {} ms left", now, left);
-                    left += needed;
+                if over <= 0 {
+                    prop_assert_eq!(got, None, "at {} with {} parts left", now, left);
+                    left += i64::from(cost) * drain;
                     grants.push((now, cost));
                 } else {
-                    prop_assert_eq!(got, Some((left + needed - drain) as u64));
+                    prop_assert_eq!(got, Some(((over + per_ms - 1) / per_ms) as u64));
                 }
             }
             // The classic bound: over any span, at most a full bucket plus the drained units.
@@ -1242,7 +1252,7 @@ mod properties {
                 let mut units = 0_i64;
                 for (at, cost) in &grants[i..] {
                     units += i64::from(*cost);
-                    prop_assert!(units <= i64::from(size) + (at - start) / unit);
+                    prop_assert!(units <= per_ms + (at - start) * per_ms / drain);
                 }
             }
         }

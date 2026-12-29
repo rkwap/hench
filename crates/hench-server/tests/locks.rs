@@ -312,6 +312,7 @@ async fn post_jobs_answers_duplicates_and_replacements() {
         refused["error"].as_str().unwrap().contains(&jid),
         "{refused}"
     );
+    assert_eq!(refused["duplicate_of"], jid.as_str());
     assert_eq!(api.queue("default").size().await.unwrap(), 1);
     // The lock is visible through the API, with the job's settings.
     let lock = get(

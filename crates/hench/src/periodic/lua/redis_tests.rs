@@ -324,7 +324,12 @@ async fn the_history_is_capped_and_errors_are_cleared_by_a_fire() {
     let pool = redis.pool().await;
     let s = every("s", 60);
     create(&pool, &s, 60).await;
-    store::set_error(&pool, "s", "the push failed", 5)
+    // An error is that of a definition: none is recorded for one replaced meanwhile.
+    store::set_error(&pool, "s", "replaced", "the push failed", 5)
+        .await
+        .unwrap();
+    assert!(!hash(&pool, "s").await.contains_key("error"));
+    store::set_error(&pool, "s", &s.digest, "the push failed", 5)
         .await
         .unwrap();
     assert_eq!(hash(&pool, "s").await["error"], "the push failed");
@@ -359,7 +364,7 @@ async fn the_history_is_capped_and_errors_are_cleared_by_a_fire() {
     store::fire(&pool, &fired, EVENTS).await.unwrap();
     assert_eq!(len(&pool, &keys::periodic_history("s")).await, 0);
     // An error is never recorded on a schedule that is gone.
-    store::set_error(&pool, "gone", "x", 5).await.unwrap();
+    store::set_error(&pool, "gone", "", "x", 5).await.unwrap();
     assert!(hash(&pool, "gone").await.is_empty());
 }
 

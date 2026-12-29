@@ -19,6 +19,28 @@ local function h_err(e)
   return tostring(e)
 end
 
+-- pcall for work on a key that may be of another type. Any other error is the server's, not the
+-- key's (it is a replica since a failover, it has no memory left), and refused the first write:
+-- the work is tried again without pcall, so that the script fails with it.
+local function h_try(work, ...)
+  local ok, result = pcall(work, ...)
+  if not ok and not string.find(h_err(result), 'WRONGTYPE', 1, true) then
+    return true, work(...)
+  end
+  return ok, result
+end
+
+-- pcall for the bookkeeping of a script that only read: it never fails the script (a key of another
+-- type, no memory left), unless the server may no longer be the primary: a replica since a failover,
+-- or cut off from its own. What the script read, and would answer, may then be old: it fails, and is
+-- sent to the primary.
+local function h_note(work, ...)
+  local ok, result = pcall(work, ...)
+  if ok then return end
+  local err = h_err(result)
+  if string.find(err, 'READONLY', 1, true) or string.find(err, 'NOREPLICAS', 1, true) then work(...) end
+end
+
 -- Gives `key` an expiry of at least `ttl_ms`, never a shorter one (Redis 6.2 has no
 -- PEXPIRE GT). A key without an expiry gets one: every key of the pro features expires.
 -- Returns 1 if the expiry changed, 0 otherwise (or when the key does not exist).

@@ -20,6 +20,8 @@ use syn::meta::ParseNestedMeta;
 use syn::spanned::Spanned;
 use syn::{Expr, ExprLit, Ident, Lit, LitBool, LitInt, LitStr, Pat, PatType, Path};
 
+use crate::attrs::expr;
+
 /// Longest `unique_for`, in seconds.
 const MAX_UNIQUE_FOR_SECS: u64 = 999_999_999;
 
@@ -258,7 +260,7 @@ fn set<T>(
 }
 
 fn unique_for(meta: &ParseNestedMeta<'_>) -> syn::Result<(u64, Span)> {
-    let value: Expr = meta.value()?.parse()?;
+    let value = expr(meta)?;
     let expected = format!("expected a number of seconds from 1 to {MAX_UNIQUE_FOR_SECS}");
     match &value {
         Expr::Lit(ExprLit {
@@ -272,7 +274,7 @@ fn unique_for(meta: &ParseNestedMeta<'_>) -> syn::Result<(u64, Span)> {
 }
 
 fn one_of(meta: &ParseNestedMeta<'_>, values: &[(&str, &str)]) -> syn::Result<LitStr> {
-    let value: Expr = meta.value()?.parse()?;
+    let value = expr(meta)?;
     let expected = || {
         let quoted: Vec<String> = values
             .iter()
@@ -290,7 +292,7 @@ fn one_of(meta: &ParseNestedMeta<'_>, values: &[(&str, &str)]) -> syn::Result<Li
 }
 
 fn boolean(meta: &ParseNestedMeta<'_>) -> syn::Result<LitBool> {
-    let value: Expr = meta.value()?.parse()?;
+    let value = expr(meta)?;
     match &value {
         Expr::Lit(ExprLit {
             lit: Lit::Bool(value),

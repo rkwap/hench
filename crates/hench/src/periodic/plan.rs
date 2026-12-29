@@ -13,7 +13,8 @@
 //! A T that is not a tick of the timetable as this process computes it (no tick in [T, now]:
 //! another process computed it under other time-zone rules, or it was edited by hand) is read as
 //! the nearest tick within three hours (the last one before it or the next one after now): it is
-//! enqueued in that tick's place, unless that tick was handled already ([`Foreign`]).
+//! enqueued in that tick's place, unless that tick was handled already ([`Foreign`]). The first
+//! tick of an `All` backlog is read the same way ([`backlog_start`]).
 
 use std::time::Duration;
 
@@ -146,6 +147,7 @@ pub(crate) fn plan(
     }
     match policy.catch_up {
         CatchUp::All { max } => {
+            let due = backlog_start(timing, due, last_tick)?;
             let oldest = oldest_to_fire(timing, policy, due, latest, now_ms, max, boundary)?;
             let (missed, capped) = timing.count(due, oldest, MISSED_CAP)?;
             Ok(Plan {
@@ -184,17 +186,11 @@ fn foreign(
     after_now: i64,
     now_ms: i64,
 ) -> Result<Plan, TimingError> {
-    let (to_latest, to_next) = (due - latest, after_now - due);
-    let (reading, next) = if to_next < to_latest && to_next <= FOREIGN_TOLERANCE_SECS {
-        (Foreign::InPlaceOf(after_now), timing.next_after(after_now)?)
-    } else if to_latest <= FOREIGN_TOLERANCE_SECS {
-        if last_tick.is_some_and(|last| last >= latest) {
-            (Foreign::Handled(latest), after_now)
-        } else {
-            (Foreign::InPlaceOf(latest), after_now)
-        }
+    let reading = read_foreign(due, last_tick, latest, after_now);
+    let next = if reading == Foreign::InPlaceOf(after_now) {
+        timing.next_after(after_now)?
     } else {
-        (Foreign::Extra, after_now)
+        after_now
     };
     let (fire, missed) = match reading {
         Foreign::Handled(_) => (None, 0),
@@ -207,6 +203,37 @@ fn foreign(
         capped: false,
         next,
         foreign: Some(reading),
+    })
+}
+
+/// What a `next` that is not a tick of the timetable stands for, between the ticks `before` and
+/// `after` it: the nearer one within [`FOREIGN_TOLERANCE_SECS`] (`before` on a tie).
+fn read_foreign(due: i64, last_tick: Option<i64>, before: i64, after: i64) -> Foreign {
+    let (to_before, to_after) = (due - before, after - due);
+    if to_after < to_before && to_after <= FOREIGN_TOLERANCE_SECS {
+        Foreign::InPlaceOf(after)
+    } else if to_before > FOREIGN_TOLERANCE_SECS {
+        Foreign::Extra
+    } else if last_tick.is_some_and(|last| last >= before) {
+        Foreign::Handled(before)
+    } else {
+        Foreign::InPlaceOf(before)
+    }
+}
+
+/// Where an `All` backlog starts: at `due`, or, when `due` is not a tick of the timetable and
+/// stands for the tick after it (due too, it runs itself) or for one handled already
+/// ([`Foreign`]), at the tick after it, so that no period runs twice.
+fn backlog_start(timing: &Timing, due: i64, last_tick: Option<i64>) -> Result<i64, TimingError> {
+    let after = timing.next_after(due - 1)?;
+    if after == due {
+        return Ok(due);
+    }
+    let before = timing.latest_at_or_before(due)?;
+    Ok(match read_foreign(due, last_tick, before, after) {
+        Foreign::InPlaceOf(tick) if tick == before => due,
+        Foreign::Extra => due,
+        Foreign::InPlaceOf(_) | Foreign::Handled(_) => after,
     })
 }
 
@@ -570,6 +597,56 @@ mod tests {
             plan_with(&daily, nine, Some(nine - day), (nine + 1) * 1_000).foreign,
             None
         );
+    }
+
+    #[test]
+    fn a_backlog_starting_off_the_timetable_runs_each_day_once() {
+        // `0 9 * * *` where another process wrote a `next` an hour off, found by an `All`
+        // catch-up once this process's own tick is due as well.
+        let daily = Timing::cron("0 9 * * *", "UTC").unwrap();
+        let day = 86_400;
+        // 2026-11-03 09:00 UTC.
+        let nine = 1_793_696_400;
+        let all = policy(CatchUp::All { max: 24 }, None);
+        let backlog = |due: i64, last_tick: i64, now: i64| {
+            let mut boundary = Boundary::default();
+            let (mut next, mut last_tick) = (due, last_tick);
+            let mut fired = Vec::new();
+            while next <= now {
+                let plan = plan(
+                    &daily,
+                    &all,
+                    next,
+                    Some(last_tick),
+                    now * 1_000,
+                    &mut boundary,
+                )
+                .unwrap();
+                last_tick = plan.fire.unwrap_or(last_tick);
+                fired.extend(plan.fire);
+                next = plan.next;
+            }
+            assert_eq!(next, nine + 2 * day);
+            fired
+        };
+        let now = nine + day + 60;
+        // 08:00 stands for today's 09:00, which is due: only that one runs.
+        assert_eq!(
+            backlog(nine - 3_600, nine - day, now),
+            [nine, nine + day],
+            "an hour early"
+        );
+        // 10:00 stands for today's 09:00, which nobody ran: 10:00 runs in its place.
+        assert_eq!(
+            backlog(nine + 3_600, nine - day, now),
+            [nine + 3_600, nine + day],
+            "an hour late"
+        );
+        // 10:00 after today's 09:00 ran: not run again.
+        assert_eq!(backlog(nine + 3_600, nine, now), [nine + day], "handled");
+        // An edit by hand, far from any tick: a tick of its own.
+        let edited = nine + 9 * 3_600;
+        assert_eq!(backlog(edited, nine, now), [edited, nine + day], "edited");
     }
 
     #[test]

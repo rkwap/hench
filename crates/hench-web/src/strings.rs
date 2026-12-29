@@ -24,6 +24,7 @@ pub(crate) struct Strings {
     pub(crate) theme_dark: &'static str,
     pub(crate) live: &'static str,
     pub(crate) live_help: &'static str,
+    pub(crate) live_failed: &'static str,
     pub(crate) read_only_badge: &'static str,
     pub(crate) docs: &'static str,
     pub(crate) server_time: &'static str,
@@ -106,6 +107,7 @@ pub(crate) struct Strings {
     pub(crate) confirm_delete_queue: &'static str,
     pub(crate) no_queues: &'static str,
     pub(crate) position: &'static str,
+    pub(crate) order: &'static str,
     pub(crate) newest_first: &'static str,
     pub(crate) oldest_first: &'static str,
     pub(crate) show_all: &'static str,
@@ -133,6 +135,7 @@ pub(crate) struct Strings {
     pub(crate) everything: &'static str,
     pub(crate) confirm_delete_selected: &'static str,
     pub(crate) confirm_kill_selected: &'static str,
+    pub(crate) confirm_kill_job: &'static str,
     pub(crate) select_all: &'static str,
     pub(crate) select_job: &'static str,
     pub(crate) no_retries: &'static str,
@@ -234,6 +237,7 @@ pub(crate) static EN: Strings = Strings {
     theme_dark: "Theme: dark",
     live: "Live",
     live_help: "Refresh this page automatically",
+    live_failed: "This page could not be refreshed and may be out of date; retrying.",
     read_only_badge: "read-only",
     docs: "Docs",
     server_time: "Server time",
@@ -310,6 +314,7 @@ pub(crate) static EN: Strings = Strings {
     confirm_delete_queue: "Delete this queue and every job in it?",
     no_queues: "There are no queues yet.",
     position: "#",
+    order: "Order",
     newest_first: "Newest first",
     oldest_first: "Oldest first",
     show_all: "Show all",
@@ -336,6 +341,7 @@ pub(crate) static EN: Strings = Strings {
     everything: "Every job",
     confirm_delete_selected: "Delete the selected jobs?",
     confirm_kill_selected: "Move the selected jobs to the dead set?",
+    confirm_kill_job: "Move this job to the dead set?",
     select_all: "Select all jobs on this page",
     select_job: "Select job",
     no_retries: "No retries found.",
@@ -569,7 +575,7 @@ pub(crate) fn notice(notice: &Notice) -> String {
         NoticeKind::QueueUnpaused => format!("Resumed queue “{subject}”."),
         NoticeKind::Quieted => format!("Asked {} to quiet down.", processes(notice.count)),
         NoticeKind::Stopped => format!("Asked {} to stop.", processes(notice.count)),
-        NoticeKind::NothingSelected => "Select at least one job first.".to_owned(),
+        NoticeKind::NothingSelected => "Select at least one row first.".to_owned(),
         NoticeKind::Gone => "That job is gone: it already ran, moved or was deleted.".to_owned(),
         NoticeKind::ProcessGone => "That process is no longer running.".to_owned(),
         NoticeKind::PeriodicEnqueued
@@ -583,10 +589,11 @@ pub(crate) fn notice(notice: &Notice) -> String {
         NoticeKind::LimitsReset | NoticeKind::LineCleared => limits::notice(notice, &subject),
         NoticeKind::LocksReleased => locks::notice(notice, &subject),
     };
-    if notice.failed > 0 {
+    // (The text about one named item already says that it failed, and why.)
+    if notice.failed > 0 && subject.is_empty() {
         text.push_str(&format!(
             " {} could not be changed; see the server logs.",
-            jobs(notice.failed)
+            crate::format::delimit(notice.failed)
         ));
     }
     text
@@ -864,7 +871,7 @@ mod tests {
         );
         assert_eq!(
             super::notice(&notice(NoticeKind::Deleted, 1, 1, "")),
-            "Deleted 1 job. 1 job could not be changed; see the server logs."
+            "Deleted 1 job. 1 could not be changed; see the server logs."
         );
         assert_eq!(
             super::notice(&notice(NoticeKind::QueuePaused, 0, 0, "mail")),

@@ -564,7 +564,8 @@ impl Processor {
     /// Pushes an interrupted job (see [`JobError::interrupted`]) to the back of its queue and
     /// acknowledges it: the job as fetched goes through client middleware again, like a new
     /// push, and replaces the fetched one in one step with reliable fetch. If the push is
-    /// rejected (invalid job, failing middleware), the job is handled as a failure instead.
+    /// rejected (invalid job, failing middleware), the job is handled as a failure instead; if
+    /// middleware stops it, the job is dropped, and its batch counts it dead.
     async fn push_back(
         &self,
         work: &UnitOfWork,
@@ -579,7 +580,7 @@ impl Processor {
         let original = work.parse().unwrap_or_else(|_| job.clone());
         let original = unique::engine::continuation(fetched, original);
         // A panicking client middleware is a rejected push, not a crashed processor.
-        let prepared = AssertUnwindSafe(engine.client.prepare_push(original))
+        let prepared = AssertUnwindSafe(engine.client.prepare_repush(original))
             .catch_unwind()
             .await
             .unwrap_or_else(|panic| Err(Error::Job(JobError::panic(panic))))
@@ -596,9 +597,12 @@ impl Processor {
                     "client middleware stopped pushing an interrupted job back to its queue; the \
                      job is dropped"
                 );
-                let lock = self.lock_op(fetched, &Classified::Success, None);
+                let dropped = Classified::not_pushed_back(job);
+                let report = self.account(fetched, &dropped).await;
+                let lock = self.lock_op(fetched, &dropped, None);
                 self.acknowledge_with(work, lock.as_ref()).await;
                 self.release_permits(fetched).await;
+                self.after_outcome(fetched, &dropped, report, elapsed).await;
                 return;
             }
             Err(error) => {
@@ -912,14 +916,7 @@ pub(crate) fn is_unavailable(error: &Error) -> bool {
     let Error::Redis(error) = error else {
         return false;
     };
-    error
-        .code()
-        .is_some_and(|code| UNAVAILABLE_CODES.contains(&code))
-        || error.clone().into_server_errors().is_some_and(|errors| {
-            errors
-                .iter()
-                .any(|(_, error)| UNAVAILABLE_CODES.contains(&error.code()))
-        })
+    crate::redis::has_code(error, &UNAVAILABLE_CODES)
 }
 
 #[cfg(test)]
@@ -946,6 +943,8 @@ mod tests {
             let error = ::redis::make_extension_error(code.into(), Some("detail".into()));
             assert!(is_unavailable(&Error::Redis(error)), "{code}");
         }
+        let in_script = crate::redis::tests::refused_script("-OOM command not allowed.");
+        assert!(is_unavailable(&Error::Redis(in_script)));
         let refused = RedisError::from(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
         assert!(is_unavailable(&Error::Redis(refused)));
         let wrong_type = ::redis::make_extension_error("WRONGTYPE".into(), None);

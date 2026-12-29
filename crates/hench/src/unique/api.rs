@@ -59,18 +59,21 @@ async fn remove(
     lock: &LockRef,
 ) -> Result<bool> {
     let attempt: Result<(i64, i64)> = async {
-        let mut conn = redis.conn().await?;
-        Ok(REMOVE_UNIQUE
-            .script()
-            .key(key)
-            .key(&lock.key)
-            .key(keys::UNIQUE_LOCKS)
-            .arg(kind)
-            .arg(value)
-            .arg(&lock.jid)
-            .arg(&lock.digest)
-            .invoke_async(&mut conn)
-            .await?)
+        Ok(redis
+            .run_once(|mut conn| async move {
+                REMOVE_UNIQUE
+                    .script()
+                    .key(key)
+                    .key(&lock.key)
+                    .key(keys::UNIQUE_LOCKS)
+                    .arg(kind)
+                    .arg(value)
+                    .arg(&lock.jid)
+                    .arg(&lock.digest)
+                    .invoke_async(&mut conn)
+                    .await
+            })
+            .await??)
     }
     .await;
     let error = match attempt {
@@ -137,23 +140,26 @@ pub(crate) async fn kill_from_set(
     value: &str,
     job: &JobPayload,
 ) -> Option<Result<i64>> {
-    let lock = releasable(job)?;
+    let (lock, morgue) = (&releasable(job)?, &morgue);
     let attempt: Result<(i64, i64)> = async {
-        let mut conn = redis.conn().await?;
-        Ok(KILL_UNIQUE
-            .script()
-            .key(source)
-            .key(morgue.key)
-            .key(&lock.key)
-            .key(keys::UNIQUE_LOCKS)
-            .arg(value)
-            .arg(morgue.now)
-            .arg(morgue.cutoff)
-            .arg(morgue.rank)
-            .arg(&lock.jid)
-            .arg(&lock.digest)
-            .invoke_async(&mut conn)
-            .await?)
+        Ok(redis
+            .run_once(|mut conn| async move {
+                KILL_UNIQUE
+                    .script()
+                    .key(source)
+                    .key(morgue.key)
+                    .key(&lock.key)
+                    .key(keys::UNIQUE_LOCKS)
+                    .arg(value)
+                    .arg(morgue.now)
+                    .arg(morgue.cutoff)
+                    .arg(morgue.rank)
+                    .arg(&lock.jid)
+                    .arg(&lock.digest)
+                    .invoke_async(&mut conn)
+                    .await
+            })
+            .await??)
     }
     .await;
     Some(attempt.map(|(moved, status)| {

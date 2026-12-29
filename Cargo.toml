@@ -26,7 +26,8 @@ redis = { version = "1.8", default-features = false, features = ["aio", "tokio-c
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 serde = { version = "1.0.220", features = ["derive"] }
 # float_roundtrip: floats in job arguments must parse back to the exact same value.
-serde_json = { version = "1.0.140", features = ["float_roundtrip"] }
+# 1.0.157: older versions can overflow the stack on untrusted JSON (RUSTSEC-2026-0650).
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 thiserror = "2"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "json", "fmt"] }

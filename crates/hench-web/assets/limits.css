@@ -38,8 +38,9 @@
   font-size: 0.85rem;
 }
 
+/* `anywhere` would squeeze the column to a few letters at phone widths. */
 .limit-name {
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .limit-kind {

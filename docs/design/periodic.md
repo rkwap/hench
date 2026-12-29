@@ -348,7 +348,12 @@ Guarantees (stated in the README and DESIGN):
   `0/10` (write `*/10`), `@reboot`, `@every …` (use `Periodic::every`), expressions with no tick
   within croner's search window from now (impossible dates such as `0 0 30 2 *`; round 3: the
   day and month fields are first checked against 29 years of dates, which refuses such a date in
-  milliseconds where croner's search, repeated by the retries below, took up to two seconds).
+  milliseconds where croner's search, repeated by the retries below, took up to two seconds; a
+  field without a value, such as a lone comma, is refused as fast). croner also accepts empty list
+  items (`5,`) and replaces names by their numbers in every field (`0 9 MON * *` would run on the
+  1st): both are refused when a schedule is defined or validated, not when a stored definition is
+  read, so that an upgrade parks no schedule. `7L` is the last Sunday, like `0L` (croner alone
+  never matches it).
   The expression is stored as written (trimmed, inner whitespace collapsed).
 - **Every.** `interval` in whole seconds, ≥ 1 s; `offset` in whole seconds, `< interval`
   (default 0). Ticks are `k × interval + offset` epoch seconds: aligned to the Unix epoch, so every
@@ -411,8 +416,11 @@ and hours fields that do not start with `*`: single values, lists and ranges. Ro
 `determine_job_type` counts single values only, so lists and ranges such as `30 1,13 * * *` ran
 twice in a fold and not at all in a gap; the wrapper now classifies by the fields' text and,
 for lists and ranges, drops the second pass of a fold and adds the instant after a gap (of up to
-two hours) in which a skipped wall clock time matches. The dashboard shows ticks in the
-schedule's zone with the UTC instant in the tooltip.
+two hours) in which a skipped wall clock time matches. Single values go through the same rules
+since then: croner's own gave a time of the hour before a gap a second tick right after it
+(`30 1 * * *` in Paris: 01:30 and 03:00), and none to a weekday's time skipped by a gap that ends
+at midnight (`30 23 * * SAT` in Nuuk). The dashboard shows ticks in the schedule's zone with the
+UTC instant in the tooltip.
 
 #### 2.2.5 Catch-up policies
 
@@ -616,10 +624,12 @@ the `Periodic` applied (`JobOptions::apply_overrides`), then `J::options()` fill
 options make the job unique (or throttled) and no explicit key was set, `job::<J>(args)` evaluates
 `J::unique_key(&args)` (and `J::throttle_key(&args)`) at definition time and stores the result as the
 template's explicit `unique.key` (and `throttle.key`), because the fire-time normalization
-(`Client::prepare_push`) is untyped and would otherwise hash all the arguments. The firing process's
-`default_job_options` and client middleware still apply at push time (`Client::prepare_push`),
-exactly as for scheduled jobs; normalization then computes the digest and the throttle field from the
-template.
+(`Client::prepare_push`) is untyped and would otherwise hash all the arguments. For the same reason the
+uniqueness and the throttle of the defining client's `default_job_options` join the merge when `J` has a
+key for them (`Periodic::apply_default_options`), except a default no template can hold (`unique`
+without `unique_for`, say): a schedule valid without it stays valid. The firing process's `default_job_options` and client
+middleware still apply at push time (`Client::prepare_push`), as for any first push; normalization then
+computes the digest and the throttle field from the template.
 
 Name rules: 1–200 bytes, no control characters, no leading or trailing whitespace, and not `.`
 or `..` (the dashboard and the JSON API name schedules in URL paths, where those are dot
@@ -1266,7 +1276,9 @@ poll():
         fire(due.name, due.score, now)?     # Err only when Redis is unavailable
 ```
 
-`fire(name, leased_score, now)`:
+`fire(name, leased_score, now)` (a score it writes, `ZADD XX` below, is written only while the
+schedule still has the score of the lease, `END_LEASE`: one given a new definition or resumed
+meanwhile keeps the time that gave it):
 
 1. `HGETALL periodic:<name>`. Empty ⇒ nothing to do (FIRE would return -3; send
    `PERIODIC_UNINDEX` and return). `paused` set ⇒ `PERIODIC_UNINDEX` and return (round 3: the
@@ -1275,7 +1287,7 @@ poll():
 2. Parse the definition (cached per digest, parsed again after five minutes so that a tzdata
    update reaches the poller). Unsupported `spec.v` or an unknown zone (old tzdata; the bundled
    database is consulted per name first) ⇒ `HSET error, error_at`, put the name on the local
-   skip list for 10 minutes, restore the score (`ZADD XX <leased_score>`), warn once; return.
+   skip list for 10 minutes (less if it is given another definition), restore the score (`ZADD XX <leased_score>`), warn once; return.
    Unparseable expression or template (invalid for every version) ⇒ the same, parked an hour.
 3. `T = next`. Missing ⇒ repair: FIRE with expected `''`, mode `skipped`, new next =
    `next_after(now)`. `T > now` (rescheduled meanwhile) ⇒ `ZADD XX T` and return.
@@ -1316,7 +1328,8 @@ instead of Redis `TIME`, so tests can jump hours without sleeping.
   per-schedule digests.
 - **Registration** (at start, in the poller task, before polling; also by processes with
   `periodic_poller(false)`): read `SMEMBERS periodic-group:<g>` and Redis `TIME`; stale names =
-  members not in the crontab; compute `next_new = next_after(now)` and `next_changed =
+  members the process defines no schedule for (one whose definition cannot be built any more is
+  reported, and stays as it is stored); compute `next_new = next_after(now)` and `next_changed =
   next_after(now − 60 s)` per schedule; send SYNC with all keys declared; `-1` ⇒ the group
   changed concurrently: read again and retry (at most 5 times, then report `could not register
   periodic jobs` and retry later). Log `registered periodic jobs` with the counts; each conflict
