@@ -138,7 +138,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - **Expiry**: a batch's data expires 30 days after its last activity (`batch_ttl`; activity
   extends it once a quarter of it, an hour at most, went by) and 24 hours after it finished
-  (`batch_linger`); a parent lives at least as long as each of its children.
+  (`batch_linger`); it outlives its scheduled members and their retries, and a parent lives at
+  least as long as each of its children.
 - **Tests**: fake clients capture a batch's jobs and its callbacks (`drain_all` runs them in
   order); inline clients run the jobs at the commit and the callbacks after them, and a
   workflow's stages one after the other, however many there are.

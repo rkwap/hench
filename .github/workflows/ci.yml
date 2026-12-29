@@ -3,7 +3,7 @@ name: CI
 # Every push to `main` and every pull request is checked, while the repository is public: there
 # GitHub Actions minutes are free and unlimited, while on a private repository they would use
 # the account's monthly minutes, so the jobs skip themselves. They can also be started by hand
-# from the Actions tab. The test suite runs in the Coverage workflow.
+# from the Actions tab. The Coverage workflow runs the test suite too.
 on:
   push:
     branches: [main]
@@ -67,3 +67,64 @@ jobs:
         run: |
           cargo update -p loco-rs --precise 1.2.0
           cargo check -p hench-loco --all-targets --all-features
+
+  deny:
+    # Security advisories, licenses, bans and sources of the dependencies (deny.toml).
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2.90.0
+        with:
+          tool: cargo-deny
+      - name: Dependencies
+        run: cargo deny --all-features check
+
+  macro-diagnostics:
+    # The compiler errors `#[hench::job]` gives, on the version they were recorded with
+    # (crates/hench/tests/ui/typeck/rustc-version.txt); other versions skip them.
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.97.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Macro diagnostics
+        run: cargo test -p hench --all-features --test macros
+        env:
+          HENCH_REQUIRE_TYPECK: 1
+
+  redis-versions:
+    # The test suite on the oldest Redis supported, and on one whose scripts see time stand still;
+    # the Coverage workflow runs it on the runner's version (7.0).
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        redis: ["6.2.19", "7.2.7"]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Build Redis
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch "$VERSION" https://github.com/redis/redis "$RUNNER_TEMP/redis"
+          make -C "$RUNNER_TEMP/redis" -j"$(nproc)" MALLOC=libc BUILD_TLS=yes > /dev/null
+          "$RUNNER_TEMP/redis/src/redis-server" --version
+          echo "HENCH_REDIS_SERVER=$RUNNER_TEMP/redis/src/redis-server" >> "$GITHUB_ENV"
+        env:
+          VERSION: ${{ matrix.redis }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test
+        run: cargo test --workspace --all-features

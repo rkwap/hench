@@ -337,18 +337,24 @@ async fn show<W: Write>(api: &Api, identity: &str, json: bool, out: &mut W) -> a
 /// Prints the `limits` section of `hench stats` (`json`: as JSON): the last hour's grants and
 /// refusals, the names with the most refusals first.
 pub async fn stats<W: Write>(api: &Api, json: bool, out: &mut W) -> anyhow::Result<()> {
+    if json {
+        return super::print_json(&stats_json(api).await?, out);
+    }
     let limits = api.limits();
     let in_use = limits.size().await?;
     let events = limits.events(Period::Minutes(60)).await?;
-    if json {
-        let mut value = events_json(&events);
-        value["in_use"] = json!(in_use);
-        serde_json::to_writer_pretty(&mut *out, &value)?;
-        writeln!(out)?;
-        return Ok(());
-    }
     writeln!(out, "Limits: {in_use} in use")?;
     write_last_hour(&events, TOP_NAMES, out)
+}
+
+/// The `limits` section of `hench stats --json`.
+pub(crate) async fn stats_json(api: &Api) -> anyhow::Result<Value> {
+    let limits = api.limits();
+    let in_use = limits.size().await?;
+    let events = limits.events(Period::Minutes(60)).await?;
+    let mut value = events_json(&events);
+    value["in_use"] = json!(in_use);
+    Ok(value)
 }
 
 /// Whether `hench stats all` prints this section: when limits are in use or were in the last

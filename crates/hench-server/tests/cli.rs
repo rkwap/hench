@@ -176,6 +176,17 @@ fn web_arguments_are_parsed_and_validated() {
         panic!("not web")
     };
     assert!(ServerConfig::from_args(&half).is_err());
+    // A user name with a colon could never log in; a password may have some.
+    let Command::Web(colon) = parse(&["web", "--username", "a:b", "--password", "c"])
+        .unwrap()
+        .command
+    else {
+        panic!("not web")
+    };
+    let error = ServerConfig::from_args(&colon).unwrap_err().to_string();
+    assert!(error.contains("--username must not contain"), "{error}");
+    let colon = config_of(&["web", "--username", "a", "--password", "b:c"]);
+    assert!(colon.credentials.is_some());
     // Defaults.
     let Command::Web(defaults) = parse(&["web"]).unwrap().command else {
         panic!("not web")
@@ -230,6 +241,15 @@ fn web_arguments_are_parsed_and_validated() {
             .allowed_hosts
             .is_none()
     );
+    // Blank entries name no host; a list of nothing else is refused, not taken for "every host".
+    let trailing = config_of(&["web", "--allowed-host", "x.example, ,"]);
+    let trailing = trailing.allowed_hosts.expect("one name is listed");
+    assert!(trailing.allows("x.example") && !trailing.allows("y.example"));
+    let Command::Web(blank) = parse(&["web", "--allowed-host", " "]).unwrap().command else {
+        panic!("not web")
+    };
+    let refused = ServerConfig::from_args(&blank).unwrap_err().to_string();
+    assert!(refused.contains("names no host"), "{refused}");
     // Malformed values.
     for args in [
         &["web", "--bind", "nowhere"][..],
@@ -299,6 +319,28 @@ fn other_commands_are_parsed() {
     assert!(parse(&["enqueue", "X", "--in", "5m", "--at", "2030-01-01T00:00:00Z"]).is_err());
     assert!(parse(&["enqueue", "X", "--args", "[1"]).is_err());
     assert!(parse(&[]).is_err());
+}
+
+#[test]
+fn negative_numbers_are_values_not_options() {
+    let unique = ["--unique-for", "1m", "--unique-key", "-7"];
+    let args = [&["enqueue", "X", "--args", "-5"][..], &unique].concat();
+    let Command::Enqueue(enqueue) = parse(&args).unwrap().command else {
+        panic!("not enqueue")
+    };
+    assert_eq!(enqueue.args.0, [json!(-5)]);
+    assert_eq!(enqueue.unique_key, Some(json!(-7)));
+    let schedule = ["periodic", "add", "x", "--every", "1h", "--class", "X"];
+    let args = [&schedule[..], &["--args", "-1.5"], &unique].concat();
+    assert!(parse(&args).is_ok());
+    // Not a number of retries: the message says what `--retry` takes.
+    for command in [&["enqueue", "X"][..], &schedule] {
+        let error = parse(&[command, &["--retry", "-1"]].concat()).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("is not true, false or a number"), "{error}");
+        // An option's name is still not a value.
+        assert!(parse(&[command, &["--args", "--retry", "1"]].concat()).is_err());
+    }
 }
 
 /// Runs `hench <args>` in process against `redis` and returns what it printed.
@@ -519,6 +561,45 @@ async fn stats_print_json() {
 }
 
 #[tokio::test]
+async fn a_section_reads_only_what_it_prints() {
+    // Every section read the whole report first: the processes, the sizes of the sets and the
+    // sixty hashes of the last hour's metrics for a list of queues.
+    let mut redis = TestRedis::start().await;
+    let api = seed(&redis).await;
+    let mut conn = api.redis().conn().await.unwrap();
+    for (section, unread) in [
+        ("queues", &["hgetall", "zcard"][..]),
+        ("processes", &["llen", "zcard"]),
+        ("overview", &["hgetall"]),
+        ("metrics", &["llen", "zcard"]),
+    ] {
+        let _: () = redis_rs::cmd("CONFIG")
+            .arg("RESETSTAT")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        run(&redis, &["stats", section]).await.unwrap();
+        let stats: String = redis_rs::cmd("INFO")
+            .arg("commandstats")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        for command in unread {
+            let stat = format!("cmdstat_{command}:");
+            assert!(!stats.contains(&stat), "{section} calls {command}: {stats}");
+        }
+    }
+    // The version needs no Redis.
+    redis.stop();
+    let text = run(&redis, &["stats", "version"]).await.unwrap();
+    assert!(text.starts_with("hench "), "{text}");
+    let json = run(&redis, &["stats", "version", "--json"]).await.unwrap();
+    let json: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+    assert!(json["time"].is_string(), "{json}");
+}
+
+#[tokio::test]
 async fn processes_can_be_quieted_and_stopped() {
     let redis = TestRedis::start().await;
     let api = seed(&redis).await;
@@ -637,6 +718,31 @@ async fn jobs_can_be_pushed() {
 }
 
 #[tokio::test]
+async fn names_the_json_api_refuses_are_refused_on_the_command_line() {
+    let redis = TestRedis::start().await;
+    let api = Api::new(redis.pool().await);
+    for (class, queue, expected) in [
+        ("X", "", "`--queue` must not be empty"),
+        ("X", " ", "`--queue` must not be empty"),
+        ("X", "q\nx", "`--queue` must not contain control characters"),
+        ("X\u{1b}[31m", "q", "must not contain control characters"),
+    ] {
+        for args in [
+            &["enqueue", class, "--queue", queue][..],
+            &[
+                "periodic", "add", "nightly", "--cron", "@daily", "--class", class, "--queue",
+                queue,
+            ],
+        ] {
+            let error = run(&redis, args).await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
+    }
+    assert!(api.queues().await.unwrap().is_empty());
+    assert_eq!(api.periodic().size().await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn unreachable_redis_is_a_clear_error() {
     let mut redis = TestRedis::start().await;
     redis.stop();
@@ -675,6 +781,68 @@ async fn the_binary_prints_stats() {
         .unwrap();
     assert_eq!(failed.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&failed.stderr).contains("hench: no live process"));
+}
+
+#[tokio::test]
+async fn a_reader_that_stops_early_is_not_a_failure() {
+    // `hench queues | head -1` said "Broken pipe" and failed, and so did `hench enqueue` with
+    // the job pushed.
+    let redis = TestRedis::start().await;
+    let api = seed(&redis).await;
+    for args in [
+        &["queues"][..],
+        &["queues", "--json"],
+        &["enqueue", "X", "--queue", "piped"],
+    ] {
+        let mut child = tokio::process::Command::new(binary())
+            .args(args)
+            .env("HENCH_REDIS_URL", redis.url())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        // Closed before the command has connected to Redis.
+        drop(child.stdout.take());
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+    assert_eq!(api.queue("piped").size().await.unwrap(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn output_that_cannot_be_written_is_a_failure_and_logs_are_not() {
+    let redis = TestRedis::start().await;
+    let api = seed(&redis).await;
+    let full = || -> Stdio {
+        let device = std::fs::File::options().write(true).open("/dev/full");
+        device.unwrap().into()
+    };
+    // Not `Command::output`, which pipes both streams whatever they were set to.
+    let hench = |args: &[&str], stdout: Stdio, stderr: Stdio| {
+        tokio::process::Command::new(binary())
+            .args(args)
+            .env("HENCH_REDIS_URL", redis.url())
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()
+            .unwrap()
+            .wait_with_output()
+    };
+    // Output lost to a full disk is an error.
+    let output = hench(&["queues"], full(), Stdio::piped()).await.unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("No space left"), "{stderr}");
+    // Error messages and logs that cannot be written do not panic: the exit code still says
+    // what happened, and the job (whose push logs a warning first) is still pushed.
+    for (args, code) in [(&["quiet", "nobody"][..], 1), (&["enqueue", "X"], 0)] {
+        let output = hench(args, Stdio::piped(), full()).await.unwrap();
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
+    }
+    assert_eq!(api.queue("default").size().await.unwrap(), 1);
 }
 
 /// Sends a bare HTTP/1.1 request and returns the status line and the body.
@@ -940,6 +1108,52 @@ async fn the_binary_refuses_the_health_check_path_as_prefix() {
         assert!(stderr.contains("health check"), "{prefix}: {stderr}");
         assert!(!stderr.contains("panicked"), "{prefix}: {stderr}");
     }
+}
+
+#[tokio::test]
+async fn switches_and_hosts_in_the_environment_take_the_usual_values() {
+    // Clap's own flags accept only `true` and `false` in the environment: `HENCH_WEB_API=1`,
+    // or a variable left empty in a compose file, kept the server from starting.
+    let web = |variables: &[(&str, &str)], args: &[&str]| {
+        tokio::process::Command::new(binary())
+            .arg("web")
+            .args(args)
+            .env("HENCH_REDIS_URL", "redis://127.0.0.1:1")
+            .envs(variables.iter().copied())
+            .output()
+    };
+    // Each run is refused after its arguments were read (exit code 1, not a usage error).
+    for on in ["1", "yes", "on", "true"] {
+        let output = web(&[("HENCH_WEB_API", on)], &["--bind", "0.0.0.0:0"]).await;
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(1), "{on}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("refusing to serve the JSON API"),
+            "{stderr}"
+        );
+    }
+    for off in ["0", "no", "off", "false", ""] {
+        let variables = [
+            ("HENCH_WEB_API", off),
+            ("HENCH_WEB_READ_ONLY", off),
+            ("HENCH_WEB_ALLOWED_HOSTS", "jobs.example.com,"),
+        ];
+        // The API would be refused first.
+        let args = ["--bind", "192.0.2.1:7420"];
+        let output = web(&variables, &args).await.unwrap();
+        assert_eq!(output.status.code(), Some(1), "{off}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("cannot listen on"), "{stderr}");
+    }
+    // An unknown word is an error, never a guess.
+    let output = web(&[("HENCH_WEB_READ_ONLY", "maybe")], &[]).await.unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--read-only") && stderr.contains("yes/no"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]

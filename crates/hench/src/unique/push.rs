@@ -7,13 +7,14 @@
 //! unique job is written twice. (A job without a lock in the same chunk can be, as with the
 //! `MULTI` of other pushes.)
 
+use ::redis::RedisError;
 use chrono::Utc;
 
 use crate::client::{PushResult, Stored};
 use crate::error::{Error, Result};
 use crate::keys;
 use crate::payload::{JobPayload, now_millis};
-use crate::redis::RedisPool;
+use crate::redis::{RedisPool, is_code, is_failover, refusal_in_script};
 use crate::unique::lua::UNIQUE_PUSH;
 use crate::unique::types::{MAX_UNIQUE_FOR_SECS, valid_digest};
 use crate::unique::{OnConflict, UniqueOption, UniqueUntil};
@@ -210,7 +211,16 @@ async fn push_chunk(
     }
     let invocation = &invocation;
     redis
-        .with_retry(|mut conn| async move { invocation.invoke_async(&mut conn).await })
+        .with_retry(|mut conn| async move {
+            let replies: Vec<(i64, String)> = invocation.invoke_async(&mut conn).await?;
+            // A server that is no longer the primary refused every job.
+            let refusal = replies
+                .iter()
+                .filter(|(code, _)| *code == -1)
+                .map(|(_, detail)| reported_error(detail))
+                .find(is_failover);
+            refusal.map_or(Ok(replies), Err)
+        })
         .await
 }
 
@@ -251,22 +261,19 @@ fn result_of(job: &Prepared, code: i64, detail: String) -> Result<PushResult> {
 /// The Redis error a script reported for one job (`WRONGTYPE ...`, `OOM ...`), with its code,
 /// so that callers recognize Redis being unavailable as for any other command.
 pub(crate) fn script_error(text: &str) -> Error {
+    Error::Redis(reported_error(text))
+}
+
+/// [`script_error`], as the Redis error.
+fn reported_error(text: &str) -> RedisError {
     let text = text.trim();
-    let (code, detail) = text.split_once(' ').unwrap_or((text, ""));
-    if !code.is_empty()
-        && code
-            .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte == b'_')
-    {
-        Error::Redis(::redis::make_extension_error(
-            code.to_owned(),
-            Some(detail.to_owned()),
-        ))
+    let (code, detail) = refusal_in_script(text)
+        .or_else(|| text.split_once(' '))
+        .unwrap_or((text, ""));
+    if is_code(code) {
+        ::redis::make_extension_error(code.to_owned(), Some(detail.to_owned()))
     } else {
-        Error::Redis(::redis::make_extension_error(
-            "ERR".to_owned(),
-            Some(text.to_owned()),
-        ))
+        ::redis::make_extension_error("ERR".to_owned(), Some(text.to_owned()))
     }
 }
 
@@ -351,6 +358,17 @@ mod tests {
             panic!("a Redis error");
         };
         assert_eq!(error.code(), Some("OOM"));
+        // As Redis 6.2 gives it to the script.
+        let Error::Redis(error) = script_error(
+            "@user_script: 82: -OOM command not allowed when used memory > 'maxmemory'.\r\n",
+        ) else {
+            panic!("a Redis error");
+        };
+        assert_eq!(error.code(), Some("OOM"));
+        assert_eq!(
+            error.detail(),
+            Some("command not allowed when used memory > 'maxmemory'.")
+        );
         let Error::Redis(error) = script_error("WRONGTYPE Operation against a key") else {
             panic!("a Redis error");
         };

@@ -268,6 +268,118 @@ async fn names_used_elsewhere_are_reported_and_left_alone() {
     );
 }
 
+/// A job type with a unique key of its own, but not unique.
+struct Keyed;
+
+impl Job for Keyed {
+    const NAME: &'static str = "periodic::Keyed";
+    type Args = (i64,);
+
+    fn unique_key((id,): &Self::Args) -> Option<Value> {
+        Some(json!([id]))
+    }
+
+    async fn perform(&self, _ctx: &JobContext, _args: Self::Args) -> Result<(), JobError> {
+        Ok(())
+    }
+}
+
+/// Default job options that cannot make a job unique by themselves (they complete those of the
+/// job types that are, say) leave the schedules of the others as they were: a deployment that
+/// adds them deletes none.
+#[tokio::test]
+async fn a_deployment_with_incomplete_default_options_keeps_its_schedules() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let report = || Periodic::cron("report", "0 2 * * *").job::<Keyed>((7,));
+    let registration = || async {
+        let crontabs = hgetall(&pool, keys::PERIODIC_CRONTABS).await;
+        crontabs.get("default").cloned()
+    };
+    let worker = poller(&redis, |builder| builder.periodic(report())).await;
+    wait_for("registered", WAIT, || async {
+        registration().await.is_some()
+    })
+    .await;
+    worker.launcher.stop().await.unwrap();
+    let api = Api::new(pool.clone()).periodic();
+    assert!(api.pause("report").await.unwrap());
+    let stored = schedule(&pool, "report").await;
+    for defaults in [
+        JobOptions::new().unique_until(hench::UniqueUntil::Start),
+        JobOptions::new().unique_for(Duration::ZERO),
+    ] {
+        let before = registration().await;
+        let worker = poller(&redis, |builder| {
+            let builder = builder.default_job_options(defaults.clone());
+            builder.periodic(report())
+        })
+        .await;
+        wait_for("registered again", WAIT, || async {
+            registration().await != before
+        })
+        .await;
+        worker.launcher.stop().await.unwrap();
+        assert_eq!(schedule(&pool, "report").await, stored, "{defaults:?}");
+        // Nor do they get in the way of a schedule created through the API.
+        let client = redis.client().await.with_default_job_options(defaults);
+        let created = Api::from_client(client).periodic();
+        created
+            .upsert(&Periodic::cron("dynamic", "0 3 * * *").job::<Keyed>((8,)))
+            .await
+            .unwrap();
+    }
+}
+
+/// Unique until it starts, for as long as the default job options say.
+struct UntilStart;
+
+impl Job for UntilStart {
+    const NAME: &'static str = "periodic::UntilStart";
+    type Args = (i64,);
+
+    fn options() -> JobOptions {
+        JobOptions::new().unique_until(hench::UniqueUntil::Start)
+    }
+
+    fn unique_key((id,): &Self::Args) -> Option<Value> {
+        Some(json!([id]))
+    }
+
+    async fn perform(&self, _ctx: &JobContext, _args: Self::Args) -> Result<(), JobError> {
+        Ok(())
+    }
+}
+
+/// A schedule whose job type only the default job options make whole is as good as a typed push of
+/// that job, in the code of a worker and through the API.
+#[tokio::test]
+async fn the_default_options_complete_the_uniqueness_of_a_schedule() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let defaults = JobOptions::new().unique_for(Duration::from_secs(60));
+    let schedule_of = |name| Periodic::cron(name, "0 2 * * *").job::<UntilStart>((7,));
+    let client = redis.client().await;
+    let client = client.with_default_job_options(defaults.clone());
+    let api = Api::from_client(client).periodic();
+    api.upsert(&schedule_of("api")).await.unwrap();
+    let worker = poller(&redis, |builder| {
+        let builder = builder.default_job_options(defaults);
+        builder.periodic(schedule_of("code"))
+    })
+    .await;
+    wait_for("registered", WAIT, || async {
+        !schedule(&pool, "code").await.is_empty()
+    })
+    .await;
+    worker.launcher.stop().await.unwrap();
+    for name in ["api", "code"] {
+        let job: Value = serde_json::from_str(&schedule(&pool, name).await["job"]).unwrap();
+        let unique = json!({"for": 60, "until": "start", "key": [7]});
+        assert_eq!(job["unique"], unique, "{name}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_registrations_leave_one_crontab_or_the_other() {
     let redis = TestRedis::start().await;
@@ -496,6 +608,30 @@ impl ClientMiddleware for Middle {
         }
         next.run(job).await
     }
+}
+
+/// A check interval beyond what the clock can count means "never check the registration", not a
+/// poller that dies at its start: the schedules fire.
+#[tokio::test]
+async fn schedules_fire_whatever_the_check_interval() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let clock = ManualClock::new(at(T0));
+    let worker = poller(&redis, |builder| {
+        builder
+            .data(clock.clone())
+            .periodic_check_interval(Duration::MAX)
+            .periodic(
+                Periodic::every("a", Duration::from_secs(60))
+                    .class("Report", vec![])
+                    .queue("out"),
+            )
+    })
+    .await;
+    wait_for_field(&pool, "a", "next", "1793613660").await;
+    clock.set(at(T0 + 30));
+    wait_for_field(&pool, "a", "last_result", "enqueued").await;
+    worker.launcher.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -1059,7 +1195,9 @@ async fn every_second_ticks_are_enqueued_exactly_once_by_competing_processes() {
     let api = Api::new(pool.clone()).periodic();
     for i in 0..SCHEDULES {
         api.upsert(
+            // On a busy machine a tick may come late, but none is dropped.
             &Periodic::cron(format!("s{i}"), "* * * * * *")
+                .catch_up(CatchUp::All { max: 100 })
                 .class("Report", vec![])
                 .queue("out"),
         )
@@ -1153,6 +1291,59 @@ async fn a_poller_that_dies_between_lease_and_fire_leaves_its_tick_to_another_af
     assert_eq!(schedule(&pool, "m").await["fired"], "1");
 }
 
+/// Client middleware that refuses every job for good, once its gate is open.
+struct Refusing(Arc<Gate>);
+
+#[async_trait]
+impl ClientMiddleware for Refusing {
+    async fn call(
+        &self,
+        _job: JobPayload,
+        _redis: &RedisPool,
+        _next: ClientNext<'_>,
+    ) -> hench::Result<Option<JobPayload>> {
+        self.0.pass().await;
+        Err(hench::Error::InvalidJob("tenant disabled".to_owned()))
+    }
+}
+
+/// A tick that can never be pushed parks its schedule for an hour, unless the schedule was given
+/// another definition meanwhile: that one is due when it says.
+#[tokio::test]
+async fn a_schedule_replaced_while_its_tick_is_refused_is_due_at_its_new_time() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let clock = ManualClock::new(at(T0));
+    let api = Api::new(pool.clone()).periodic().with_clock(clock.clone());
+    let every = |secs| {
+        Periodic::every("m", Duration::from_secs(secs))
+            .class("Report", vec![])
+            .queue("out")
+    };
+    api.upsert(&every(60)).await.unwrap();
+    let gate = Arc::new(Gate::default());
+    let middleware = Refusing(gate.clone());
+    let worker = poller(&redis, |builder| {
+        builder.data(clock.clone()).client_middleware(middleware)
+    })
+    .await;
+    clock.set(at(T0 + 30));
+    wait_for("the tick leased", WAIT, || async { gate.entered() == 1 }).await;
+    api.upsert(&every(300)).await.unwrap();
+    gate.open();
+    wait_for("the refusal reported", WAIT, || async {
+        let refused = worker.errors.with_context("periodic job is invalid");
+        !refused.is_empty()
+    })
+    .await;
+    let replaced = schedule(&pool, "m").await;
+    let next = replaced["next"].parse().unwrap();
+    assert_eq!(zrange(&pool, keys::PERIODIC).await, [(b"m".to_vec(), next)]);
+    // Nor does it carry the error of the old one.
+    assert!(!replaced.contains_key("error"), "{replaced:?}");
+    worker.launcher.stop().await.unwrap();
+}
+
 /// Client middleware that stalls Redis once it is armed, right before the tick's `FIRE` is
 /// sent, so that the `FIRE` times out on the client but runs once Redis resumes.
 struct Staller {
@@ -1169,18 +1360,11 @@ impl ClientMiddleware for Staller {
         next: ClientNext<'_>,
     ) -> hench::Result<Option<JobPayload>> {
         if self.armed.swap(false, Ordering::SeqCst) {
-            let stall = self.redis.clone();
+            let redis = self.redis.clone();
             tokio::spawn(async move {
-                let mut conn = stall.conn().await.unwrap();
-                let _: i64 = hench::redis_rs::cmd("EVAL")
-                    .arg(BUSY_LOOP)
-                    .arg(0)
-                    .arg(1_200)
-                    .query_async(&mut conn)
-                    .await
-                    .unwrap();
+                let () = cmd(&redis, &stall(Duration::from_millis(1_200))).await;
             });
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_until_stalled(&self.redis).await;
         }
         next.run(job).await
     }
@@ -1191,9 +1375,8 @@ impl ClientMiddleware for Staller {
 /// the timeout enqueue it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fire_whose_reply_is_lost_enqueues_once() {
-    let redis = TestRedis::start().await;
+    let redis = stallable_redis().await;
     let pool = redis.pool().await;
-    allow_long_scripts(&pool).await;
     let clock = ManualClock::new(at(T0));
     let api = Api::new(pool.clone()).periodic().with_clock(clock.clone());
     api.upsert(
@@ -1555,8 +1738,14 @@ async fn a_zone_this_process_does_not_know_is_left_to_the_processes_that_do() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let score: Option<f64> = cmd(&pool, &redis_cmd!("ZSCORE", keys::PERIODIC, "zoned")).await;
     assert_eq!(score, Some(1_793_613_660.0));
-    worker.launcher.stop().await.unwrap();
     assert_eq!(ticks(&pool, "out").await.get("zoned"), None);
+    // Given a definition this process can read, the schedule fires here, not after the ten
+    // minutes it would leave the other one alone.
+    let readable = Periodic::cron("zoned", "* * * * *").class("Report", vec![]);
+    api.upsert(&readable.queue("out")).await.unwrap();
+    clock.set(at(T0 + 91));
+    wait_for_field(&pool, "zoned", "last_result", "enqueued").await;
+    worker.launcher.stop().await.unwrap();
     // Not reported as invalid: the processes that know the zone fire it.
     assert!(
         worker
@@ -1717,15 +1906,14 @@ async fn a_crontab_lost_to_a_restore_of_older_data_is_registered_again() {
     .await;
     let digest_b = registered_digest(&pool).await;
     assert_ne!(digest_a, digest_b, "crontabs differing by names only");
-    // Redis is restored to the backup taken under deploy A.
-    let _: () = cmd(&pool, &redis_cmd!("FLUSHALL")).await;
+    // Redis is restored to the backup taken under deploy A, in one step: B sees no part of it.
+    let mut restore = hench::redis_rs::pipe();
+    restore.atomic().add_command(redis_cmd!("FLUSHALL"));
     for (name, dump, ttl) in &dumps {
-        let _: () = cmd(
-            &pool,
-            &redis_cmd!("RESTORE", name, *ttl, dump.as_slice(), "REPLACE"),
-        )
-        .await;
+        restore.add_command(redis_cmd!("RESTORE", name, *ttl, dump.as_slice()));
     }
+    let mut conn = pool.conn().await.unwrap();
+    let () = restore.query_async(&mut conn).await.unwrap();
     wait_for("B registered again", WAIT, || async {
         exists(&pool, &keys::periodic("b1")).await && !exists(&pool, &keys::periodic("a2")).await
     })

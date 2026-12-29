@@ -17,6 +17,7 @@ use chrono::Utc;
 use futures::stream::Stream;
 
 use crate::api::events::{self, EventKind};
+use crate::api::page::bounds;
 use crate::api::{Api, JobRecord, Page, SortedEntry, batched};
 use crate::error::Result;
 use crate::keys;
@@ -300,10 +301,9 @@ impl Limits {
         let offset = (number - 1).saturating_mul(size);
         let (members, total) = if order == LimitOrder::LastUsed && filter.is_empty() {
             let total = self.size().await?;
-            let members = if size == 0 {
-                Vec::new()
-            } else {
-                self.recent(offset, size).await?
+            let members = match bounds(number, size) {
+                Some(_) => self.recent(offset, size).await?,
+                None => Vec::new(),
             };
             (members, total)
         } else {
@@ -500,8 +500,8 @@ impl Limits {
 
     /// The scheduled jobs a limit identity rescheduled last (their `limited.by` is
     /// `<kind>:<id>`), earliest first: at most `max` (at most 1000), among the 50,000 earliest
-    /// scheduled jobs. Redis looks for the label as the engine writes it (`"by":"<label>"`), a
-    /// thousand jobs per call, and sends only the jobs holding it; each is then checked.
+    /// scheduled jobs. Redis looks for the label as the engine writes it (`"by":"<label>"`), 500
+    /// jobs per call, and sends only the jobs holding it; each is then checked.
     pub async fn waiting(&self, kind: LimitKind, id: &str, max: usize) -> Result<Vec<SortedEntry>> {
         let label = format!("{}:{}", kind.letter(), stored_id(id));
         let max = max.min(MAX_WAITING);

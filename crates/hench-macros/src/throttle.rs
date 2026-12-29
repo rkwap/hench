@@ -15,6 +15,7 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{Expr, ExprLit, Ident, Lit, LitStr, Path, Token};
 
+use crate::attrs::expr;
 use crate::spec::{Kind, Period, Spec};
 
 /// Longest throttle name (`hench::limit`'s rule).
@@ -249,7 +250,7 @@ fn limit_tokens(krate: &Path, spec: &Spec) -> TokenStream {
 
 /// `throttle = "name"`.
 fn name(meta: &ParseNestedMeta<'_>) -> syn::Result<LitStr> {
-    let value: Expr = meta.value()?.parse()?;
+    let value = expr(meta)?;
     match &value {
         Expr::Lit(ExprLit {
             lit: Lit::Str(text),
@@ -331,7 +332,7 @@ fn one_limit(limit: &ParseNestedMeta<'_>) -> syn::Result<Spec> {
             ),
         ));
     }
-    let value: Expr = limit.value()?.parse()?;
+    let value = expr(limit)?;
     let text = match &value {
         Expr::Lit(ExprLit {
             lit: Lit::Int(int), ..

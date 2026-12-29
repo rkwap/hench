@@ -68,7 +68,7 @@ mod running {
     use crate::config::ErrorContext;
     use crate::error::{Error, JobError, Result};
     use crate::keys;
-    use crate::launcher::Engine;
+    use crate::launcher::{Engine, later};
     use crate::payload::{JobPayload, generate_jid, now_millis, now_secs_f64};
     use crate::periodic::PeriodicMeta;
     use crate::periodic::clock::Clock;
@@ -153,20 +153,34 @@ mod running {
         /// The crontab this process registers, if it registers one.
         crontab: Option<Crontab>,
         cache: HashMap<String, Cached>,
-        /// Names this process cannot handle, until when.
-        skip: HashMap<String, Instant>,
+        /// The schedules this process cannot handle, by name.
+        skip: HashMap<String, Skipped>,
         /// Unreadable definitions already warned about (name, digest).
         warned: HashSet<(String, String)>,
         /// Schedules whose `next` was not a tick of their timetable, already warned about (name,
         /// digest).
         disagreed: HashSet<(String, String)>,
+        /// Schedules whose last tick could not be enqueued for a reason of their own (client
+        /// middleware failing, a key of the wrong type), since when: retried when their lease
+        /// ends.
+        failing: HashMap<String, Instant>,
         /// Consecutive failed polls.
         failures: u32,
+    }
+
+    /// A schedule left to other processes for a while.
+    struct Skipped {
+        /// Its definition, the one this process cannot read.
+        digest: String,
+        until: Instant,
     }
 
     /// This process's crontab and its registration state.
     struct Crontab {
         group: String,
+        /// Every schedule this process defines: none of them is pruned, not even one without a
+        /// definition below (Redis keeps the one it has).
+        names: HashSet<String>,
         definitions: Vec<Definition>,
         digest: String,
         registered: bool,
@@ -191,7 +205,7 @@ mod running {
         poller.register_or_report().await;
         let config = engine.config.clone();
         let check_every = config.periodic_check_interval;
-        let mut next_check = Instant::now() + check_every;
+        let mut next_check = later(check_every).into_std();
         let mut next_register = Instant::now() + REGISTER_RETRY.min(check_every);
         while !engine.stopping.is_cancelled() {
             let pause = if config.periodic_poller {
@@ -205,7 +219,9 @@ mod running {
                     None => break,
                     Some(Ok(Ok(idle))) => {
                         poller.failures = 0;
-                        engine.periodic_outage.succeeded();
+                        if !poller.has_failing() {
+                            engine.periodic_outage.succeeded();
+                        }
                         idle
                     }
                     Some(Ok(Err(error))) => {
@@ -234,13 +250,15 @@ mod running {
             }
             if Instant::now() >= next_check {
                 poller.check_registration().await;
-                next_check = Instant::now() + check_every;
+                poller.check_skipped().await;
+                next_check = later(check_every).into_std();
             }
-            let until_check = next_check.saturating_duration_since(Instant::now());
+            let register = poller.needs_registration().then_some(next_register);
+            let pause = pause_until(pause, Instant::now(), next_check, register);
             let jitter = JITTER
                 .min(config.periodic_poll_interval)
                 .mul_f64(fastrand::f64());
-            let pause = pause.min(until_check) + jitter;
+            let pause = pause + jitter;
             if engine
                 .stopping
                 .run_until_cancelled(tokio::time::sleep(pause))
@@ -253,6 +271,19 @@ mod running {
         tracing::debug!("periodic poller stopped");
     }
 
+    /// How long the loop sleeps when the poll may rest for `pause`: until the next registration
+    /// check at the latest, and until `next_register` while the crontab is still to be registered
+    /// (a process that does not poll would otherwise only try again at its next check).
+    fn pause_until(
+        pause: Duration,
+        now: Instant,
+        next_check: Instant,
+        next_register: Option<Instant>,
+    ) -> Duration {
+        let until = next_register.map_or(next_check, |register| register.min(next_check));
+        pause.min(until.saturating_duration_since(now))
+    }
+
     /// The outcome of one fire, for the poll's logs.
     enum Handled {
         /// A job was written.
@@ -261,6 +292,8 @@ mod running {
         Other,
         /// A definition this process cannot read (left to others, or parked).
         Unreadable,
+        /// The tick could not be enqueued (reported): tried again when the lease ends.
+        Failed,
     }
 
     impl Poller {
@@ -297,6 +330,11 @@ mod running {
                 );
                 Crontab {
                     group: group(config).to_owned(),
+                    names: config
+                        .periodic
+                        .iter()
+                        .map(|periodic| periodic.name().to_owned())
+                        .collect(),
                     definitions,
                     digest,
                     registered: false,
@@ -312,8 +350,21 @@ mod running {
                 skip: HashMap::new(),
                 warned: HashSet::new(),
                 disagreed: HashSet::new(),
+                failing: HashMap::new(),
                 failures: 0,
             }
+        }
+
+        /// Whether a schedule that failed waits for its next try: the episode of failures is not
+        /// over because a poll found nothing else to do. Another process may take that try, so a
+        /// failure counts until its lease and a poll have passed.
+        fn has_failing(&mut self) -> bool {
+            let config = &self.engine.config;
+            let retried = config
+                .periodic_lease
+                .saturating_add(config.periodic_poll_interval);
+            self.failing.retain(|_, since| since.elapsed() < retried);
+            !self.failing.is_empty()
         }
 
         fn needs_registration(&self) -> bool {
@@ -350,11 +401,6 @@ mod running {
             let engine = &self.engine;
             let redis = &engine.redis;
             let members_key = keys::periodic_group(&crontab.group);
-            let names: HashSet<String> = crontab
-                .definitions
-                .iter()
-                .map(|definition| definition.name.clone())
-                .collect();
             for _ in 0..SYNC_ATTEMPTS {
                 let key = members_key.as_str();
                 let mut members: Vec<String> = redis
@@ -368,7 +414,7 @@ mod running {
                 members.sort_unstable();
                 let stale: Vec<String> = members
                     .iter()
-                    .filter(|member| !names.contains(member.as_str()))
+                    .filter(|member| !crontab.names.contains(member.as_str()))
                     .cloned()
                     .collect();
                 let now_ms = self.clock.now_ms(redis).await?;
@@ -544,17 +590,34 @@ mod running {
         /// up to [`MAX_SKIP`] (the most recent ones).
         fn skip_list(&mut self) -> Vec<String> {
             let now = Instant::now();
-            self.skip.retain(|_, until| *until > now);
+            self.skip.retain(|_, skipped| skipped.until > now);
             let mut names: Vec<(String, Instant)> = self
                 .skip
                 .iter()
-                .map(|(name, until)| (name.clone(), *until))
+                .map(|(name, skipped)| (name.clone(), skipped.until))
                 .collect();
             if names.len() > MAX_SKIP {
                 names.sort_by_key(|(_, until)| std::cmp::Reverse(*until));
                 names.truncate(MAX_SKIP);
             }
             names.into_iter().map(|(name, _)| name).collect()
+        }
+
+        /// Skips no longer the schedules given another definition since: this process may read
+        /// that one. (Checked again later when Redis does not answer.)
+        async fn check_skipped(&mut self) {
+            let names: Vec<String> = self.skip.keys().cloned().collect();
+            for names in names.chunks(1_000) {
+                let Ok(digests) = store::digests(&self.engine.redis, names).await else {
+                    return;
+                };
+                for (name, digest) in names.iter().zip(digests) {
+                    let skipped = self.skip.get(name).map(|skipped| skipped.digest.as_str());
+                    if skipped != digest.as_deref() {
+                        self.skip.remove(name);
+                    }
+                }
+            }
         }
 
         /// Fires every due schedule, then says how long the poller may sleep. Fails only when
@@ -591,16 +654,27 @@ mod running {
                 if self
                     .skip
                     .get(&name)
-                    .is_some_and(|until| *until > Instant::now())
+                    .is_some_and(|skipped| skipped.until > Instant::now())
                 {
                     // Skipped, but beyond the names sent: it keeps the lease just taken (newer
                     // processes fire it when the lease ends) rather than its past score, which
                     // would hand it back at once.
                     unreadable += 1;
                 } else {
-                    match self.fire(&name, score, leased.now_ms).await? {
+                    let lease_ms = i64::try_from(config.periodic_lease.as_millis());
+                    let until = leased.now_ms.saturating_add(lease_ms.unwrap_or(i64::MAX));
+                    let lease = Lease {
+                        score,
+                        until: until as f64 / 1_000.0,
+                    };
+                    let handled = self.fire(&name, lease, leased.now_ms).await?;
+                    self.failing.remove(&name);
+                    match handled {
                         Handled::Enqueued => enqueued += 1,
                         Handled::Unreadable => unreadable += 1,
+                        Handled::Failed => {
+                            self.failing.insert(name, Instant::now());
+                        }
                         Handled::Other => {}
                     }
                 }
@@ -658,9 +732,9 @@ mod running {
 
         /// Handles a leased schedule (`docs/design/periodic.md` §2.6, "fire"). Fails only when
         /// Redis is unavailable (the schedule's score is restored first when possible).
-        async fn fire(&mut self, name: &str, leased_score: f64, now_ms: i64) -> Result<Handled> {
+        async fn fire(&mut self, name: &str, lease: Lease, now_ms: i64) -> Result<Handled> {
             for _ in 0..CHANGED_RETRIES {
-                if let Some(handled) = self.fire_once(name, leased_score, now_ms).await? {
+                if let Some(handled) = self.fire_once(name, lease, now_ms).await? {
                     return Ok(handled);
                 }
                 // The definition changed meanwhile: read it again.
@@ -676,7 +750,7 @@ mod running {
         async fn fire_once(
             &mut self,
             name: &str,
-            leased_score: f64,
+            lease: Lease,
             now_ms: i64,
         ) -> Result<Option<Handled>> {
             let redis = self.engine.redis.clone();
@@ -691,7 +765,7 @@ mod running {
             let compiled = match self.compiled(name, &fields) {
                 Ok(compiled) => compiled,
                 Err(unreadable) => {
-                    self.unreadable(name, &digest, &unreadable, leased_score, now_ms)
+                    self.unreadable(name, &digest, &unreadable, lease, now_ms)
                         .await?;
                     return Ok(Some(Handled::Unreadable));
                 }
@@ -713,7 +787,7 @@ mod running {
             };
             if stored_next > now {
                 // Rescheduled meanwhile: due later.
-                store::rescore(&redis, name, stored_next as f64).await?;
+                store::end_lease(&redis, name, lease.until, stored_next as f64).await?;
                 return Ok(Some(Handled::Other));
             }
             // A `next` at or before the last tick fired (a timetable changed right after a tick)
@@ -763,7 +837,7 @@ mod running {
                         .advance(name, &expected, &digest, None, 0, String::new(), now_ms)
                         .await?;
                     let reason = format!("no next tick: {error}");
-                    store::set_error(&redis, name, &reason, now_ms).await?;
+                    store::set_error(&redis, name, &digest, &reason, now_ms).await?;
                     self.engine.config.handle_error(
                         &JobError::msg(format!("periodic job `{name}`: {reason}")),
                         &ErrorContext::new("periodic job is invalid"),
@@ -811,7 +885,7 @@ mod running {
                 name,
                 expected: &expected,
                 digest: &digest,
-                leased_score,
+                lease,
                 now_ms,
             };
             self.enqueue_tick(&target, &compiled, &planned, tick).await
@@ -857,20 +931,24 @@ mod running {
             name: &str,
             digest: &str,
             unreadable: &Unreadable,
-            leased_score: f64,
+            lease: Lease,
             now_ms: i64,
         ) -> Result<()> {
             let redis = &self.engine.redis;
             let reason = format!("{} (process {})", unreadable.reason(), self.engine.identity);
-            store::set_error(redis, name, &reason, now_ms).await?;
+            store::set_error(redis, name, digest, &reason, now_ms).await?;
             match unreadable {
                 Unreadable::Newer(_) | Unreadable::UnknownZone(_) => {
-                    self.skip.insert(name.to_owned(), Instant::now() + SKIP_FOR);
-                    store::rescore(redis, name, leased_score).await?;
+                    let skipped = Skipped {
+                        digest: digest.to_owned(),
+                        until: Instant::now() + SKIP_FOR,
+                    };
+                    self.skip.insert(name.to_owned(), skipped);
+                    store::end_lease(redis, name, lease.until, lease.score).await?;
                 }
                 Unreadable::Invalid(_) => {
                     let later = now_ms as f64 / 1_000.0 + INVALID_DELAY_SECS;
-                    store::rescore(redis, name, later).await?;
+                    store::end_lease(redis, name, lease.until, later).await?;
                 }
             }
             if self.warned.insert((name.to_owned(), digest.to_owned())) {
@@ -973,7 +1051,7 @@ mod running {
                 name,
                 expected,
                 digest,
-                leased_score,
+                lease,
                 now_ms,
             } = *target;
             let engine = self.engine.clone();
@@ -993,9 +1071,9 @@ mod running {
                 Err(error @ (Error::InvalidJob(_) | Error::Json(_))) => {
                     // The template can never be pushed: recorded, tried again in an hour.
                     let reason = format!("the job cannot be pushed: {error}");
-                    store::set_error(redis, name, &reason, now_ms).await?;
-                    store::rescore(redis, name, now_ms as f64 / 1_000.0 + INVALID_DELAY_SECS)
-                        .await?;
+                    store::set_error(redis, name, digest, &reason, now_ms).await?;
+                    let later = now_ms as f64 / 1_000.0 + INVALID_DELAY_SECS;
+                    store::end_lease(redis, name, lease.until, later).await?;
                     engine.config.handle_error(
                         &error.into_job_error(),
                         &ErrorContext::new("periodic job is invalid").with_jobstr(&jobstr),
@@ -1004,7 +1082,8 @@ mod running {
                 }
                 Err(error) if is_unavailable(&error) => {
                     // Redis cannot serve now: give the schedule its score back; the poll stops.
-                    if let Err(restore) = store::rescore(redis, name, leased_score).await {
+                    let restored = store::end_lease(redis, name, lease.until, lease.score).await;
+                    if let Err(restore) = restored {
                         tracing::debug!(
                             error = %restore,
                             "could not give a periodic schedule its score back"
@@ -1016,11 +1095,11 @@ mod running {
                     // Client middleware failing or panicking: recorded, retried when the lease
                     // ends, reported through the outage notices (rate-limited).
                     let reason = format!("the push failed: {error}");
-                    store::set_error(redis, name, &reason, now_ms).await?;
+                    store::set_error(redis, name, digest, &reason, now_ms).await?;
                     engine
                         .periodic_outage
                         .failed_with_job(&engine.config, error, Some(&jobstr));
-                    return Ok(Some(Handled::Other));
+                    return Ok(Some(Handled::Failed));
                 }
             };
             let late_ms = now_ms - tick * 1_000;
@@ -1065,7 +1144,8 @@ mod running {
             let fired = match store::fire(redis, &fire, &events_key()).await {
                 Ok(fired) => fired,
                 Err(error) if is_unavailable(&error) => {
-                    if let Err(restore) = store::rescore(redis, name, leased_score).await {
+                    let restored = store::end_lease(redis, name, lease.until, lease.score).await;
+                    if let Err(restore) = restored {
                         tracing::debug!(
                             error = %restore,
                             "could not give a periodic schedule its score back"
@@ -1077,11 +1157,11 @@ mod running {
                     // The job's keys cannot take it (a key of the wrong type): nothing was
                     // written; recorded, retried when the lease ends.
                     let reason = format!("the job cannot be written: {error}");
-                    store::set_error(redis, name, &reason, now_ms).await?;
+                    store::set_error(redis, name, digest, &reason, now_ms).await?;
                     engine
                         .periodic_outage
                         .failed_with_job(&engine.config, error, Some(&jobstr));
-                    return Ok(Some(Handled::Other));
+                    return Ok(Some(Handled::Failed));
                 }
             };
             let quiet = compiled
@@ -1182,13 +1262,22 @@ mod running {
         }
     }
 
+    /// The scores of a leased schedule in the due index.
+    #[derive(Clone, Copy)]
+    struct Lease {
+        /// Before the lease.
+        score: f64,
+        /// While it is leased: when the lease ends.
+        until: f64,
+    }
+
     /// The schedule a fire is for, as read.
     #[derive(Clone, Copy)]
     struct Target<'a> {
         name: &'a str,
         expected: &'a str,
         digest: &'a str,
-        leased_score: f64,
+        lease: Lease,
         now_ms: i64,
     }
 
@@ -1285,6 +1374,56 @@ mod running {
             assert!(cached.serves("d1", start + Duration::from_secs(299)));
             assert!(!cached.serves("d1", start + TZ_REFRESH));
             assert!(!cached.serves("d2", start), "another definition");
+        }
+
+        /// A schedule this process still defines, but cannot build a definition of, is not one it
+        /// no longer has: registering the others leaves the stored one alone.
+        #[cfg(feature = "test-util")]
+        #[tokio::test]
+        async fn a_schedule_without_a_definition_is_not_pruned() {
+            use crate::periodic::Periodic;
+
+            let redis = crate::test_util::TestRedis::start().await;
+            let pool = redis.pool().await;
+            let schedule = |name: &str| Periodic::cron(name, "0 2 * * *").class("Report", vec![]);
+            for broken in [false, true] {
+                let builder = redis.builder().await.periodic(schedule("kept"));
+                let mut hench = builder.periodic(schedule("other")).build().await.unwrap();
+                if broken {
+                    // `build` refuses such a schedule.
+                    let config = Arc::get_mut(&mut hench.config).unwrap();
+                    config.periodic[0] = schedule("kept").retry_for(Duration::MAX);
+                    config.periodic[1] = schedule("another");
+                }
+                let set = crate::api::Api::new(pool.clone()).periodic();
+                let launcher = hench.start().await.unwrap();
+                let added = if broken { "another" } else { "other" };
+                while set.get(added).await.unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                launcher.stop().await.unwrap();
+                assert!(set.get("kept").await.unwrap().is_some());
+                assert_eq!(set.get("other").await.unwrap().is_none(), broken);
+            }
+        }
+
+        #[test]
+        fn a_crontab_still_to_register_shortens_the_pause() {
+            let now = Instant::now();
+            let secs = Duration::from_secs;
+            let next_check = now + secs(60);
+            // A process that does not poll rests until its next check...
+            assert_eq!(pause_until(secs(60), now, next_check, None), secs(60));
+            // ...but tries a failed registration again after its shorter delay.
+            let register = Some(now + REGISTER_RETRY);
+            assert_eq!(pause_until(secs(60), now, next_check, register), secs(5));
+            assert_eq!(pause_until(secs(1), now, next_check, register), secs(1));
+            // An attempt overdue, or a check sooner than the attempt.
+            assert_eq!(
+                pause_until(secs(60), now + secs(6), next_check, register),
+                Duration::ZERO
+            );
+            assert_eq!(pause_until(secs(60), now, now + secs(2), register), secs(2));
         }
     }
 }

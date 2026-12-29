@@ -94,6 +94,7 @@ use crate::payload::{JobPayload, now_millis, now_secs_f64};
 use crate::pro::{Classified, Fetched, Gate};
 use crate::redis::RedisPool;
 use crate::retry::Verdict;
+use crate::unique::engine::continuation;
 
 /// Configuration of the testing clients: which jobs they can run, the server middleware
 /// and data jobs see, and the client middleware and default options of pushes.
@@ -483,7 +484,8 @@ struct Executor {
     /// Where the jobs come from.
     jobs: Testing,
     /// The jobs, or why the configuration is invalid, built when the first job runs (most
-    /// fake clients, such as the one behind `perform_inline`, never run a job).
+    /// fake clients, such as the one behind `perform_inline`, never run a job). Creating a client
+    /// with [`Testing`] builds one too, only to read the throttles the jobs define.
     registry: OnceLock<std::result::Result<Registry, String>>,
     server_middleware: ServerChain,
     data: Arc<Data>,
@@ -556,13 +558,14 @@ impl Executor {
                 Gate::Failed(error) => {
                     // A failure specific to the job (a throttle key it cannot have), as in a
                     // worker.
-                    outcome(client, &state, &no_retry(&fetched, &error));
+                    not_run(client, &state, &no_retry(&fetched, &error));
                     return Err(Error::Job(error));
                 }
             }
             let ctx = JobContext::new(job.clone(), client.clone())
                 .with_data(Arc::clone(&self.data))
-                .with_max_iteration_runtime(self.max_iteration_runtime);
+                .with_max_iteration_runtime(self.max_iteration_runtime)
+                .with_early_release(state.early_release.clone());
             let span = job_span(&job);
             // The workers' execution path: server middleware, then the job, panics caught.
             let result = execute_job(&self.server_middleware, &ctx, &mut job, Some(erased))
@@ -606,16 +609,19 @@ impl Executor {
                 return Err(Error::Job(error));
             }
             outcome(client, &state, &Classified::Interrupted);
-            if !client.is_inline() {
-                // Boxed: `push` can lead back here (through an inline delivery), so the
-                // future's type is recursive.
-                return Box::pin(client.push(fetched)).await.map(|_| Ran::Done);
-            }
-            // What the push would deliver (`None`: client middleware stopped it), run by the
-            // next turn of the loop as freshly enqueued.
-            let Some(pushed) = client.prepare_push(fetched).await? else {
+            // What the push back delivers (`None`: client middleware stopped it).
+            let fetched = continuation(&state, fetched);
+            let pushed = client.prepare_repush(fetched.clone()).await;
+            let Some(pushed) = pushed_back(client, &state, &fetched, pushed)? else {
                 return Ok(Ran::Done);
             };
+            if !client.is_inline() {
+                // Boxed: `raw_push` can lead back here (through an inline delivery), so the
+                // future's type is recursive.
+                let captured = Box::pin(client.raw_push(vec![pushed])).await;
+                return captured.map(|_| Ran::Done);
+            }
+            // Run by the next turn of the loop as freshly enqueued.
             job = round_trip(&pushed)?;
             job.enqueued_at = None;
             erased = self.job(&job.class)?;
@@ -637,12 +643,12 @@ impl Executor {
             .as_ref()
             .is_some_and(|member| crate::batch::model::is_cancelled(client, &member.bid))
         {
-            outcome(client, state, &Classified::Skipped);
+            not_run(client, state, &Classified::Skipped);
             return Ok(Ran::Done);
         }
         if client.is_inline() {
             let error = JobError::over_limit(OverLimit::new(reschedule.label));
-            outcome(client, state, &no_retry(fetched, &error));
+            not_run(client, state, &no_retry(fetched, &error));
             return Err(Error::Job(error));
         }
         let budget = crate::limit::memory::throttle_budget(client, state);
@@ -661,8 +667,10 @@ impl Executor {
         budget: Option<u32>,
         throttled: bool,
     ) -> Result<Ran> {
+        let copy = continuation(state, fetched.clone());
+        let outcome = if throttled { not_run } else { outcome };
         let parked =
-            crate::limit::memory::park(fetched, &reschedule, budget, now_secs_f64(), now_millis());
+            crate::limit::memory::park(&copy, &reschedule, budget, now_secs_f64(), now_millis());
         match parked {
             Parked::Again(job) => {
                 let classified = if throttled {
@@ -701,9 +709,37 @@ fn outcome(client: &Client, state: &Fetched, classified: &Classified) {
     if state.is_plain() {
         return;
     }
+    not_run(client, state, classified);
+    crate::limit::memory::after(client, state, classified);
+}
+
+/// [`outcome`] for a job its throttle did not let run: it holds none of the limits' leases (those
+/// there are belong to other jobs of the throttle).
+fn not_run(client: &Client, state: &Fetched, classified: &Classified) {
+    if state.is_plain() {
+        return;
+    }
     crate::batch::model::account(client, state, classified);
     crate::unique::fake::after(client, state, classified);
-    crate::limit::memory::after(client, state, classified);
+}
+
+/// The result of pushing an interrupted job back. One that is not pushed (client middleware
+/// stopped it, or failed) is gone: its batch counts it dead and its lock is released, as in a
+/// worker (its throttle permit was released by the interruption).
+fn pushed_back<T>(
+    client: &Client,
+    state: &Fetched,
+    fetched: &JobPayload,
+    pushed: Result<Option<T>>,
+) -> Result<Option<T>> {
+    let classified = match &pushed {
+        Ok(Some(_)) => return pushed,
+        Ok(None) => Classified::not_pushed_back(fetched),
+        Err(error) => no_retry(fetched, &JobError::msg(error.to_string())),
+    };
+    crate::batch::model::account(client, state, &classified);
+    crate::unique::fake::after(client, state, &classified);
+    pushed
 }
 
 /// The failure of a job the testing clients do not retry: it is dropped as fetched, with its
@@ -734,6 +770,11 @@ impl FakeStore {
     fn lock(&self) -> MutexGuard<'_, FakeJobs> {
         self.jobs.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Forgets the captured job `jid` of `class`; the others keep their places.
+    pub(crate) fn remove(&self, class: &str, jid: &str) {
+        self.lock().remove(class, jid);
+    }
 }
 
 impl Default for FakeStore {
@@ -760,6 +801,16 @@ impl FakeJobs {
             .or_default()
             .push_back((sequence, job));
         sequence
+    }
+
+    /// Forgets the job `jid` of `class`.
+    fn remove(&mut self, class: &str, jid: &str) {
+        if let Some(jobs) = self.by_class.get_mut(class) {
+            jobs.retain(|(_, job)| job.jid != jid);
+            if jobs.is_empty() {
+                self.by_class.remove(class);
+            }
+        }
     }
 
     fn of_class(&self, class: &str) -> Vec<JobPayload> {

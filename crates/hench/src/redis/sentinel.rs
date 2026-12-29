@@ -3,8 +3,8 @@
 //!
 //! The sentinels are asked for the primary (`SENTINEL GET-MASTER-ADDR-BY-NAME`, in the order
 //! the URL lists them) when a connection to it is opened, and again after a failover (a
-//! `READONLY` reply, or a dropped or refused connection): the server they name is checked
-//! (`ROLE`) before it is used.
+//! `READONLY` reply, a timeout, or a dropped or refused connection): the server they name is
+//! checked (`ROLE`) before it is used.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -271,6 +271,8 @@ struct Primary {
     addr: Option<ConnectionAddr>,
     /// The number of lookups done.
     lookups: u64,
+    /// Why the last lookup failed, if it did.
+    failure: Option<RedisError>,
 }
 
 /// What a sentinel says about the service.
@@ -341,22 +343,30 @@ impl SentinelTarget {
     }
 
     /// Asks the sentinels for the primary, and remembers it; callers that wait for a lookup
-    /// under way take its result. Returns the primary, and `true` if it is not the one found
-    /// before (a failover moved it).
+    /// under way take its result, a failure included (else each would wait for the lookups of
+    /// all those before it, while no sentinel answers). Returns the primary, and `true` if it
+    /// is not the one found before (a failover moved it).
     pub(super) async fn lookup(&self) -> RedisResult<(Client, bool)> {
         let before = self.lock().lookups;
         let _turn = self.lookup.lock().await;
         {
             let primary = self.lock();
-            if primary.lookups != before
-                && let Some(client) = &primary.client
-            {
-                return Ok((client.clone(), false));
+            if primary.lookups != before {
+                // First: the primary found before a failed lookup is still known.
+                if let Some(error) = &primary.failure {
+                    return Err(error.clone());
+                }
+                if let Some(client) = &primary.client {
+                    return Ok((client.clone(), false));
+                }
             }
         }
-        let client = self.ask().await?;
-        let addr = client.get_connection_info().addr().clone();
+        let found = self.ask().await;
         let mut primary = self.lock();
+        primary.lookups = primary.lookups.wrapping_add(1);
+        primary.failure = found.as_ref().err().cloned();
+        let client = found?;
+        let addr = client.get_connection_info().addr().clone();
         let moved = match &primary.addr {
             None => {
                 tracing::info!(service = %self.service, primary = %addr, "Redis Sentinel names the primary");
@@ -375,7 +385,6 @@ impl SentinelTarget {
         };
         primary.client = Some(client.clone());
         primary.addr = Some(addr);
-        primary.lookups = primary.lookups.wrapping_add(1);
         Ok((client, moved))
     }
 
@@ -468,6 +477,20 @@ impl SentinelTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The callers waiting for a lookup share its failure even while the primary found before is
+    /// known: it may be the one that no longer answers.
+    #[tokio::test]
+    async fn a_failure_is_shared_though_a_primary_was_known() {
+        // Nothing listens on port 1.
+        let url = SentinelUrl::parse("redis+sentinel://127.0.0.1:1/mymaster").unwrap();
+        let second = Duration::from_secs(1);
+        let target = SentinelTarget::new(&url, second, second, "0").unwrap();
+        target.lock().client = Some(Client::open("redis://127.0.0.1:2/").unwrap());
+        let (asking, waiting) = tokio::join!(target.lookup(), target.lookup());
+        assert!(asking.is_err() && waiting.is_err());
+        assert_eq!(target.lock().lookups, 1);
+    }
 
     #[test]
     fn urls() {

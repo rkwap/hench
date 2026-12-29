@@ -543,8 +543,9 @@ After the existing steps (options merged, queue resolved, jid and `created_at` s
    queue (or `null` when `across_queues`).
 4. Remove `key` and `across_queues`.
 
-`Client::prepare_push` (scheduler and API moves) runs the same normalization: a job that already has a
-digest keeps it, so nothing is recomputed.
+`Client::prepare_repush` (scheduler and API moves, push backs) runs the same normalization without the
+default options' uniqueness: a job that already has a digest keeps it, so nothing is recomputed, and a
+job stored without uniqueness stays without it.
 
 #### 2.6.6 `raw_push` (`client.rs`)
 
@@ -611,7 +612,8 @@ about 44 MB.
    removal from the in-progress list**, so an unexpected error (a `unique:<digest>` key of the wrong
    type) can never abort a script between its write and its removal (which would leave a failed job both
    in the retry set and in progress). The helper's failure is returned as the lock status (`-2`) and
-   counted as a lapse; the outcome itself is complete.
+   counted as a lapse; the outcome itself is complete. An error of the server's (`READONLY`), which
+   comes before any write, fails the script (`h_try`).
 10. **Conventions shared by the four features** (cross-feature review): scripts live in `.lua` files
     under `crates/hench/src/unique/lua/`, embedded with `include_str!` and assembled by the crate-wide
     script builder after the shared prelude (`crate::lua`); `TIME` is read once per script; generic names
@@ -658,6 +660,7 @@ local function hu_take(lock, index, digest, jid, ttl_ms, now_ms, fields, at)
 end
 
 -- Keeps `jid`'s lock for at least ttl_ms. 1 = held and kept, 2 = was free and taken, 0 = other holder.
+-- (The code also records the queue of `fields` when it changed: a job retried in its `retry_queue`.)
 local function hu_hold(lock, index, digest, jid, ttl_ms, now_ms, fields, at)
   local holder = redis.call('HGET', lock, 'jid')
   if holder == jid then
@@ -707,7 +710,7 @@ local function hu_push_one(lock, index, events, digest, jid, class, ttl_ms, now_
   if not ok then return {-1, hu_err(state)} end
   if state == 'self' then return {2, jid} end
   if state ~= 'free' then
-    pcall(hu_count, events, class, 'd')
+    h_note(hu_count, events, class, 'd')
     return {0, state}
   end
   write()
@@ -870,7 +873,7 @@ pub struct UniqueLock {
     pub unique_for: Duration,
     pub locked_at: Option<SystemTime>,
     pub expires_at: Option<SystemTime>,   // from PTTL at read time
-    pub scheduled_at: Option<SystemTime>, // `at`, while the holder waits in the schedule
+    pub scheduled_at: Option<SystemTime>, // `at`, when the holder was last scheduled to run
 }
 
 impl UniqueLocks {
@@ -915,7 +918,10 @@ impl UniqueLocks {
   none in `retry`. A lapsed lock is not taken back (another push may already have been accepted) and
   another job's lock is left alone. The scheduler defers a due job whose push failed with the same
   script (round 3: both used to move the job past its lock's expiry, so a duplicate was accepted
-  while the job still waited; unique-5).
+  while the job still waited; unique-5), only from the score of its lease: a job rescheduled meanwhile
+  stays where it was put. A move that client middleware postpones (`at` set in the future: the job goes
+  to `schedule`) is followed by it, for the job's new member and without a score: the job stays where it
+  is by then, and the lock covers that wait.
 
 ### 2.12 Testing modes
 

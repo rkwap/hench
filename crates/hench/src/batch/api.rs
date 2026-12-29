@@ -4,8 +4,8 @@
 //!
 //! Accounting first means that a crash between the two steps cannot strand the batch. The price
 //! is a rare race: a delete that loses to a concurrent move of the same entry (the scheduler
-//! enqueued it meanwhile) reports a death for a job that then runs, and its success repairs the
-//! counts.
+//! enqueued it after the caller saw it there) reports a death for a job that then runs, and its
+//! success repairs the counts.
 
 use crate::batch::account::{Reason, summary};
 use crate::batch::dispatch::settle;
@@ -41,7 +41,7 @@ pub(crate) async fn before_removal(
             continue;
         };
         let outcome = Outcome::Failed {
-            retry: false,
+            retry: None,
             summary: summary(job, reason, None, None, now),
         };
         match scripts::account(redis, &member.bid, &member.jid, &outcome).await {

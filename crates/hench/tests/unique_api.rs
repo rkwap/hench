@@ -188,6 +188,54 @@ async fn expired_locks_are_not_released_by_removals() {
     assert_eq!(holder(&pool, 1).await, Some(jid));
 }
 
+/// A payload killed through the morgue releases the lock its job holds, and no other's.
+#[tokio::test]
+async fn killing_a_payload_releases_its_lock_and_only_its_own() {
+    let redis = TestRedis::start().await;
+    let client = redis.client().await;
+    let pool = redis.pool().await;
+    let api = Api::new(pool.clone());
+    let dead = api.dead();
+    let error = JobError::msg("buried by hand");
+    for with_error in [false, true] {
+        let first = scheduled(&client, 1).await;
+        let entry = api.scheduled().find_job(&first).await.unwrap().unwrap();
+        api.scheduled().clear().await.unwrap();
+        let kill = async || {
+            if with_error {
+                dead.kill_with_error(entry.value(), &error).await.unwrap();
+            } else {
+                dead.kill(entry.value(), true).await.unwrap();
+            }
+        };
+        kill().await;
+        assert_eq!(holder(&pool, 1).await, None);
+        // Killed again once another job holds the lock: that job keeps it.
+        let second = scheduled(&client, 1).await;
+        kill().await;
+        assert_eq!(holder(&pool, 1).await, Some(second));
+        api.unique_locks().force_release(&digest(1)).await.unwrap();
+        api.scheduled().clear().await.unwrap();
+    }
+    assert_eq!(zcard(&pool, keys::DEAD).await, 2, "each payload once");
+}
+
+/// A page number no index has is an empty page, not a Redis error, however large.
+#[tokio::test]
+async fn lock_pages_past_the_end_are_empty() {
+    let redis = TestRedis::start().await;
+    let client = redis.client().await;
+    let locks = Api::from_client(client.clone()).unique_locks();
+    scheduled(&client, 1).await;
+    for order in [SortOrder::Ascending, SortOrder::Descending] {
+        for number in [2, i64::MAX as usize, usize::MAX] {
+            let page = locks.page(number, 25, order).await.unwrap();
+            assert!(page.items.is_empty());
+            assert_eq!((page.number, page.total), (number, 1));
+        }
+    }
+}
+
 #[tokio::test]
 async fn unique_locks_lists_finds_and_releases_locks() {
     // A4.

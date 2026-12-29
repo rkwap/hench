@@ -83,7 +83,7 @@
   {% endif %}
   <button type="submit" class="btn btn-danger" name="delete" value="1" data-confirm="{{ s.confirm_delete_job }}{% if let Some(note) = entry.removal_note %} {{ note }}{% endif %}">{{ s.delete }}</button>
   {% if is_retries %}
-  <button type="submit" class="btn btn-danger" name="kill" value="1" data-confirm="{{ s.confirm_kill_selected }}{% if let Some(note) = entry.removal_note %} {{ note }}{% endif %}">{{ s.kill }}</button>
+  <button type="submit" class="btn btn-danger" name="kill" value="1" data-confirm="{{ s.confirm_kill_job }}{% if let Some(note) = entry.removal_note %} {{ note }}{% endif %}">{{ s.kill }}</button>
   {% endif %}
 </form>
 {% endif %}

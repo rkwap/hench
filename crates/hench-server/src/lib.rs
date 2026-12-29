@@ -133,5 +133,8 @@ pub fn init_tracing(cli: &Cli) {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
+        // Reported with `eprintln!`, a failed write to standard error would panic: a request
+        // of `hench web` would then fail because its log's reader is gone.
+        .log_internal_errors(false)
         .try_init();
 }

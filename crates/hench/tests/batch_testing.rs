@@ -382,6 +382,53 @@ async fn workflow_complete_waits_for_the_last_stage() {
     }
 }
 
+/// A fake client captures the callbacks of a batch under any executor, `futures`' own included
+/// (entering that one a second time panics).
+#[test]
+fn fake_clients_capture_callbacks_under_a_futures_executor() {
+    futures::executor::block_on(async {
+        let client = Client::fake();
+        Batch::new(&client)
+            .on_success::<Callback>(named("done"))
+            .commit()
+            .await
+            .unwrap();
+        assert_eq!(client.jobs::<Callback>().len(), 1);
+    });
+}
+
+/// An interrupted member that client middleware stops from being pushed back is dropped, and its
+/// batch counts it dead, as in a worker.
+#[tokio::test]
+async fn an_interrupted_member_not_pushed_back_is_dead() {
+    for inline in [false, true] {
+        let log = Arc::new(Log::default());
+        let testing = testing(&log).client_middleware(Once::default());
+        let client = if inline {
+            testing.inline()
+        } else {
+            testing.fake()
+        };
+        let committed = Batch::new(&client)
+            .on_complete::<Callback>(named("done"))
+            .on_death::<Callback>(named("done"))
+            .jobs(|jobs| async move {
+                Work::perform_async(&jobs, work("dropped", "interrupted")).await?;
+                Ok::<_, hench::Error>(())
+            })
+            .await
+            .unwrap();
+        if !inline {
+            drain(&client).await;
+        }
+        assert_eq!(log.count("dropped"), 1, "inline: {inline}");
+        assert_eq!(log.count("done:complete"), 1, "inline: {inline}");
+        assert_eq!(log.count("done:death"), 1, "inline: {inline}");
+        let status = status_of(&client, &committed.bid).await;
+        assert_eq!(status.dead, 1, "inline: {inline}");
+    }
+}
+
 /// batches-6: a workflow started with a chosen bid and commit id starts once, however often
 /// the job starting it runs.
 #[tokio::test]

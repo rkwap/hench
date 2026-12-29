@@ -178,3 +178,19 @@ proptest! {
         prop_assert_eq!(decompress_backtrace(&encoded).unwrap(), lines);
     }
 }
+
+/// JSON nested past serde_json's depth limit inside its private `RawValue` key: with its
+/// `raw_value` feature, which axum turns on (a dev-dependency here), serde_json below 1.0.157
+/// parses it however deep it is, until the stack overflows (RUSTSEC-2026-0650).
+#[test]
+fn a_payload_that_hides_its_nesting_is_a_parse_error() {
+    // Two layers of 100 arrays: past the limit of 128, far from overflowing the stack.
+    let arrays = |inner: &str| format!("{}{inner}{}", "[".repeat(100), "]".repeat(100));
+    let hidden = |json: String| {
+        let text = json.replace('"', "\\u0022");
+        format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#)
+    };
+    let nested = hidden(arrays(&hidden(arrays("1"))));
+    let job = format!(r#"{{"class":"Nested","args":[{nested}],"jid":"abc"}}"#);
+    assert!(JobPayload::from_json(&job).is_err());
+}

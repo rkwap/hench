@@ -190,13 +190,17 @@ fn parse_period(text: &str) -> std::result::Result<Duration, String> {
         }
         total
     };
-    if !millis.is_finite() || millis <= 0.0 || millis.fract() != 0.0 || millis > 1e15 {
+    // A decimal number times its unit is a few rounding errors away from a whole number
+    // (`2.01s` is 2009.9999999999998 ms).
+    let whole = millis.round();
+    let inexact = (millis - whole).abs() > whole * 4.0 * f64::EPSILON;
+    if !whole.is_finite() || whole <= 0.0 || inexact || whole > 1e15 {
         return Err(format!(
             "`{text}` is not a positive whole number of milliseconds"
         ));
     }
     // A whole number of milliseconds below 1e15: exact in an f64 and in a u64.
-    Ok(Duration::from_millis(millis as u64))
+    Ok(Duration::from_millis(whole as u64))
 }
 
 fn invalid(text: &str, reason: &str) -> Error {
@@ -289,6 +293,10 @@ mod tests {
             ("b=3/1500ms", "bucket=3/1s500ms", "b=3/1500"),
             ("leaky=60/1m", "leaky=60/1m", "l=60/60000"),
             ("points=1000/2h", "points=1000/2h", "p=1000/7200000"),
+            // Decimal fractions that a float only comes near to.
+            ("w=5/2.01s", "window=5/2s10ms", "w=5/2010"),
+            ("b=5/1.1h", "bucket=5/1h6m", "b=5/3960000"),
+            ("l=5/16.1", "leaky=5/16s100ms", "l=5/16100"),
         ] {
             let parsed = limit(text);
             assert_eq!(parsed.to_string(), display, "{text}");

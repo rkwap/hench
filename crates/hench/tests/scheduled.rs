@@ -335,18 +335,24 @@ async fn failed_pushes_keep_the_original_score() {
     let score = (hench::now_secs_f64() - 30.0).floor();
     let job = payload("Scheduled", vec![json!(1)], "queue_1");
     zadd(&pool, keys::SCHEDULE, score, &job).await;
+    let errors = Errors::default();
     let (_hench, launcher) = running(
         idle_builder(&redis)
             .await
+            .error_handler(errors.handler())
             .client_middleware(Flaky(AtomicUsize::new(usize::MAX / 2))),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    wait_for("a failed push", WAIT, || async { !errors.all().is_empty() }).await;
+    // Between two polls (each one leases the job again).
+    wait_for("the original score", WAIT, || async {
+        let scheduled = zrange(&pool, keys::SCHEDULE).await;
+        assert_eq!(scheduled.len(), 1);
+        assert_eq!(JobPayload::from_slice(&scheduled[0].0).unwrap(), job);
+        scheduled[0].1 == score
+    })
+    .await;
     launcher.stop().await.unwrap();
-    let scheduled = zrange(&pool, keys::SCHEDULE).await;
-    assert_eq!(scheduled.len(), 1);
-    assert_eq!(scheduled[0].1, score);
-    assert_eq!(JobPayload::from_slice(&scheduled[0].0).unwrap(), job);
 }
 
 #[tokio::test]
@@ -871,27 +877,14 @@ async fn a_lost_reply_never_loses_a_due_job() {
     );
 }
 
-/// Adds two due jobs to each set, then keeps Redis busy for `ARGV[1]` milliseconds
-/// ([`BUSY_LOOP`]): one script, so that no scheduler sees the jobs before the stall.
-fn stall_script() -> String {
-    format!(
-        "redis.call('ZADD', KEYS[1], ARGV[2], ARGV[4])\n\
-         redis.call('ZADD', KEYS[1], ARGV[3], ARGV[5])\n\
-         redis.call('ZADD', KEYS[2], ARGV[2], ARGV[6])\n\
-         redis.call('ZADD', KEYS[2], ARGV[3], ARGV[7])\n\
-         {BUSY_LOOP}"
-    )
-}
-
 /// Redis stalls longer than the process's response timeout while the scheduler takes a due
 /// job: the command times out on the client but runs once Redis resumes. No job is lost and
 /// each is enqueued once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reply_lost_to_a_response_timeout_never_loses_a_due_job() {
     init_logging();
-    let redis = TestRedis::start().await;
+    let redis = stallable_redis().await;
     let pool = redis.pool().await;
-    allow_long_scripts(&pool).await;
     let process_pool = RedisPool::from_config(
         hench::RedisConfig::new(redis.url()).response_timeout(Duration::from_millis(500)),
     )
@@ -905,25 +898,24 @@ async fn a_reply_lost_to_a_response_timeout_never_loses_a_due_job() {
             .to_json()
             .unwrap()
     };
-    let mut stall = hench::redis_rs::cmd("EVAL");
-    stall
-        .arg(stall_script())
-        .arg(2)
-        .arg(keys::RETRY)
-        .arg(keys::SCHEDULE)
-        .arg(3_000)
-        .arg(now - 60.0)
-        .arg(now - 50.0)
-        .arg(job("JOB-retry-first"))
-        .arg(job("JOB-retry-second"))
-        .arg(job("JOB-schedule-first"))
-        .arg(job("JOB-schedule-second"));
+    // Two due jobs in each set, then the stall, in one transaction: no scheduler sees them before.
+    let mut due_then_stall = hench::redis_rs::pipe();
+    due_then_stall.atomic();
+    for (set, score, name) in [
+        (keys::RETRY, now - 60.0, "JOB-retry-first"),
+        (keys::RETRY, now - 50.0, "JOB-retry-second"),
+        (keys::SCHEDULE, now - 60.0, "JOB-schedule-first"),
+        (keys::SCHEDULE, now - 50.0, "JOB-schedule-second"),
+    ] {
+        due_then_stall.add_command(redis_cmd!("ZADD", set, score, job(name)));
+    }
+    due_then_stall.add_command(stall(Duration::from_secs(3)));
     let stall_pool =
         RedisPool::from_config(redis.config().response_timeout(Duration::from_secs(10)))
             .await
             .unwrap();
     let mut conn = stall_pool.conn().await.unwrap();
-    let _: i64 = stall.query_async(&mut conn).await.unwrap();
+    let () = due_then_stall.query_async(&mut conn).await.unwrap();
     // The scheduler polls again (it pauses 5 s when counting the processes timed out too).
     wait_for(
         "every job enqueued or leased",

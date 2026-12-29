@@ -227,6 +227,11 @@ sequence=$(find "$out/raw" -name '*.log' | wc -l | tr -d ' ')
 
 # start_redis / stop_redis: a fresh redis-server without persistence.
 start_redis() {
+  # A server already there would answer the ping below for this one, which could not start.
+  if redis-cli -p "$port" ping >/dev/null 2>&1; then
+    echo "run.sh: a Redis server already listens on port $port (choose another with --port)" >&2
+    exit 1
+  fi
   redis-server --port "$port" --bind 127.0.0.1 --save '' --appendonly no --dir "$work" \
     --logfile "$work/redis.log" &
   redis_pid=$!

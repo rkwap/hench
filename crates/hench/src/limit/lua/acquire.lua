@@ -10,11 +10,12 @@
 --   limit, period ms (the lease for c), cost, stats TTL ms, index member (<kind>:<id>), name
 --   (for the minute counters), signature, default spacing ms (concurrency: the spacing used
 --   until hold times are measured).
--- Granted: {1, reclaimed leases, 1 if the token already held a live lease, the signature stored
---   before for a limit whose signature differs ('' when none), now}.
+-- Granted: {1, reclaimed leases, 1 if the token already held a live lease, mismatch, now}, where
+--   mismatch is {i, the signature stored before} for the first limit whose signature differs ({}
+--   when none).
 -- Refused: {0, wait ms, index of the limit that decided the wait, 1 if the cost can never be
---   granted, the slot (ms; -1 when impossible), now, place, the signature stored before for a
---   refusing limit whose signature differs ('' when none)}: place 1 when the refusal gave the
+--   granted, the slot (ms; -1 when impossible), now, place, mismatch (as above, of a refusing
+--   limit)}: place 1 when the refusal gave the
 --   caller a new place in the line (the slot is its ticket from now on), 2 when the caller kept
 --   the place of its ticket, 0 when it holds none (no line, or a slot further than it waits).
 
@@ -54,12 +55,12 @@ if all_ok then
     reclaimed[i] = hl_grant(l.kind, l.state, l.limit, l.period, l.cost, token, now, l.extra)
     total = total + reclaimed[i]
   end
-  local mismatch = ''
+  local mismatch = {}
   if keep_stats then
     local counted = {}
     for i, l in ipairs(limits) do
       local previous = hl_touch(l.stats, index_key, l.member, l.sig, l.ttl, now, 'g')
-      if previous and mismatch == '' then mismatch = previous end
+      if previous and #mismatch == 0 then mismatch = {i, previous} end
       if waited > 0 then
         hl_count(l.stats, 'w', 1, l.ttl)
         hl_count(l.stats, 'wms', math.floor(waited), l.ttl)
@@ -89,7 +90,7 @@ local own, limiting, earliest, widest = -1, 1, 0, 0
 local rate_only = true
 for i, l in ipairs(limits) do
   if not l.ok then
-    if l.wait < 0 then return {0, -1, i, 1, -1, now, 0, ''} end
+    if l.wait < 0 then return {0, -1, i, 1, -1, now, 0, {}} end
     if l.kind == 'c' then
       rate_only = false
       local spacing = l.spacing
@@ -122,14 +123,14 @@ if keep_line then
   if slot and slot >= now + earliest then
     -- Still before the slot it was given (and no rate limit frees later): same place, the
     -- line untouched, nothing counted.
-    return {0, math.max(0, math.floor(slot - now)), limiting, 0, math.floor(slot), now, 2, ''}
+    return {0, math.max(0, math.floor(slot - now)), limiting, 0, math.floor(slot), now, 2, {}}
   end
   if slot and rate_only and slot >= now - math.max(100, 2 * widest) then
     -- Back for its place a little late (a timer, a scheduler's latency), and the units of
     -- its slot went to others: the next unit that frees is its, still without a new place
     -- (its place was counted when it was given; queueing again would put it behind everyone
     -- who came meanwhile). Rate limits only: their next unit's time is exact.
-    return {0, math.max(0, math.floor(own)), limiting, 0, math.floor(now + own), now, 2, ''}
+    return {0, math.max(0, math.floor(own)), limiting, 0, math.floor(now + own), now, 2, {}}
   end
   -- A place at the end of the line of every failing limit, for a caller that will come back
   -- for it (the others are told when the end of the line is, and the line stays as it is).
@@ -149,13 +150,13 @@ if keep_line then
     end
   end
 end
-local mismatch = ''
+local mismatch = {}
 if keep_stats then
   local counted = {}
-  for _, l in ipairs(limits) do
+  for i, l in ipairs(limits) do
     if not l.ok then
       local previous = hl_touch(l.stats, index_key, l.member, l.sig, l.ttl, now, 'r')
-      if previous and mismatch == '' then mismatch = previous end
+      if previous and #mismatch == 0 then mismatch = {i, previous} end
       if not counted[l.name] then
         counted[l.name] = true
         hl_minute(events_key, l.name, 'r')

@@ -90,12 +90,12 @@ pub(crate) async fn release_in_redis(
 pub(crate) struct EarlyRelease(Arc<AtomicBool>);
 
 impl EarlyRelease {
-    /// Notes that the job released its lock.
+    /// Notes that the job gave its lock up.
     pub(crate) fn note(&self) {
         self.0.store(true, Ordering::Release);
     }
 
-    /// Whether the job released its lock.
+    /// Whether the job gave its lock up.
     pub(crate) fn released(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
@@ -119,19 +119,23 @@ impl JobContext {
     /// Releases this job's unique lock now, whatever its policy (the holder is compared: a
     /// lock another job holds is never released), so that a duplicate can be pushed while the
     /// job still runs — for example once it has read the state it works on. `Ok(true)` when the
-    /// job held its lock, `Ok(false)` when it held none (or the job is not unique). On a fake
-    /// or inline testing client the in-memory lock is released.
+    /// job held its lock, `Ok(false)` when there was nothing to release: the lock had expired,
+    /// was released before (by this very call, if the connection dropped and it was sent again),
+    /// is held by another job, or the job is not unique. On a fake or inline testing client the
+    /// in-memory lock is released.
     ///
-    /// The job gives its lock up for the rest of this execution: its outcome does no lock work
-    /// and counts no lapse, the heartbeat stops renewing the lock, and the copy that continues
-    /// the execution (a retry, a job pushed back or rescheduled, the morgue's copy) is stored
-    /// without uniqueness (`"unique": false`): it waits and runs without a lock.
+    /// After either answer the job has given its lock up for the rest of this execution, held or
+    /// not: its outcome does no lock work and counts no lapse, the heartbeat stops renewing the
+    /// lock, and the copy that continues the execution (a retry, a job pushed back or
+    /// rescheduled, the morgue's copy) is stored without uniqueness (`"unique": false`): it
+    /// waits and runs without a lock, and does not take back one that had expired.
     pub async fn release_unique_lock(&self) -> Result<bool> {
         let Some(lock) = LockRef::from_payload_quietly(self.payload()) else {
             return Ok(false);
         };
         let released = release(self, &lock, false).await?;
-        if released && let Some(early) = self.early_release() {
+        // Whatever the answer: a call sent again after a lost reply finds no lock to release.
+        if let Some(early) = self.early_release() {
             early.note();
         }
         Ok(released)

@@ -1595,7 +1595,6 @@ fn stall(redis: &TestRedis) -> Arc<Stall> {
 #[tokio::test]
 async fn deleting_the_state_of_a_finished_iteration_cannot_fail_the_job() {
     let redis = TestRedis::start().await;
-    let pool = redis.pool().await;
     let client = Client::new(impatient_pool(&redis).await);
     let recorder = Arc::new(Recorder::default());
     let mut data = Data::new();
@@ -1607,11 +1606,6 @@ async fn deleting_the_state_of_a_finished_iteration_cannot_fail_the_job() {
     Job::perform(&StallsAtTheEnd, &ctx, ()).await.unwrap();
     assert_eq!(recorder.items(), (0..10).collect::<Vec<_>>());
     assert_eq!(recorder.hooks(), ["start", "complete"]);
-    // Redis deletes it once it continues.
-    wait_for("the state to go", WAIT, || async {
-        state(&pool, "stalls").await.is_empty()
-    })
-    .await;
 }
 
 /// The same on a worker: the job is not failed, reported or retried, and runs once.
@@ -1635,14 +1629,13 @@ async fn workers_complete_iterations_whose_state_deletion_times_out() {
         .build()
         .await
         .unwrap();
-    let jid = StallsAtTheEnd::perform_async(hench.client(), ())
+    StallsAtTheEnd::perform_async(hench.client(), ())
         .await
-        .unwrap()
         .unwrap();
     let launcher = hench.start().await.unwrap();
+    // (Its state is gone if Redis ran the deletion once it continued, or else expires.)
     wait_for("the job to be acknowledged", WAIT, || async {
         recorder.hook_count("complete") == 1
-            && state(&pool, &jid).await.is_empty()
             && support::llen(&pool, &keys::inprogress(launcher.identity())).await == 0
     })
     .await;

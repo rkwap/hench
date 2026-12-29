@@ -168,8 +168,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   holds a lock. `HenchBuilder::unique_jobs(false)` (or `unique_jobs = false` in the
   configuration file) and `Client::with_unique_jobs(false)` make pushes ignore uniqueness.
 - **Cost**: a unique push costs about three times the Redis CPU of a plain one; each lock
-  takes about 440 bytes until it expires, plus a copy of the job while it waits in the schedule
-  (what lets a debounce push find it at once). Jobs without uniqueness are pushed and
+  takes about 440 bytes until it ends, plus a copy of the job if it was scheduled (what lets a
+  debounce push find it at once). Jobs without uniqueness are pushed and
   acknowledged exactly as before.
 - **Giving the lock up early**: `ctx.release_unique_lock()` frees the job's lock while it runs
   (for example once it has read the state it works on), whatever the policy, so that the next

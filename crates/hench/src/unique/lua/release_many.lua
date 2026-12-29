@@ -26,7 +26,7 @@ end
 local released = 0
 for i = 2, #KEYS do
   local b = (i - 2) * 3
-  local ok, count = pcall(release, KEYS[i], ARGV[b + 1], ARGV[b + 2], ARGV[b + 3])
+  local ok, count = h_try(release, KEYS[i], ARGV[b + 1], ARGV[b + 2], ARGV[b + 3])
   if ok then released = released + count end
 end
 return released

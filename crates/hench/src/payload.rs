@@ -227,6 +227,38 @@ impl JobPayload {
         "bid",
     ];
 
+    /// How many levels of arrays and objects an argument may have. `serde_json` writes any
+    /// depth, but reads 127 levels at most, two of which are the payload's own.
+    pub(crate) const MAX_ARG_DEPTH: usize = 125;
+
+    /// Refuses arguments nested so deeply that no worker could read the job (it would go
+    /// straight to the morgue, and never run from there either).
+    pub(crate) fn check_args_depth(&self) -> std::result::Result<(), String> {
+        fn deeper_than(value: &Value, levels: usize) -> bool {
+            match value {
+                Value::Array(items) => {
+                    levels == 0 || items.iter().any(|item| deeper_than(item, levels - 1))
+                }
+                Value::Object(map) => {
+                    levels == 0 || map.values().any(|item| deeper_than(item, levels - 1))
+                }
+                _ => false,
+            }
+        }
+        if !self
+            .args
+            .iter()
+            .any(|arg| deeper_than(arg, Self::MAX_ARG_DEPTH))
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "an argument of the job nests arrays and objects more than {} levels deep: workers \
+             could not read the job",
+            Self::MAX_ARG_DEPTH
+        ))
+    }
+
     /// Creates a payload for `class` with positional `args`; every other field is unset.
     pub fn new(class: impl Into<String>, args: Vec<Value>) -> Self {
         Self {
@@ -602,6 +634,30 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The deepest arguments accepted are the deepest that can be read back.
+    #[test]
+    fn arguments_nested_too_deeply_are_refused() {
+        let nested = |levels: usize| {
+            (0..levels).fold(json!(1), |value, level| {
+                if level % 2 == 0 {
+                    json!([value])
+                } else {
+                    json!({ "a": value })
+                }
+            })
+        };
+        for (levels, readable) in [(0, true), (125, true), (126, false), (1_000, false)] {
+            let payload = JobPayload::new("Deep", vec![json!("flat"), nested(levels)]);
+            let json = payload.to_json().unwrap();
+            assert_eq!(JobPayload::from_json(&json).is_ok(), readable, "{levels}");
+            let checked = payload.check_args_depth();
+            assert_eq!(checked.is_ok(), readable, "{levels}");
+            if let Err(error) = checked {
+                assert!(error.contains("125 levels"), "{error}");
+            }
+        }
+    }
 
     #[test]
     fn minimal_payload_round_trips() {

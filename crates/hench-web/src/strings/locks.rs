@@ -97,6 +97,12 @@ pub(crate) static LOCKS: LockStrings = LockStrings {
 
 /// The text of a notice about unique locks.
 pub(crate) fn notice(notice: &Notice, subject: &str) -> String {
+    if notice.failed > 0 && !subject.is_empty() {
+        return format!(
+            "Lock “{subject}” was not released: the job shown no longer holds it (it expired, \
+             was released or was taken again)."
+        );
+    }
     format!(
         "Released {}.",
         super::count_or_subject(notice, subject, "lock", "locks")
@@ -388,5 +394,10 @@ mod tests {
         released.count = 1;
         assert_eq!(notice(&released, ""), "Released 1 lock.");
         assert_eq!(notice(&released, "abc"), "Released lock “abc”.");
+        let kept = Notice {
+            failed: 1,
+            ..Notice::about(NoticeKind::LocksReleased, "abc")
+        };
+        assert!(notice(&kept, "abc").starts_with("Lock “abc” was not released:"));
     }
 }

@@ -131,7 +131,7 @@ handlers see.
 | `J::perform_async(&client, args)` | enqueue now |
 | `J::perform_in(&client, delay, args)` / `J::perform_at(&client, time, args)` | schedule |
 | `J::perform_bulk(&client, vec_of_args)` | many jobs, few round trips |
-| `J::set().spread_interval(d).perform_bulk(..)`, `J::set().perform_bulk_at(&client, vec_of_(args, time))` | many jobs spread over an interval, or each at its own time |
+| `J::set().spread_interval(d).perform_bulk(..)`, `J::set().perform_bulk_at(&client, vec_of_args_and_times)` | many jobs spread over an interval, or each at its own time |
 | `J::set().queue(..).retry(..).tags(..).custom(key, value)...perform_async(..)` | one-off options |
 | `client.job::<J>().delay(..).perform_async(args)` | the same, from the client |
 | `client.push(JobPayload::new("Class", vec![json!(1)]))` | a raw job, by class name |

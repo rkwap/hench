@@ -26,7 +26,7 @@ use crate::lua::{LuaScript, PRELUDE};
 use crate::payload::{
     JobPayload, now_millis, now_secs_f64, secs_to_system_time, system_time_to_secs,
 };
-use crate::redis::RedisPool;
+use crate::redis::{RedisPool, has_code};
 use crate::unique::{self, LockRef};
 
 /// Entries fetched per round trip while iterating a set.
@@ -76,14 +76,15 @@ return moved
 /// memory) come before the removal, so a failure leaves the job where it was.
 ///
 /// KEYS: the source set, the target (queue list, or schedule set), the `queues` set. ARGV: the
-/// member, the mode (`queue`, `schedule` or `drop`), the job as pushed, and the queue name
-/// (`queue`) or score (`schedule`). Returns 1 if the job was moved out of the set, 2 if it was
-/// rescheduled within it (the source is the schedule), 0 if it was not there. Also used by the
-/// scheduler to enqueue due jobs.
+/// member, the mode (`queue`, `schedule` or `drop`), the job as pushed, the queue name (`queue`) or
+/// score (`schedule`), and optionally the latest score the member may have. Returns 1 if the job
+/// was moved out of the set, 2 if it was rescheduled within it (the source is the schedule), 0 if
+/// it was not there, or later than that. Also used by the scheduler to enqueue due jobs.
 pub(crate) static MOVE_OUT: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"
-if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if not score or (ARGV[5] and tonumber(score) > tonumber(ARGV[5])) then
   return 0
 end
 if ARGV[2] == 'queue' then
@@ -112,33 +113,41 @@ return 1
 /// retry is never replaced). Assembled after the prelude and the unique library.
 ///
 /// KEYS: [1] the sorted set, [2] the lock, [3] unique-locks. ARGV: [1] the member, [2] the new
-/// score, [3] jid, [4] digest, [5] `for` (ms), [6] `1` when the set is the schedule.
-/// Returns {1 moved, or 0 not in the set (nothing done); the lock: 1 held (extended or kept),
-/// 0 not held by this job, -2 the lock key could not be used}.
+/// score, or `` to leave the member where it is (only the lock is extended, to the score the
+/// member has now), [3] jid, [4] digest, [5] `for` (ms), [6] `1` when the set is the schedule,
+/// [7] the score the member must still have, or `` for any.
+/// Returns {1 done, or 0 not in the set or at another score than [7] (nothing done); the lock:
+/// 1 held (extended or kept), 0 not held by this job, -2 the lock key could not be used}.
 const RESCORE_UNIQUE_BODY: &str = r"
 local now_ms = h_now_ms()
-if not redis.call('ZSCORE', KEYS[1], ARGV[1]) then
+local current, score = redis.call('ZSCORE', KEYS[1], ARGV[1]), ARGV[2]
+if not current or (ARGV[7] ~= '' and tonumber(current) ~= tonumber(ARGV[7])) then
   return {0, 0}
 end
-redis.call('ZADD', KEYS[1], 'XX', ARGV[2], ARGV[1])
+if score == '' then
+  score = current
+else
+  redis.call('ZADD', KEYS[1], 'XX', score, ARGV[1])
+end
 local ok, state = pcall(hu_check, KEYS[2], ARGV[3])
 if not ok then return {1, -2} end
 if state ~= 'self' then return {1, 0} end
 local ttl = tonumber(ARGV[5])
-local delay = math.floor(tonumber(ARGV[2]) * 1000) - now_ms
+local delay = math.floor(tonumber(score) * 1000) - now_ms
 if delay > 0 then ttl = ttl + delay end
 local record, fields = '', {}
 if ARGV[6] == '1' then
-  record = ARGV[2]
+  record = score
   fields = {'m', ARGV[1]}
 end
-local held, status = pcall(hu_hold, KEYS[2], KEYS[3], ARGV[4], ARGV[3], ttl, now_ms, fields, record)
+local held, status = h_try(hu_hold, KEYS[2], KEYS[3], ARGV[4], ARGV[3], ttl, now_ms, fields, record)
 if not held then status = -2 end
 return {1, status}
 ";
 
-/// [`RESCORE_UNIQUE_BODY`], assembled: the scheduler's deferral of a due job whose push failed
-/// and [`SortedEntry::reschedule`] use it for jobs holding a lock that follows them.
+/// [`RESCORE_UNIQUE_BODY`], assembled: the scheduler's deferral of a due job whose push failed,
+/// [`SortedEntry::reschedule`] and [`hold_postponed`] use it for jobs holding a lock that follows
+/// them.
 pub(crate) static RESCORE_UNIQUE: LuaScript = LuaScript::new(
     "RESCORE_UNIQUE",
     &[PRELUDE, unique::lua::LIB, RESCORE_UNIQUE_BODY],
@@ -150,17 +159,35 @@ pub(crate) fn lock_to_extend(job: &JobPayload) -> Option<LockRef> {
     LockRef::from_payload_quietly(job).filter(LockRef::follows_the_job)
 }
 
-/// Moves `member` of `set` (the schedule or the retry set) to `score` and extends its job's
-/// lock `lock` to cover the new wait while the job holds it ([`RESCORE_UNIQUE`]): idempotent, so
-/// a resend after a dropped connection is harmless. Returns whether the member was in the set.
+/// The move [`rescore_holding`] makes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Rescore {
+    /// To this score.
+    To(f64),
+    /// To score `to`, if the member still has the score `from` (the scheduler's lease): one
+    /// rescheduled since stays where it was put.
+    From { from: f64, to: f64 },
+    /// Nowhere: the lock alone is extended, to cover the wait the member has now.
+    Keep,
+}
+
+/// Moves `member` of `set` (the schedule or the retry set) and extends its job's lock `lock` to
+/// cover the new wait while the job holds it ([`RESCORE_UNIQUE`]): a resend after a dropped
+/// connection is harmless. Returns whether the member was there to move.
 pub(crate) async fn rescore_holding(
     redis: &RedisPool,
     set: &str,
     member: &[u8],
-    score: f64,
+    rescore: Rescore,
     lock: &LockRef,
 ) -> Result<bool> {
     let schedule = if set == keys::SCHEDULE { "1" } else { "" };
+    let (to, from) = match rescore {
+        Rescore::To(to) => (to.to_string(), String::new()),
+        Rescore::From { from, to } => (to.to_string(), from.to_string()),
+        Rescore::Keep => (String::new(), String::new()),
+    };
+    let (to, from) = (&to, &from);
     let (moved, status): (i64, i64) = redis
         .with_retry(|mut conn| async move {
             RESCORE_UNIQUE
@@ -169,11 +196,12 @@ pub(crate) async fn rescore_holding(
                 .key(&lock.key)
                 .key(keys::UNIQUE_LOCKS)
                 .arg(member)
-                .arg(score)
+                .arg(to)
                 .arg(&lock.jid)
                 .arg(&lock.digest)
                 .arg(lock.ttl_ms())
                 .arg(schedule)
+                .arg(from)
                 .invoke_async(&mut conn)
                 .await
         })
@@ -187,6 +215,28 @@ pub(crate) async fn rescore_holding(
         );
     }
     Ok(moved == 1)
+}
+
+/// After [`MOVE_OUT`] put a job (`json`, as stored) in the schedule, client middleware having
+/// postponed it: extends the lock it holds to cover the new wait, whichever that is by now (the
+/// job is left where it waits: it may have been rescheduled since, or be gone, and then there is
+/// nothing to do). The job has moved: a failure is only logged, and leaves the lock with the
+/// time to live it had.
+pub(crate) async fn hold_postponed(redis: &RedisPool, json: &str) {
+    let job = JobPayload::from_slice(json.as_bytes()).ok();
+    let Some(lock) = job.as_ref().and_then(lock_to_extend) else {
+        return;
+    };
+    let member = json.as_bytes();
+    let held = rescore_holding(redis, keys::SCHEDULE, member, Rescore::Keep, &lock).await;
+    if let Err(error) = held {
+        tracing::warn!(
+            %error,
+            jid = %lock.jid,
+            digest = %lock.digest,
+            "could not extend the unique lock of a job client middleware postponed"
+        );
+    }
 }
 
 /// SCAN_CONTAINING (read only): the members of a sorted set from rank ARGV[1] to rank ARGV[2]
@@ -601,10 +651,13 @@ impl JobSet {
 
     /// Removes the entry whose JSON is exactly `value`. Returns `false` if it was not there.
     ///
-    /// A batch member counts as dead (deleted) in its batch first; a unique job's lock is
-    /// released by the script that removes it.
+    /// A batch member that is there counts as dead (deleted) in its batch first; a unique job's
+    /// lock is released by the script that removes it.
     pub async fn delete_by_value(&self, value: &str) -> Result<bool> {
         let featured = super::featured_job(value);
+        if super::is_member(featured.as_ref()) && self.contains(value).await == Some(false) {
+            return Ok(false);
+        }
         let jobs = featured.as_slice();
         let reports = super::before_removal(&self.api, jobs, BatchRemoval::Deleted).await;
         let unique = match &featured {
@@ -830,12 +883,16 @@ impl JobSet {
     async fn remove_once(&self, value: &str) -> Removal {
         let key = self.name();
         let attempt: Result<u64> = async {
-            let mut conn = self.api.redis().conn().await?;
-            Ok(::redis::cmd("ZREM")
-                .arg(key)
-                .arg(value)
-                .query_async(&mut conn)
-                .await?)
+            let redis = self.api.redis();
+            Ok(redis
+                .run_once(|mut conn| async move {
+                    ::redis::cmd("ZREM")
+                        .arg(key)
+                        .arg(value)
+                        .query_async(&mut conn)
+                        .await
+                })
+                .await??)
         }
         .await;
         let error = match attempt {
@@ -859,7 +916,7 @@ impl JobSet {
     /// gone and report it missing. If it fails, the job's presence tells whether it moved.
     async fn move_job(&self, value: String, payload: JobPayload) -> Result<Moved> {
         let (class, jid) = (payload.class.clone(), payload.jid.clone());
-        let prepared = AssertUnwindSafe(self.api.client().prepare_push(payload))
+        let prepared = AssertUnwindSafe(self.api.client().prepare_repush(payload))
             .catch_unwind()
             .await;
         let target = match prepared {
@@ -897,21 +954,24 @@ impl JobSet {
             Target::Schedule { .. } => keys::SCHEDULE.to_owned(),
             Target::Drop => self.name().to_owned(),
         };
+        let mut invocation = MOVE_OUT.prepare_invoke();
+        invocation
+            .key(self.name())
+            .key(&target_key)
+            .key(keys::QUEUES)
+            .arg(&value)
+            .arg(mode)
+            .arg(job)
+            .arg(&extra);
+        let invocation = &invocation;
         let attempt: Result<i64> = async {
-            let mut conn = self.api.redis().conn().await?;
-            Ok(MOVE_OUT
-                .key(self.name())
-                .key(&target_key)
-                .key(keys::QUEUES)
-                .arg(&value)
-                .arg(mode)
-                .arg(job)
-                .arg(&extra)
-                .invoke_async(&mut conn)
-                .await?)
+            let redis = self.api.redis();
+            Ok(redis
+                .run_once(|mut conn| async move { invocation.invoke_async(&mut conn).await })
+                .await??)
         }
         .await;
-        match attempt {
+        let moved = match attempt {
             Ok(0) => Ok(Moved::Missing),
             // Rescheduled by client middleware within this (scheduled) set.
             Ok(2) => Ok(Moved::Pushed),
@@ -938,7 +998,12 @@ impl JobSet {
                 }
                 None => Err(error),
             },
+        };
+        if let (Target::Schedule { json, .. }, Ok(Moved::Pushed | Moved::Gone)) = (&target, &moved)
+        {
+            hold_postponed(self.api.redis(), json).await;
         }
+        moved
     }
 
     /// `Some(true)` if `value` is in the set, `Some(false)` if not, `None` if Redis cannot
@@ -985,14 +1050,18 @@ impl JobSet {
             let count = remaining.min(BULK_BATCH);
             // Sent once: a repeat after a dropped connection would move another batch (and the
             // first batch's jobs could not be reported to the death handlers).
-            let mut conn = self.api.redis().conn().await?;
-            let batch: Vec<String> = MOVE_LOWEST
-                .key(self.name())
-                .key(morgue.name())
-                .arg(count)
-                .arg(now_secs_f64())
-                .invoke_async(&mut conn)
-                .await?;
+            let redis = self.api.redis();
+            let batch: Vec<String> = redis
+                .run_once(|mut conn| async move {
+                    MOVE_LOWEST
+                        .key(self.name())
+                        .key(morgue.name())
+                        .arg(count)
+                        .arg(now_secs_f64())
+                        .invoke_async(&mut conn)
+                        .await
+                })
+                .await??;
             if batch.is_empty() {
                 break;
             }
@@ -1144,14 +1213,7 @@ fn is_unavailable(error: &Error) -> bool {
                 || error.is_connection_refusal()
                 || error.is_unrecoverable_error()
                 || error.is_cluster_error()
-                || error.code().is_some_and(|code| SERVER_WIDE.contains(&code))
-                // A transaction aborted at queue time (`EXECABORT`) or a pipeline: the errors
-                // of the commands inside it.
-                || error.clone().into_server_errors().is_some_and(|errors| {
-                    errors
-                        .iter()
-                        .any(|(_, error)| SERVER_WIDE.contains(&error.code()))
-                })
+                || has_code(error, &SERVER_WIDE)
         }
         Error::Shutdown | Error::Io(_) => true,
         _ => false,
@@ -1259,8 +1321,8 @@ impl SortedEntry {
             None
         };
         if let Some(lock) = lock {
-            let moved =
-                rescore_holding(self.set.api.redis(), key, value.as_bytes(), score, &lock).await?;
+            let (redis, to) = (self.set.api.redis(), Rescore::To(score));
+            let moved = rescore_holding(redis, key, value.as_bytes(), to, &lock).await?;
             if moved {
                 self.score = score;
             }
@@ -1337,6 +1399,11 @@ impl SortedEntry {
     pub async fn kill(&self) -> Result<bool> {
         let morgue = DeadSet::new(&self.set.api);
         let featured = super::featured_job(self.value());
+        if super::is_member(featured.as_ref())
+            && self.set.contains(self.value()).await == Some(false)
+        {
+            return Ok(false);
+        }
         let jobs = featured.as_slice();
         let reports = super::before_removal(&self.set.api, jobs, BatchRemoval::Killed).await;
         let moved = morgue
@@ -1447,12 +1514,14 @@ impl DeadSet {
     /// Adds the raw job `job` to the morgue now and trims it (Sidekiq's `DeadSet#kill`). With
     /// `notify`, the death handlers of the API's configuration run with a [`JobError`] of
     /// class `hench::Killed` (a job that cannot be parsed is still added, but handlers are
-    /// skipped with a warning).
+    /// skipped with a warning). A batch member counts as dead in its batch; a unique job
+    /// releases the lock it holds.
     pub async fn kill(&self, job: &str, notify: bool) -> Result<()> {
         let featured = super::featured_job(job);
         let reports =
             super::before_removal(&self.api, featured.as_slice(), BatchRemoval::Killed).await;
         self.add(job).await?;
+        unique::api::release_many(self.api.redis(), featured.as_slice()).await;
         if notify {
             self.notify(job, None);
         }
@@ -1466,6 +1535,7 @@ impl DeadSet {
         let reports =
             super::before_removal(&self.api, featured.as_slice(), BatchRemoval::Killed).await;
         self.add(job).await?;
+        unique::api::release_many(self.api.redis(), featured.as_slice()).await;
         self.notify(job, Some(error));
         super::after_removal(&self.api, reports).await;
         Ok(())
@@ -1552,16 +1622,20 @@ impl DeadSet {
             }
         }
         // Sent once: a repeat after a dropped connection would report a moved job as missing.
-        let mut conn = self.api.redis().conn().await?;
-        let moved: i64 = MOVE_TO_MORGUE
-            .key(source)
-            .key(key)
-            .arg(job)
-            .arg(now_secs_f64())
-            .arg(cutoff)
-            .arg(rank)
-            .invoke_async(&mut conn)
-            .await?;
+        let redis = self.api.redis();
+        let moved = redis
+            .run_once(|mut conn| async move {
+                MOVE_TO_MORGUE
+                    .key(source)
+                    .key(key)
+                    .arg(job)
+                    .arg(now_secs_f64())
+                    .arg(cutoff)
+                    .arg(rank)
+                    .invoke_async(&mut conn)
+                    .await
+            })
+            .await??;
         Ok(moved)
     }
 
@@ -1623,6 +1697,8 @@ mod tests {
             std::io::ErrorKind::ConnectionReset,
         )));
         assert!(is_unavailable(&io));
+        let in_script = Error::Redis(crate::redis::tests::refused_script("-MISCONF Errors."));
+        assert!(is_unavailable(&in_script));
         let readonly = Error::Redis(::redis::make_extension_error("READONLY".to_owned(), None));
         assert!(is_unavailable(&readonly));
         let wrongtype = Error::Redis(::redis::make_extension_error("WRONGTYPE".to_owned(), None));

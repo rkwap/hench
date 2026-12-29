@@ -12,7 +12,7 @@
   <p class="empty">{{ empty_text }}</p>
   {% else %}
   {% if !layout.read_only %}
-  <form method="post" action="{{ list_url }}" class="bulk-form" data-bulk-form>
+  <form method="post" action="{{ list_url }}" class="bulk-form" data-bulk-form autocomplete="off">
     <input type="hidden" name="_csrf" value="{{ layout.csrf }}">
   {% endif %}
     {% if let Some(pager) = pager %}{% include "partials/pager.html" %}{% endif %}

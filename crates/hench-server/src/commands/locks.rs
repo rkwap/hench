@@ -385,7 +385,7 @@ pub(crate) fn render_listing(
             .iter()
             .map(|lock| {
                 vec![
-                    lock.digest.clone(),
+                    printable(&lock.digest).into_owned(),
                     printable(&lock.class).into_owned(),
                     printable(&lock.queue).into_owned(),
                     policy(lock.until).to_owned(),
@@ -525,11 +525,12 @@ pub(crate) fn render_lock(lock: &UniqueLock, whereabouts: &str, now: SystemTime)
         lock.expires_at
             .map_or_else(|| "never".to_owned(), |at| when(at, now)),
     ));
-    if let Some(at) = lock.scheduled_at {
+    // The lock keeps the time once it has passed (its holder waits in its queue, or ran).
+    if let Some(at) = lock.scheduled_at.filter(|at| *at > now) {
         rows.push(("Holder runs", when(at, now)));
     }
     rows.push(("Where", whereabouts.to_owned()));
-    let mut out = format!("---- Lock {} ----\n", lock.digest);
+    let mut out = format!("---- Lock {} ----\n", printable(&lock.digest));
     for (label, value) in rows {
         out.push_str(&format!("{label:>11}: {value}\n"));
     }
@@ -672,26 +673,31 @@ pub(crate) fn render_stats(size: u64, events: &UniqueEvents) -> String {
 
 /// Prints the `locks` section of `hench stats` (`json`: as JSON).
 pub async fn stats<W: Write>(api: &Api, json: bool, out: &mut W) -> anyhow::Result<()> {
+    if json {
+        return super::print_json(&stats_json(api).await?, out);
+    }
     let locks = api.unique_locks();
     let size = locks.size().await?;
     let events = locks.events(Period::Minutes(60)).await?;
-    if json {
-        let by_class: serde_json::Map<String, Value> = events
-            .by_class
-            .iter()
-            .map(|(class, counts)| (class.clone(), counts_json(counts)))
-            .collect();
-        let value = json!({
-            "size": size,
-            "last_hour": counts_json(&events.totals),
-            "last_hour_by_class": by_class,
-        });
-        serde_json::to_writer_pretty(&mut *out, &value)?;
-        writeln!(out)?;
-    } else {
-        out.write_all(render_stats(size, &events).as_bytes())?;
-    }
+    out.write_all(render_stats(size, &events).as_bytes())?;
     Ok(())
+}
+
+/// The `locks` section of `hench stats --json`.
+pub(crate) async fn stats_json(api: &Api) -> anyhow::Result<Value> {
+    let locks = api.unique_locks();
+    let size = locks.size().await?;
+    let events = locks.events(Period::Minutes(60)).await?;
+    let by_class: serde_json::Map<String, Value> = events
+        .by_class
+        .iter()
+        .map(|(class, counts)| (class.clone(), counts_json(counts)))
+        .collect();
+    Ok(json!({
+        "size": size,
+        "last_hour": counts_json(&events.totals),
+        "last_hour_by_class": by_class,
+    }))
 }
 
 #[cfg(test)]
@@ -904,6 +910,30 @@ mod tests {
                 .contains("no unique job holds the lock unknown"),
             "{error}"
         );
+    }
+
+    /// When a scheduled holder runs; the lock keeps that time once it has passed.
+    #[tokio::test]
+    async fn show_says_when_a_scheduled_holder_runs_until_it_does() {
+        let redis = TestRedis::start().await;
+        let api = Api::new(redis.pool().await);
+        let mut job = JobPayload::new("Later", vec![json!(1)]);
+        job.unique = Some(Unique::new(Duration::from_secs(60)).into());
+        job.at = Some(hench::now_secs_f64() + 7_205.0);
+        api.client().push(job).await.unwrap().unwrap();
+        let digest = digest("Later", "default");
+        let text = locks(&api, &["show", &digest]).await.unwrap();
+        assert!(text.contains("Holder runs: "), "{text}");
+        let mut conn = api.redis().conn().await.unwrap();
+        let () = hench::redis_rs::cmd("HSET")
+            .arg(hench::keys::unique_lock(&digest))
+            .arg("at")
+            .arg(hench::now_secs_f64() - 5.0)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let text = locks(&api, &["show", &digest]).await.unwrap();
+        assert!(!text.contains("Holder runs"), "{text}");
     }
 
     #[tokio::test]

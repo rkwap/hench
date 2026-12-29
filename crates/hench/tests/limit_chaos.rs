@@ -73,6 +73,24 @@ async fn a_lost_rate_grant_never_over_admits() {
     assert_eq!(llen(&direct, &grants).await, 3);
 }
 
+#[tokio::test]
+async fn a_refund_whose_reply_is_lost_is_not_sent_again() {
+    init_logging();
+    let redis = TestRedis::start().await;
+    let direct = redis.pool().await;
+    // The reply of `LIMIT_ADJUST`, the level left: `50.000` here (`49.999` a while later).
+    let proxy = ReplyDropper::start(redis.socket_path(), b"$6\r\n").await;
+    let pool = through(&proxy).await;
+    let budget = Limiter::points("budget", 1_000, Duration::from_secs(3_600_000));
+    let mut permit = budget.acquire_n(&pool, 500).await.unwrap();
+    let refund = permit.points_used(50).await;
+    assert_eq!(proxy.dropped(), 1);
+    assert!(matches!(refund, Err(Error::Redis(_))), "{refund:?}");
+    // Refunded once: twice would let others spend points that were used.
+    let usage = budget.usage(&direct).await.unwrap();
+    assert!((usage[0].used - 50.0).abs() < 1.0, "{usage:?}");
+}
+
 /// A free TCP port on the loopback interface.
 fn free_port() -> String {
     std::net::TcpListener::bind("127.0.0.1:0")

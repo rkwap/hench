@@ -16,7 +16,8 @@
 //!    rejected push).
 //! 3. One script ([`MOVE_OUT`]) pushes it to its queue (or the schedule, if middleware
 //!    scheduled it) and only then removes it from its set, provided it is still there; so a
-//!    script repeated after a lost reply, or racing another mover (the API), moves it once.
+//!    script repeated after a lost reply, or racing another mover (the API), moves it once. A
+//!    job rescheduled meanwhile stays where it was put.
 //!
 //! A lost reply, a crash, an abort at the end of a shutdown or a panic at any point therefore
 //! leaves the job in its set, due again when its lease ends at the latest. A job that cannot be
@@ -35,7 +36,8 @@
 //! for a busy limit: the process that parked a job asks its own scheduler to poll when the job
 //! comes due ([`Wakeups`]), instead of leaving it to the next random poll (with N processes,
 //! one every N × `average_scheduled_poll_interval` on average), which would bring the parked
-//! jobs back in bursts that the limit refuses again but for a few.
+//! jobs back in bursts that the limit refuses again but for a few. A wake-up is an extra poll:
+//! the regular ones, which also prune and count the processes, keep their own times.
 //
 // LANE: engine — this module is owned by the engine lane.
 
@@ -48,15 +50,15 @@ use ::redis::Script;
 use futures::FutureExt;
 
 use crate::api::{
-    MOVE_OUT, MOVE_TO_MORGUE, cleanup_processes, live_process_count, lock_to_extend,
-    rescore_holding,
+    MOVE_OUT, MOVE_TO_MORGUE, Rescore, cleanup_processes, hold_postponed, live_process_count,
+    lock_to_extend, rescore_holding,
 };
 use crate::batch::api::{Removal, after_removal, before_removal};
 use crate::client::Stored;
 use crate::config::{Config, ErrorContext};
 use crate::error::{Error, JobError, Result};
 use crate::keys;
-use crate::launcher::{Engine, lock};
+use crate::launcher::{Engine, later, lock};
 use crate::payload::{JobPayload, now_millis, now_secs_f64};
 use crate::processor::is_unavailable;
 use crate::redis::RedisPool;
@@ -76,6 +78,19 @@ return due
 
 pub(crate) static LEASE_DUE_SCRIPT: LazyLock<Script> = LazyLock::new(|| Script::new(LEASE_DUE));
 
+/// Ends the lease of a member of a sorted set by giving it another score, if it is still leased:
+/// one that left the set is not brought back, and one rescheduled since (by an operator, or by
+/// another scheduler once the lease was over) stays where it was put. KEYS: the sorted set. ARGV:
+/// the member, the score of the lease, the new score.
+const END_LEASE: &str = r"
+local score = redis.call('ZSCORE', KEYS[1], ARGV[1])
+if score and tonumber(score) == tonumber(ARGV[2]) then
+  redis.call('ZADD', KEYS[1], 'XX', ARGV[3], ARGV[1])
+end
+";
+
+pub(crate) static END_LEASE_SCRIPT: LazyLock<Script> = LazyLock::new(|| Script::new(END_LEASE));
+
 /// The sorted sets polled, in order.
 const SETS: [&str; 2] = [keys::RETRY, keys::SCHEDULE];
 
@@ -83,7 +98,8 @@ const SETS: [&str; 2] = [keys::RETRY, keys::SCHEDULE];
 /// scheduler cannot finish (crash, lost reply, Redis unavailable), the job is due again then.
 pub(crate) const LEASE: Duration = Duration::from_secs(60);
 
-/// Pause after a failed poll-interval computation (Redis unreachable).
+/// Pause after a failed poll-interval computation (Redis unreachable), or a failed poll at a
+/// wake-up.
 const ERROR_PAUSE: Duration = Duration::from_secs(5);
 
 /// Pause after the poller itself panicked (a bug in hench), before it polls again.
@@ -118,7 +134,7 @@ impl Wakeups {
 
     /// Asks for a poll when a job parked for `delay` comes due.
     pub(crate) fn after(&self, delay: Duration) {
-        self.at(tokio::time::Instant::now() + delay + Self::MARGIN);
+        self.at(later(delay.saturating_add(Self::MARGIN)));
     }
 
     /// Asks for a poll at `at`.
@@ -163,15 +179,14 @@ impl Wakeups {
     }
 }
 
-/// Sleeps `pause`, or until the earliest wake-up before its end (see [`Wakeups`]). `false`
-/// once the process is quiet.
-async fn sleep_until_poll(engine: &Engine, pause: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + pause;
+/// Sleeps until `regular`, the time of the next regular poll, or until the earliest wake-up
+/// before it (see [`Wakeups`]). `false` once the process is quiet.
+async fn sleep_until_poll(engine: &Engine, regular: tokio::time::Instant) -> bool {
     loop {
         // Registered before the wake-ups are read, so that one added meanwhile is noticed.
         let earlier = engine.wakeups.earlier.notified();
-        let wakeup = engine.wakeups.next().filter(|at| *at < deadline);
-        let until = wakeup.unwrap_or(deadline);
+        let wakeup = engine.wakeups.next().filter(|at| *at < regular);
+        let until = wakeup.unwrap_or(regular);
         tokio::select! {
             () = engine.quiet.cancelled() => return false,
             () = tokio::time::sleep_until(until) => {
@@ -192,14 +207,20 @@ pub(crate) async fn run(engine: Arc<Engine>) {
         config.initial_scheduler_wait
     };
     let wait = wait.saturating_add(scale(config.initial_scheduler_jitter, fastrand::f64()));
-    if !sleep_until_poll(&engine, wait).await {
+    let mut next_regular = later(wait);
+    if !sleep_until_poll(&engine, next_regular).await {
         return;
     }
     while !engine.quiet.is_cancelled() {
-        // Every poll, so that a process that died leaves the list about a minute after its
-        // heartbeat expired (the cleanup's lock lets one process in the cluster do the work once
-        // a minute, the others only send a `SET NX`).
-        prune_dead_processes(&engine.redis).await;
+        // A busy limit wakes the scheduler up to 50 times a second: a wake-up only polls, and
+        // leaves the time of the next regular poll alone, so it cannot put that off either.
+        let regular = tokio::time::Instant::now() >= next_regular;
+        if regular {
+            // Every regular poll, so that a process that died leaves the list about a minute
+            // after its heartbeat expired (the cleanup's lock lets one process in the cluster do
+            // the work once a minute, the others only send a `SET NX`).
+            prune_dead_processes(&engine.redis).await;
+        }
         // Every job stays in Redis while it is handled, so a panic (a bug in hench: client
         // middleware panics are caught where it runs) loses nothing and the poller goes on;
         // and at the end of a shutdown a push still in progress (slow client middleware) can
@@ -212,7 +233,8 @@ pub(crate) async fn run(engine: Arc<Engine>) {
             tracing::debug!("the shutdown interrupted a scheduler poll");
             break;
         };
-        let pause = match polled {
+        let crashed = polled.is_err();
+        let failed = match polled {
             Ok(Ok(Poll { enqueued, failed })) => {
                 if enqueued > 0 {
                     tracing::debug!(enqueued, "enqueued due jobs");
@@ -220,31 +242,44 @@ pub(crate) async fn run(engine: Arc<Engine>) {
                 if !failed {
                     engine.schedule_outage.succeeded();
                 }
-                None
+                failed
             }
             Ok(Err(error)) => {
                 engine.schedule_outage.failed(config, error);
-                None
+                true
             }
             Err(panic) => {
                 config.handle_error(
                     &JobError::panic(panic),
                     &ErrorContext::new("scheduler crashed; restarting it"),
                 );
-                Some(CRASH_PAUSE)
+                true
             }
         };
-        let pause = match pause {
-            Some(pause) => pause,
-            None => match process_count(&engine.redis).await {
+        let pause = if crashed {
+            Some(CRASH_PAUSE)
+        } else if regular {
+            Some(match process_count(&engine.redis).await {
                 Ok(count) => random_poll_interval(config, count),
                 Err(error) => {
                     tracing::debug!(%error, "could not count processes");
                     ERROR_PAUSE
                 }
-            },
+            })
+        } else {
+            // What a failed wake-up left behind does not wait for a regular poll that may be
+            // minutes away.
+            failed.then_some(ERROR_PAUSE)
         };
-        if !sleep_until_poll(&engine, pause).await {
+        if let Some(pause) = pause {
+            let next = later(pause);
+            next_regular = if regular {
+                next
+            } else {
+                next_regular.min(next)
+            };
+        }
+        if !sleep_until_poll(&engine, next_regular).await {
             break;
         }
     }
@@ -285,10 +320,10 @@ async fn poll(engine: &Engine) -> Result<Poll> {
     for set in SETS {
         let mut failures = 0;
         while !engine.quiet.is_cancelled() {
-            let Some((member, score)) = lease_due(&engine.redis, set).await? else {
+            let Some(due) = lease_due(&engine.redis, set).await? else {
                 break;
             };
-            match push(engine, set, &member, score).await? {
+            match push(engine, set, &due).await? {
                 Pushed::Yes => poll.enqueued += 1,
                 Pushed::Dropped => {}
                 Pushed::Deferred => {
@@ -310,7 +345,8 @@ async fn poll(engine: &Engine) -> Result<Poll> {
 
 /// Pushes a leased job through the client and moves it out of `set`. Fails only if a job
 /// that cannot be enqueued could not be moved to the morgue (it stays in `set`, leased).
-async fn push(engine: &Engine, set: &'static str, member: &[u8], score: f64) -> Result<Pushed> {
+async fn push(engine: &Engine, set: &'static str, due: &Leased) -> Result<Pushed> {
+    let member = due.member.as_slice();
     let job = match JobPayload::from_slice(member) {
         Ok(job) => job,
         Err(error) => {
@@ -322,7 +358,7 @@ async fn push(engine: &Engine, set: &'static str, member: &[u8], score: f64) -> 
     // The job as stored, for the removals of the features (a batch member, a unique job).
     let featured = (job.bid.is_some() || job.unique.is_some()).then(|| job.clone());
     // A panicking client middleware is a rejected push, not a crashed scheduler.
-    let prepared = AssertUnwindSafe(engine.client.prepare_push(job))
+    let prepared = AssertUnwindSafe(engine.client.prepare_repush(job))
         .catch_unwind()
         .await
         .unwrap_or_else(|panic| Err(Error::Job(JobError::panic(panic))))
@@ -332,8 +368,8 @@ async fn push(engine: &Engine, set: &'static str, member: &[u8], score: f64) -> 
                 .transpose()
         });
     let moved = match (prepared, &featured) {
-        (Ok(None), Some(job)) => drop_featured(engine, set, member, job).await,
-        (Ok(stored), _) => move_out(&engine.redis, set, member, stored.as_ref()).await,
+        (Ok(None), Some(job)) => drop_featured(engine, set, due, job).await,
+        (Ok(stored), _) => move_out(&engine.redis, set, due, stored.as_ref()).await,
         (Err(error), _) => Err(error),
     };
     match moved {
@@ -346,7 +382,7 @@ async fn push(engine: &Engine, set: &'static str, member: &[u8], score: f64) -> 
             Ok(Pushed::Dropped)
         }
         Ok(Moved::Gone) => {
-            tracing::debug!(set, "a due job was moved by someone else");
+            tracing::debug!(set, "a due job was moved, or rescheduled, by someone else");
             Ok(Pushed::Dropped)
         }
         Err(error @ (Error::InvalidJob(_) | Error::Json(_))) => {
@@ -356,10 +392,10 @@ async fn push(engine: &Engine, set: &'static str, member: &[u8], score: f64) -> 
         }
         // Redis cannot serve anything right now (unreachable, out of memory, ...): give the
         // job its score back (or leave the lease to end) and the rest of the set to the next
-        // poll. Whether or not a lost reply hides a move that happened, `XX` cannot bring a
-        // moved job back.
+        // poll. Whether or not a lost reply hides a move that happened, a job that left the set
+        // is not brought back.
         Err(error) if is_unavailable(&error) => {
-            if let Err(restore) = rescore(&engine.redis, set, member, score).await {
+            if let Err(restore) = end_lease(&engine.redis, set, due, due.score).await {
                 tracing::debug!(error = %restore, "could not give a due job its score back");
             }
             let jobstr = String::from_utf8_lossy(member);
@@ -376,10 +412,19 @@ async fn push(engine: &Engine, set: &'static str, member: &[u8], score: f64) -> 
             // A unique job keeps its lock while it waits the extra minute (its time to live was
             // computed for its original run time).
             let deferred = match featured.as_ref().and_then(lock_to_extend) {
-                Some(lock) => rescore_holding(&engine.redis, set, member, later, &lock)
+                Some(lock) => {
+                    let (from, to) = (due.until, later);
+                    rescore_holding(
+                        &engine.redis,
+                        set,
+                        member,
+                        Rescore::From { from, to },
+                        &lock,
+                    )
                     .await
-                    .map(|_| ()),
-                None => rescore(&engine.redis, set, member, later).await,
+                    .map(|_| ())
+                }
+                None => end_lease(&engine.redis, set, due, later).await,
             };
             if let Err(defer) = deferred {
                 tracing::debug!(error = %defer, "could not defer a due job; its lease defers it");
@@ -402,10 +447,19 @@ fn report(engine: &Engine, error: Error, context: &str, member: &[u8]) {
     );
 }
 
-/// Leases the earliest due member of `set` (see [`LEASE_DUE`]), returning it with its
-/// original score. Repeating the script after a lost reply leases the next one; the first is
-/// due again when its lease ends.
-async fn lease_due(redis: &RedisPool, set: &str) -> Result<Option<(Vec<u8>, f64)>> {
+/// A due member of a sorted set, leased by this scheduler.
+struct Leased {
+    /// The job, as stored.
+    member: Vec<u8>,
+    /// The score it was due at.
+    score: f64,
+    /// Its score while it is leased: when the lease ends.
+    until: f64,
+}
+
+/// Leases the earliest due member of `set` (see [`LEASE_DUE`]). Repeating the script after a lost
+/// reply leases the next one; the first is due again when its lease ends.
+async fn lease_due(redis: &RedisPool, set: &str) -> Result<Option<Leased>> {
     let now = now_secs_f64();
     let until = now + LEASE.as_secs_f64();
     let leased: Option<(Vec<u8>, String)> = redis
@@ -418,7 +472,11 @@ async fn lease_due(redis: &RedisPool, set: &str) -> Result<Option<(Vec<u8>, f64)
                 .await
         })
         .await?;
-    Ok(leased.map(|(member, score)| (member, score.parse().unwrap_or(now))))
+    Ok(leased.map(|(member, score)| Leased {
+        member,
+        score: score.parse().unwrap_or(now),
+        until,
+    }))
 }
 
 /// What [`move_out`] did.
@@ -428,19 +486,22 @@ enum Moved {
     /// Client middleware stopped the push: the job was only removed from its set.
     Halted,
     /// The job was no longer in its set (moved by the API, or by this very script before a
-    /// lost reply).
+    /// lost reply), or it was rescheduled meanwhile.
     Gone,
 }
 
-/// Moves `member` out of `set` with [`MOVE_OUT`]: to where `stored` says, or nowhere (`None`:
+/// Moves `due` out of `set` with [`MOVE_OUT`]: to where `stored` says, or nowhere (`None`:
 /// client middleware stopped the push). Nothing happens unless the member is still in the set,
-/// so repeating the script after a dropped connection moves the job once.
+/// so repeating the script after a dropped connection moves the job once. Nor is a job pushed
+/// that was rescheduled meanwhile: one whose time is later than a lease could make it (this one,
+/// or another scheduler's if this one is over).
 async fn move_out(
     redis: &RedisPool,
     set: &str,
-    member: &[u8],
+    due: &Leased,
     stored: Option<&Stored>,
 ) -> Result<Moved> {
+    let latest = stored.map(|_| due.until.max(now_secs_f64() + LEASE.as_secs_f64()));
     let (mode, target, job, extra) = match stored {
         Some(Stored::Queued { queue, json }) => {
             ("queue", keys::queue(queue), json.as_str(), queue.clone())
@@ -460,14 +521,18 @@ async fn move_out(
                 .key(set)
                 .key(target)
                 .key(keys::QUEUES)
-                .arg(member)
+                .arg(&due.member)
                 .arg(mode)
                 .arg(job)
                 .arg(extra)
+                .arg(latest)
                 .invoke_async(&mut conn)
                 .await
         })
         .await?;
+    if let Some(Stored::Scheduled { json, .. }) = stored {
+        hold_postponed(redis, json).await;
+    }
     Ok(match moved {
         0 => Moved::Gone,
         _ if stored.is_none() => Moved::Halted,
@@ -475,7 +540,7 @@ async fn move_out(
     })
 }
 
-/// Removes `member`, a job of a feature (`job`) that client middleware stopped, from `set` as
+/// Removes `due`, a job of a feature (`job`) that client middleware stopped, from `set` as
 /// the API deletes one: its batch counts it dead (reason `deleted`) before the removal, its
 /// unique lock is released in the same script as the removal (`REMOVE_UNIQUE`, the holder
 /// compared), and the batch's events are dispatched after. A job holding no lock that follows
@@ -483,18 +548,18 @@ async fn move_out(
 async fn drop_featured(
     engine: &Engine,
     set: &str,
-    member: &[u8],
+    due: &Leased,
     job: &JobPayload,
 ) -> Result<Moved> {
-    let Ok(value) = std::str::from_utf8(member) else {
-        return move_out(&engine.redis, set, member, None).await;
+    let Ok(value) = std::str::from_utf8(&due.member) else {
+        return move_out(&engine.redis, set, due, None).await;
     };
     let reports = before_removal(&engine.redis, std::slice::from_ref(job), Removal::Deleted).await;
     let moved = match crate::unique::api::delete_from_set(&engine.redis, set, value, job).await {
         Some(Ok(true)) => Ok(Moved::Halted),
         Some(Ok(false)) => Ok(Moved::Gone),
         Some(Err(error)) => Err(error),
-        None => move_out(&engine.redis, set, member, None).await,
+        None => move_out(&engine.redis, set, due, None).await,
     };
     after_removal(&engine.redis, reports).await;
     moved
@@ -549,17 +614,17 @@ async fn move_to_morgue(engine: &Engine, set: &str, member: &[u8]) -> Result<()>
     Ok(())
 }
 
-/// Sets the score of `member` in `set`, if it is still there (`ZADD XX`: never brings back a
-/// job that was moved meanwhile).
-async fn rescore(redis: &RedisPool, set: &str, member: &[u8], score: f64) -> Result<()> {
+/// Ends the lease of `due` in `set` by giving it the score `score`, unless it was moved or
+/// rescheduled meanwhile ([`END_LEASE`]).
+async fn end_lease(redis: &RedisPool, set: &str, due: &Leased, score: f64) -> Result<()> {
     redis
         .with_retry(|mut conn| async move {
-            ::redis::cmd("ZADD")
-                .arg(set)
-                .arg("XX")
+            END_LEASE_SCRIPT
+                .key(set)
+                .arg(&due.member)
+                .arg(due.until)
                 .arg(score)
-                .arg(member)
-                .exec_async(&mut conn)
+                .invoke_async(&mut conn)
                 .await
         })
         .await
@@ -700,6 +765,15 @@ mod tests {
         );
     }
 
+    /// A delay beyond what the clock can count (a `Duration::MAX` maximum) is far, not a panic.
+    #[tokio::test]
+    async fn wakeups_accept_any_delay() {
+        let wakeups = Wakeups::default();
+        wakeups.after(Duration::MAX);
+        assert_eq!(wakeups.len(), 1);
+        assert!(wakeups.next() > Some(tokio::time::Instant::now() + Duration::from_secs(1 << 30)));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn wakeups_are_bounded_by_dropping_the_latest() {
         let wakeups = Wakeups::default();
@@ -743,5 +817,94 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+/// Tests of the poller's loop against a private Redis.
+#[cfg(all(test, feature = "test-util"))]
+mod redis_tests {
+    use super::*;
+    use crate::test_util::TestRedis;
+
+    async fn query<T: ::redis::FromRedisValue>(pool: &RedisPool, command: &::redis::Cmd) -> T {
+        let mut conn = pool.conn().await.unwrap();
+        command.query_async(&mut conn).await.unwrap()
+    }
+
+    /// An engine polling every `average` on average, with nothing but its scheduler running.
+    async fn scheduler(
+        redis: &TestRedis,
+        average: Duration,
+    ) -> (Arc<Engine>, tokio::task::JoinHandle<()>) {
+        let builder = redis.builder().await.poll_interval_average(average);
+        let hench = builder.build().await.unwrap();
+        let engine = Arc::new(Engine::new(&hench, "test".to_owned(), true));
+        let poller = tokio::spawn(run(engine.clone()));
+        (engine, poller)
+    }
+
+    /// How often the process list was scanned: once per count, and once per prune that took the
+    /// cluster-wide lock (the first one here, for a minute).
+    async fn scans(pool: &RedisPool) -> u64 {
+        let info: String = query(pool, ::redis::cmd("INFO").arg("commandstats")).await;
+        info.lines()
+            .find_map(|line| line.strip_prefix("cmdstat_sscan:calls="))
+            .and_then(|stats| stats.split(',').next())
+            .map_or(0, |calls| calls.parse().unwrap())
+    }
+
+    async fn wait_for(what: &str, mut condition: impl AsyncFnMut() -> bool) {
+        let waiting = async {
+            while !condition().await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(20), waiting).await;
+        assert!(waited.is_ok(), "{what}");
+    }
+
+    /// A wake-up brings due jobs back; the process list is only pruned and counted at the
+    /// regular polls. (A busy limit wakes the scheduler dozens of times a second, and the count
+    /// costs a command per process of the cluster.)
+    #[tokio::test]
+    async fn wakeups_do_not_count_the_processes() {
+        let redis = TestRedis::start().await;
+        let pool = redis.pool().await;
+        let (engine, poller) = scheduler(&redis, Duration::from_secs(3_600)).await;
+        wait_for("the first, regular poll", async || scans(&pool).await == 2).await;
+        for enqueued in 1..=4_u64 {
+            let mut job = JobPayload::new("Parked", vec![]);
+            job.queue = "default".into();
+            job.jid = format!("{enqueued:0>24}");
+            let mut zadd = ::redis::cmd("ZADD");
+            zadd.arg(keys::SCHEDULE)
+                .arg(now_secs_f64())
+                .arg(job.to_json().unwrap());
+            let () = query(&pool, &zadd).await;
+            engine.wakeups.after(Duration::ZERO);
+            wait_for("the wake-up's poll", async || {
+                let mut llen = ::redis::cmd("LLEN");
+                query::<u64>(&pool, llen.arg(keys::queue("default"))).await == enqueued
+            })
+            .await;
+        }
+        assert_eq!(scans(&pool).await, 2);
+        engine.quiet.cancel();
+        poller.await.unwrap();
+    }
+
+    /// Wake-ups that keep coming more often than the regular polls do not put those off.
+    #[tokio::test]
+    async fn steady_wakeups_do_not_postpone_the_regular_polls() {
+        let redis = TestRedis::start().await;
+        let pool = redis.pool().await;
+        let (engine, poller) = scheduler(&redis, Duration::from_millis(400)).await;
+        wait_for("five regular polls", async || {
+            engine.wakeups.after(Duration::from_millis(10));
+            scans(&pool).await >= 6
+        })
+        .await;
+        engine.quiet.cancel();
+        poller.await.unwrap();
     }
 }

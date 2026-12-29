@@ -226,16 +226,34 @@
     return isFinite(fallback) && fallback >= 1000 ? fallback : 5000;
   }
 
-  // Refreshing would throw away what the viewer is doing: a selection, an open detail, or
-  // the keyboard focus on anything in the content (a field, a link, a button), which the swap
-  // would destroy, sending the focus back to the top of the page. (The content itself takes
-  // the focus on a click outside its controls: that does not count.)
+  // Refreshing would throw away what the viewer is doing: ticked rows, an open detail, text
+  // being selected (to copy a jid), or the keyboard focus on anything in the content (a field,
+  // a link, a button), which the swap would destroy, sending the focus back to the top of the
+  // page. (The content itself takes the focus on a click outside its controls: that does not
+  // count.)
   function viewerIsBusy(main) {
     if (main.querySelector("[data-check-item]:checked, details[open]")) {
       return true;
     }
+    var selection = window.getSelection();
+    if (selection && !selection.isCollapsed && main.contains(selection.anchorNode)) {
+      return true;
+    }
     var active = document.activeElement;
     return !!(active && active !== main && main.contains(active));
+  }
+
+  // Replaces the children of `main` and sets them up; wide tables stay scrolled sideways where
+  // they were.
+  function swap(main, nodes, setup) {
+    var scrolled = Array.prototype.map.call(main.querySelectorAll(".table-wrap"), function (wrap) {
+      return wrap.scrollLeft;
+    });
+    main.replaceChildren.apply(main, nodes);
+    setup();
+    Array.prototype.forEach.call(main.querySelectorAll(".table-wrap"), function (wrap, index) {
+      wrap.scrollLeft = scrolled[index] || 0;
+    });
   }
 
   function setupLive() {
@@ -245,6 +263,21 @@
     }
     var timer = null;
     var running = false;
+    var help = button.title;
+    var status = document.getElementById("live-toggle-status");
+
+    // Says whether the last refresh failed: on the switch, and once to screen readers.
+    function setStale(stale) {
+      if (button.classList.contains("is-stale") === stale) {
+        return;
+      }
+      var text = stale ? button.getAttribute("data-failed-text") || "" : "";
+      button.classList.toggle("is-stale", stale);
+      button.title = text || help;
+      if (status) {
+        status.textContent = text;
+      }
+    }
 
     function schedule() {
       window.clearTimeout(timer);
@@ -265,18 +298,19 @@
           return response.ok ? response.text() : null;
         })
         .then(function (html) {
-          if (html === null || !running || viewerIsBusy(main)) {
+          if (!running) {
             return;
           }
-          var fresh = new DOMParser().parseFromString(html, "text/html");
-          var content = fresh.getElementById("content");
-          if (!content) {
+          var fresh = html === null ? null : new DOMParser().parseFromString(html, "text/html");
+          // An error, or another page (a login form).
+          var content = fresh && fresh.getElementById("content");
+          setStale(!content);
+          if (!content || viewerIsBusy(main)) {
             return;
           }
           var nodes = Array.prototype.map.call(content.childNodes, function (node) {
             return document.importNode(node, true);
           });
-          main.replaceChildren.apply(main, nodes);
           if (fresh.title) {
             document.title = fresh.title;
           }
@@ -284,11 +318,14 @@
           if (stamp) {
             clockOffset = stamp - Date.now();
           }
-          setupBulkForms(main);
-          refreshTimes(main);
+          swap(main, nodes, function () {
+            setupBulkForms(main);
+            refreshTimes(main);
+          });
         })
         .catch(function () {
           // Network hiccup: try again at the next tick.
+          setStale(running);
         })
         .then(schedule, schedule);
     }
@@ -297,6 +334,7 @@
       running = on;
       button.setAttribute("aria-pressed", on ? "true" : "false");
       storageSet(LIVE_KEY, on ? "on" : null);
+      setStale(false);
       schedule();
     }
 
@@ -330,8 +368,10 @@
     start();
   }
 
-  // Shared with dashboard.js.
+  // Shared with dashboard.js and metrics.js.
   window.hench = {
+    viewerIsBusy: viewerIsBusy,
+    swap: swap,
     storageGet: storageGet,
     storageSet: storageSet,
     pollKey: POLL_KEY,

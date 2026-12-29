@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use axum::extract::{FromRequestParts, OriginalUri};
 use axum::response::{IntoResponse, Response};
-use http::header::{CONTENT_TYPE, COOKIE, HOST, LOCATION, REFERER, SET_COOKIE};
+use http::header::{CONTENT_TYPE, COOKIE, LOCATION, REFERER, SET_COOKIE};
 use http::request::Parts;
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 
@@ -37,8 +37,6 @@ pub(crate) struct Ctx {
     clear_notice: bool,
     /// `true` when the request came over HTTPS (cookies get `Secure`).
     secure: bool,
-    /// The `Host` header.
-    host: Option<String>,
     /// The `Referer` header.
     referer: Option<String>,
     /// When the request started.
@@ -109,7 +107,6 @@ impl Ctx {
             notice: notice_cookie.and_then(|(_, value)| Notice::decode(value)),
             clear_notice: notice_cookie.is_some(),
             secure: is_https(&parts.uri, &parts.headers),
-            host: header(HOST),
             referer: header(REFERER),
             now: SystemTime::now(),
         })
@@ -229,26 +226,22 @@ impl Ctx {
     /// Where a POST on a list goes back to: the list page (`list_path`, e.g. `/retries`),
     /// with the page, size, order and filter of the referring page when the form was sent
     /// from that same list (Sidekiq's `redirect_with_query`).
+    ///
+    /// The referer's scheme and host do not matter, and are not compared: behind a proxy that
+    /// rewrites `Host` they differ from the request's. The result is always this dashboard's
+    /// own `list_path` under its mount, with the list parameters read from the referer and
+    /// encoded again.
     pub(crate) fn back_to(&self, list_path: &str) -> String {
         let list = self.url(list_path);
         let query = self
             .referer
             .as_deref()
             .and_then(|referer| referer.parse::<Uri>().ok())
-            .filter(|referer| self.is_same_host(referer) && referer.path() == list)
+            .filter(|referer| referer.path() == list)
             .and_then(|referer| referer.query().map(str::to_owned));
         match query {
             Some(query) => format!("{list}{}", params::carry(&query, &[])),
             None => list,
-        }
-    }
-
-    /// `true` when `uri` has no authority or names the host this request was sent to.
-    fn is_same_host(&self, uri: &Uri) -> bool {
-        match (uri.authority(), self.host.as_deref()) {
-            (None, _) => true,
-            (Some(authority), Some(host)) => authority.as_str().eq_ignore_ascii_case(host),
-            (Some(_), None) => false,
         }
     }
 }
@@ -275,19 +268,25 @@ pub(crate) fn mount_prefix(original: &str, inner: &str) -> String {
     prefix
 }
 
-/// The `name=value` pairs of the `Cookie` headers, in order.
+/// The `name=value` pairs of the `Cookie` headers, in order. The host application's cookies
+/// come in the same header and may hold any bytes (`document.cookie = "user=José"` sends
+/// UTF-8): bytes that are not UTF-8 become U+FFFD, which no value of the dashboard's cookies
+/// holds, instead of hiding the whole header.
 pub(crate) fn cookies(headers: &HeaderMap) -> Vec<(String, String)> {
     headers
         .get_all(COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| {
-            let (name, value) = pair.trim().split_once('=')?;
-            Some((
-                name.trim().to_owned(),
-                value.trim().trim_matches('"').to_owned(),
-            ))
+        .flat_map(|header| {
+            String::from_utf8_lossy(header.as_bytes())
+                .split(';')
+                .filter_map(|pair| {
+                    let (name, value) = pair.trim().split_once('=')?;
+                    Some((
+                        name.trim().to_owned(),
+                        value.trim().trim_matches('"').to_owned(),
+                    ))
+                })
+                .collect::<Vec<_>>()
         })
         .collect()
 }

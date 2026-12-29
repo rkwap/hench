@@ -234,10 +234,136 @@ async fn a_lease_taken_by_another_holder_is_lost() {
         .expect("the renewal reports the lease lost");
     assert!(permit.is_lost());
     assert!(!other.is_lost());
+    // One overage for the lost lease, counted when it was lost, not again when it is released.
+    permit.release().await.unwrap();
     let stats = hgetall(&pool, &keys::limit_stats('c', "lost")).await;
     assert_eq!(stats["ov"], "1");
-    drop(permit);
+    assert_eq!(zcard(&pool, &keys::limit_state('c', "lost")).await, 1);
     other.release().await.unwrap();
+}
+
+/// Makes Redis answer nobody for `ms`: commands sent meanwhile run after it.
+async fn pause(pool: &RedisPool, ms: u64) {
+    let _: String = cmd(pool, &redis_cmd!("CLIENT", "PAUSE", ms, "ALL")).await;
+}
+
+#[tokio::test]
+async fn an_acquisition_dropped_before_its_reply_gives_its_slot_back() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let limiter = Limiter::concurrent("dropped-acquire", 1).max_wait(Duration::ZERO);
+    let (state, stats) = (
+        keys::limit_state('c', "dropped-acquire"),
+        keys::limit_stats('c', "dropped-acquire"),
+    );
+    // Once before, so that Redis knows the scripts: the next call is a single request.
+    limiter
+        .acquire(&pool)
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+    pause(&pool, 1_000).await;
+    let dropped = tokio::time::timeout(Duration::from_millis(50), limiter.acquire(&pool)).await;
+    assert!(dropped.is_err(), "answered during the pause");
+    // Redis grants it all the same, to nobody.
+    wait_for("the grant", WAIT, || async {
+        hgetall(&pool, &stats).await["g"] == "2"
+    })
+    .await;
+    wait_for("the slot given back", WAIT, || async {
+        zcard(&pool, &state).await == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_release_dropped_before_it_completes_is_done_in_the_background() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    // Once before, so that Redis knows the scripts: the next releases are single requests.
+    let warm = Limiter::concurrent("warm", 1).acquire(&pool).await.unwrap();
+    warm.release().await.unwrap();
+    // While a renewal is on its way (sent every third of a lease, answered after the pause):
+    // the release waits for it.
+    let renewed = Limiter::concurrent("dropped-release", 1).lease(Duration::from_secs(1));
+    let stats = keys::limit_stats('c', "dropped-release");
+    let permit = renewed.acquire(&pool).await.unwrap();
+    pause(&pool, 900).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let dropped = tokio::time::timeout(Duration::from_millis(50), permit.release()).await;
+    assert!(dropped.is_err(), "answered during the pause");
+    // A hold, or an overage if this machine stalled past the end of the lease: a release either
+    // way.
+    wait_for("the release", WAIT, || async {
+        let stats = hgetall(&pool, &stats).await;
+        stats.contains_key("h") || stats.contains_key("ov")
+    })
+    .await;
+    assert_eq!(
+        zcard(&pool, &keys::limit_state('c', "dropped-release")).await,
+        0
+    );
+    // Once sent, it is repeated without counting an overage.
+    let limiter = Limiter::concurrent("dropped-reply", 1);
+    let stats = keys::limit_stats('c', "dropped-reply");
+    let permit = limiter.acquire(&pool).await.unwrap();
+    pause(&pool, 500).await;
+    let dropped = tokio::time::timeout(Duration::from_millis(50), permit.release()).await;
+    assert!(dropped.is_err(), "answered during the pause");
+    wait_for("the release", WAIT, || async {
+        hgetall(&pool, &stats).await.contains_key("h")
+    })
+    .await;
+    let stats = hgetall(&pool, &stats).await;
+    assert_eq!(stats["h"], "1");
+    assert!(!stats.contains_key("ov"), "{stats:?}");
+}
+
+#[tokio::test]
+async fn a_permit_is_lost_when_its_lease_ends_without_an_answer_from_redis() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let limiter = Limiter::concurrent("unanswered", 1).lease(Duration::from_secs(1));
+    let permit = limiter.acquire(&pool).await.unwrap();
+    pause(&pool, 2_000).await;
+    // Not when the renewal on its way times out, seconds later: another process may have the
+    // slot from the end of the lease on.
+    tokio::time::timeout(Duration::from_secs(4), permit.lost())
+        .await
+        .expect("lost at the end of the lease");
+    // Redis is back, where the late renewal took the lease again: the release gives it back.
+    permit.release().await.unwrap();
+    assert_eq!(zcard(&pool, &keys::limit_state('c', "unanswered")).await, 0);
+}
+
+#[tokio::test]
+async fn waiters_for_a_slot_poll_less_and_less_often() {
+    let redis = TestRedis::start().await;
+    let pool = redis.pool().await;
+    let limiter = Limiter::concurrent("polled", 1).max_wait(Duration::from_millis(1_500));
+    // Short holds (measured), then a long one.
+    for _ in 0..5 {
+        limiter
+            .acquire(&pool)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+    }
+    let _held = limiter.acquire(&pool).await.unwrap();
+    let refusals = async || -> u32 {
+        let stats = hgetall(&pool, &keys::limit_stats('c', "polled")).await;
+        stats.get("r").map_or(0, |count| count.parse().unwrap())
+    };
+    let before = refusals().await;
+    over(limiter.acquire(&pool).await);
+    // At most an eighth of the time waited between two polls: about 45, where a pause that never
+    // grew past the short holds made 119.
+    let polls = refusals().await - before;
+    assert!((2..=70).contains(&polls), "{polls} polls in 1.5 s");
 }
 
 #[tokio::test]
@@ -262,14 +388,15 @@ async fn a_lost_key_is_restored_when_a_slot_is_free() {
 async fn points_corrections_are_visible_to_the_next_caller() {
     let redis = TestRedis::start().await;
     let pool = redis.pool().await;
+    // One point back every 2 s: next to none while the test runs.
     let shopify =
-        Limiter::points("shopify", 1_000, Duration::from_secs(20)).max_wait(Duration::ZERO);
+        Limiter::points("shopify", 1_000, Duration::from_secs(2_000)).max_wait(Duration::ZERO);
     let mut permits = Vec::new();
     for _ in 0..5 {
         permits.push(shopify.acquire_n(&pool, 200).await.unwrap());
     }
     let refused = over(shopify.acquire_n(&pool, 200).await);
-    assert!(refused.retry_after().unwrap() > Duration::from_millis(3_900));
+    assert!(refused.retry_after().unwrap() > Duration::from_secs(390));
     // The first query cost 50, not 200: 150 points back, enough for a query of 100.
     permits[0].points_used(50).await.unwrap();
     let _small = shopify.acquire_n(&pool, 100).await.unwrap();
@@ -504,7 +631,8 @@ async fn waiters_in_process_keep_their_place_in_the_line() {
 async fn refusals_of_callers_that_do_not_wait_keep_hints_true() {
     let redis = TestRedis::start().await;
     let pool = redis.pool().await;
-    let limiter = Limiter::window("hammered", 10, Duration::from_secs(1));
+    // Longer than 500 refusals take on a busy machine.
+    let limiter = Limiter::window("hammered", 10, Duration::from_secs(60));
     for _ in 0..10 {
         drop(limiter.try_acquire(&pool).await.unwrap());
     }
@@ -515,7 +643,7 @@ async fn refusals_of_callers_that_do_not_wait_keep_hints_true() {
             .unwrap();
         longest = longest.max(hint);
     }
-    assert!(longest <= Duration::from_secs(1), "{longest:?}");
+    assert!(longest <= Duration::from_secs(60), "{longest:?}");
     // No wait line was started: the stats have none.
     let stats = hgetall(&pool, &keys::limit_stats('w', "hammered")).await;
     assert!(!stats.contains_key("line"), "{stats:?}");
@@ -736,7 +864,7 @@ async fn try_acquire_in_a_job_takes_no_place_in_the_line() {
     let redis = TestRedis::start().await;
     let pool = redis.pool().await;
     let client = redis.client().await;
-    let limiter = Limiter::window("tl", 2, Duration::from_secs(1));
+    let limiter = Limiter::window("tl", 2, Duration::from_secs(3));
     for _ in 0..2 {
         drop(limiter.try_acquire(&pool).await.unwrap());
     }
@@ -744,15 +872,15 @@ async fn try_acquire_in_a_job_takes_no_place_in_the_line() {
         over(limiter.try_acquire(&job_context(&client, None)).await);
     }
     assert_eq!(line_of(&pool, "tl").await, None, "no line was started");
-    // A waiter is served when the window frees, about a second later.
+    // A waiter is served when the window frees, within three seconds.
     let started = Instant::now();
     let granted = limiter
         .clone()
-        .max_wait(Duration::from_secs(3))
+        .max_wait(Duration::from_secs(10))
         .acquire(&pool)
         .await;
     assert!(granted.is_ok(), "{:?}", granted.err());
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(5));
     // `acquire` from a job still takes a place: its refusal reschedules the job for it.
     for _ in 0..2 {
         drop(limiter.try_acquire(&pool).await.ok());

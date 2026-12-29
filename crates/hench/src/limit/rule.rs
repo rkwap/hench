@@ -4,8 +4,8 @@
 //! concurrency, `w` window, `b` bucket, `g` leaky and points) and the limiter's id, its name and
 //! `:key` for a keyed instance. Names are 1 to 100 characters of `[A-Za-z0-9_.-]` other than `.`
 //! and `..` (`~` and `@` are reserved for generated names: a throttle's second limit of one kind
-//! and scope is `<name>~2`, queue limits are `@<queue>`); keys are any text without NUL, those
-//! longer than 128 bytes replaced by `#` and 22 characters of their SHA-256 (base64url).
+//! and scope is `<name>~2`, queue limits are `@<queue>`); keys are any text, those longer than
+//! 128 bytes, empty or with NUL replaced by `#` and 22 characters of their SHA-256 (base64url).
 
 use std::collections::HashSet;
 use std::time::Duration;

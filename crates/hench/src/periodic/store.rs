@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::keys;
 use crate::periodic::definition::Definition;
 use crate::periodic::lua::{
@@ -18,6 +18,7 @@ use crate::periodic::lua::{
     PERIODIC_REMOVE, PERIODIC_SYNC, PERIODIC_UNINDEX, PERIODIC_UNPAUSE, PERIODIC_UPSERT,
 };
 use crate::redis::RedisPool;
+use crate::scheduled::END_LEASE_SCRIPT;
 use crate::unique::push::{PushLock, script_error};
 
 /// A schedule's hash, as `HGETALL` returns it.
@@ -91,20 +92,17 @@ pub(crate) async fn read(redis: &RedisPool, name: &str) -> Result<Fields> {
         .await
 }
 
-/// Sets the score of `name` in the due index, only if it is there (`ZADD XX`): gives a leased
-/// schedule its score back, or defers it.
-pub(crate) async fn rescore(redis: &RedisPool, name: &str, score: f64) -> Result<()> {
-    redis
-        .with_retry(|mut conn| async move {
-            ::redis::cmd("ZADD")
-                .arg(keys::PERIODIC)
-                .arg("XX")
-                .arg(score)
-                .arg(name)
-                .query_async::<()>(&mut conn)
-                .await
-        })
-        .await
+/// Ends the lease of `name`, due in the index at `until` meanwhile, by giving it `score`: the one
+/// it had, or a later one. A schedule changed since (a new definition, a resume) keeps the time
+/// that gave it ([`END_LEASE_SCRIPT`]).
+pub(crate) async fn end_lease(redis: &RedisPool, name: &str, until: f64, score: f64) -> Result<()> {
+    let mut invocation = END_LEASE_SCRIPT.prepare_invoke();
+    invocation
+        .key(keys::PERIODIC)
+        .arg(name)
+        .arg(until)
+        .arg(score);
+    send(redis, &invocation).await
 }
 
 /// Removes `name` from the due index if it is still deleted or paused (`PERIODIC_UNINDEX`: the
@@ -119,18 +117,35 @@ pub(crate) async fn unindex(redis: &RedisPool, name: &str) -> Result<bool> {
         .map(|removed| removed == 1)
 }
 
-/// Records why schedule `name` cannot fire (`error`, `error_at`), if it still exists
-/// (`error.lua`); `FIRE` clears it once the schedule fires again.
+/// Records why schedule `name` cannot fire (`error`, `error_at`), if it still exists with the
+/// definition `digest` (`error.lua`); `FIRE` clears it once the schedule fires again.
 pub(crate) async fn set_error(
     redis: &RedisPool,
     name: &str,
+    digest: &str,
     error: &str,
     at_ms: i64,
 ) -> Result<()> {
     let key = keys::periodic(name);
     let mut invocation = PERIODIC_ERROR.script().prepare_invoke();
-    invocation.key(&key).arg(truncate(error, 2_000)).arg(at_ms);
+    invocation
+        .key(&key)
+        .arg(truncate(error, 2_000))
+        .arg(at_ms)
+        .arg(digest);
     send::<i64>(redis, &invocation).await.map(|_| ())
+}
+
+/// The digests of the definitions of `names`, in order (`None`: no such schedule).
+pub(crate) async fn digests(redis: &RedisPool, names: &[String]) -> Result<Vec<Option<String>>> {
+    let mut pipe = ::redis::pipe();
+    for name in names {
+        pipe.cmd("HGET").arg(keys::periodic(name)).arg("digest");
+    }
+    let pipe = &pipe;
+    redis
+        .with_retry(|mut conn| async move { pipe.query_async(&mut conn).await })
+        .await
 }
 
 /// At most `max` bytes of `text`, cut at a character boundary.
@@ -623,11 +638,10 @@ pub(crate) async fn enqueue_now(
         .map(|lock| (lock.class.as_str(), lock.queue.as_str()))
         .unwrap_or_default();
     invocation.arg(enqueue.write.at()).arg(class).arg(queue);
-    let mut conn = redis.conn().await?;
-    let (code, detail): (i64, String) = invocation
-        .invoke_async(&mut conn)
-        .await
-        .map_err(Error::from)?;
+    let invocation = &invocation;
+    let (code, detail): (i64, String) = redis
+        .run_once(|mut conn| async move { invocation.invoke_async(&mut conn).await })
+        .await??;
     Ok(match code {
         1 => Enqueued::Done {
             without_lock: (!detail.is_empty()).then_some(detail),
